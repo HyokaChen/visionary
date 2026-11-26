@@ -1,0 +1,365 @@
+import { describe, expect, it } from "vitest";
+import { LoroDoc, UndoManager } from "loro-crdt";
+import {
+  BlockCommandError,
+  defaultCanvasShapeBlock,
+  defaultCanvasTextBlock,
+  executeCommand,
+  initializeDocument,
+  materializeSnapshot,
+  newBlockId,
+  paragraphBlock,
+} from "../src/index.js";
+
+const documentId = "22222222-2222-4222-8222-222222222222";
+
+function documentSeed() {
+  const doc = new LoroDoc();
+  doc.setPeerId("201");
+  initializeDocument(doc, "document", { createdAt: 1 });
+  return doc;
+}
+
+describe("flow commands", () => {
+  it("inserts, marks, moves and deletes flow blocks with one commit per command", () => {
+    const doc = documentSeed();
+    const block = paragraphBlock("p2");
+    executeCommand(doc, { kind: "insertFlowBlock", block });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "p2" },
+      start: 0,
+      end: 0,
+      insert: "Hello world",
+    });
+    executeCommand(doc, {
+      kind: "markText",
+      target: { kind: "flow", blockId: "p2" },
+      start: 0,
+      end: 5,
+      marks: { bold: true, link: "https://example.com" },
+    });
+    executeCommand(doc, {
+      kind: "insertFlowBlock",
+      block: paragraphBlock("child"),
+      parentId: "p2",
+    });
+    executeCommand(doc, {
+      kind: "updateFlowBlock",
+      blockId: "child",
+      blockType: "todo",
+      checked: true,
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "document");
+    const p2 = snapshot.blocks.find((item) => item.id === "p2");
+    expect(p2).toMatchObject({ type: "paragraph", text: [{ insert: "Hello", attributes: { bold: true, link: "https://example.com" } }, { insert: " world" }] });
+    expect(p2 && "children" in p2 ? p2.children[0] : undefined).toMatchObject({
+      id: "child",
+      type: "todo",
+      props: { align: "left", checked: true },
+    });
+
+    executeCommand(doc, { kind: "moveFlowBlock", blockId: "child", parentId: null });
+    executeCommand(doc, { kind: "deleteFlowBlock", blockId: "p2" });
+    snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks.map((item) => item.id)).toEqual(["block-default", "child"]);
+    executeCommand(doc, { kind: "deleteFlowBlock", blockId: "child" });
+    executeCommand(doc, { kind: "deleteFlowBlock", blockId: "block-default" });
+    snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks).toHaveLength(1);
+    expect(snapshot.blocks[0].type).toBe("paragraph");
+  });
+
+  it("splits a text block and merges it back without losing marks", () => {
+    const doc = documentSeed();
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 0,
+      end: 0,
+      insert: "Hello brave world",
+    });
+    executeCommand(doc, {
+      kind: "markText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 6,
+      end: 11,
+      marks: { italic: true },
+    });
+    const split = executeCommand(doc, {
+      kind: "splitFlowBlock",
+      blockId: "block-default",
+      offset: 6,
+    });
+    const nextId = split.newBlockIds?.[0];
+    expect(nextId).toBeDefined();
+    let snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks).toHaveLength(2);
+    const first = snapshot.blocks[0];
+    const second = snapshot.blocks[1];
+    if (!("text" in first) || !("text" in second)) throw new Error("expected text blocks");
+    expect(first.text.map((op) => op.insert).join("")).toBe("Hello ");
+    expect(second.text.map((op) => op.insert).join("")).toBe("brave world");
+    expect(second.text[0].attributes?.italic).toBe(true);
+
+    const merged = executeCommand(doc, {
+      kind: "mergeFlowBlock",
+      blockId: nextId!,
+    });
+    expect(merged.selection?.kind).toBe("flow");
+    snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks).toHaveLength(1);
+    const joined = snapshot.blocks[0];
+    if (!("text" in joined)) throw new Error("expected flow");
+    expect(joined.text.map((op) => op.insert).join("")).toBe("Hello brave world");
+    expect(joined.text.some((op) => op.attributes?.italic)).toBe(true);
+  });
+
+  it("rejects non-uniform or flipped group transforms", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "presentation", { peerId: "206", createdAt: 1 });
+    const first = defaultCanvasShapeBlock();
+    const second = defaultCanvasShapeBlock();
+    executeCommand(doc, { kind: "insertCanvasBlock", slideId: "slide-1", block: first });
+    executeCommand(doc, { kind: "insertCanvasBlock", slideId: "slide-1", block: second });
+    const grouped = executeCommand(doc, {
+      kind: "groupCanvasBlocks",
+      slideId: "slide-1",
+      blockIds: [first.id, second.id],
+    });
+    const groupId = grouped.newBlockIds![0];
+    const group = materializeSnapshot(doc, documentId, "presentation").blocks[0];
+    if (group.type !== "page") throw new Error("expected page");
+    const groupBlock = group.children.find((child) => child.id === groupId);
+    if (!groupBlock || groupBlock.type !== "group") throw new Error("expected group");
+    expect(() =>
+      executeCommand(doc, {
+        kind: "updateCanvasBlock",
+        slideId: "slide-1",
+        blockId: groupId,
+        patch: {
+          transform: { ...groupBlock.transform, width: groupBlock.transform.width * 1.2 },
+        },
+      }),
+    ).toThrow(BlockCommandError);
+    expect(() =>
+      executeCommand(doc, {
+        kind: "updateCanvasBlock",
+        slideId: "slide-1",
+        blockId: groupId,
+        patch: { transform: { ...groupBlock.transform, flipX: true } },
+      }),
+    ).toThrow(BlockCommandError);
+  });
+
+  it("rejects cycles and out-of-range text ranges", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("parent") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("child"), parentId: "parent" });
+    expect(() =>
+      executeCommand(doc, { kind: "moveFlowBlock", blockId: "parent", parentId: "child" }),
+    ).toThrow(BlockCommandError);
+    expect(() =>
+      executeCommand(doc, {
+        kind: "replaceText",
+        target: { kind: "flow", blockId: "parent" },
+        start: 0,
+        end: 5,
+        insert: "x",
+      }),
+    ).toThrow(BlockCommandError);
+  });
+});
+
+describe("database commands", () => {
+  it("adds fields, rows and views, deletes field references atomically", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("202");
+    initializeDocument(doc, "database", { createdAt: 1 });
+    const fieldId = newBlockId();
+    executeCommand(doc, {
+      kind: "insertField",
+      databaseId: "main",
+      field: { id: fieldId, name: "Score", type: "number", config: { precision: 2 } },
+    });
+    const rowId = newBlockId();
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: rowId, createdAt: 2, cells: { name: "Alpha", status: "todo", [fieldId]: 42 } },
+    });
+    executeCommand(doc, {
+      kind: "updateCell",
+      databaseId: "main",
+      rowId,
+      fieldId: "name",
+      value: "Alpha updated",
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "database");
+    const database = snapshot.blocks[0];
+    expect(database.type).toBe("database");
+    if (database.type !== "database") return;
+    expect(database.props.rows[0].cells[fieldId]).toBe(42);
+    expect(database.props.rows[0].cells.name).toBe("Alpha updated");
+    expect(database.props.views[0].config.visibleFieldIds).toContain(fieldId);
+
+    executeCommand(doc, { kind: "deleteField", databaseId: "main", fieldId });
+    snapshot = materializeSnapshot(doc, documentId, "database");
+    const after = snapshot.blocks[0];
+    if (after.type !== "database") return;
+    expect(after.props.views[0].config.visibleFieldIds).not.toContain(fieldId);
+    expect(after.props.rows[0].cells[fieldId]).toBe(42);
+
+    expect(() =>
+      executeCommand(doc, { kind: "deleteView", databaseId: "main", viewId: "grid" }),
+    ).toThrow(BlockCommandError);
+  });
+
+  it("clones a database view with fresh ids", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "203", createdAt: 1 });
+    const result = executeCommand(doc, {
+      kind: "duplicateView",
+      databaseId: "main",
+      viewId: "grid",
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "database");
+    const database = snapshot.blocks[0];
+    if (database.type !== "database") throw new Error("expected database");
+    expect(database.props.views).toHaveLength(2);
+    expect(database.props.views[1].id).not.toBe("grid");
+    expect(result.activeViewId).toBe(database.props.views[1].id);
+  });
+});
+
+describe("presentation commands", () => {
+  it("groups and ungroups while preserving world coordinates", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "presentation", { peerId: "204", createdAt: 1 });
+    const first = defaultCanvasShapeBlock();
+    first.transform = { ...first.transform, x: 100, y: 100, width: 100, height: 100 };
+    const second = defaultCanvasTextBlock();
+    second.transform = { ...second.transform, x: 300, y: 100, width: 100, height: 50 };
+    executeCommand(doc, { kind: "insertCanvasBlock", slideId: "slide-1", block: first });
+    executeCommand(doc, { kind: "insertCanvasBlock", slideId: "slide-1", block: second });
+    const groupResult = executeCommand(doc, {
+      kind: "groupCanvasBlocks",
+      slideId: "slide-1",
+      blockIds: [first.id, second.id],
+    });
+    expect(groupResult.newBlockIds).toHaveLength(1);
+    const groupId = groupResult.newBlockIds![0];
+    executeCommand(doc, {
+      kind: "updateCanvasBlock",
+      slideId: "slide-1",
+      blockId: groupId,
+      patch: {
+        transform: {
+          x: 50,
+          y: 50,
+          width: 600,
+          height: 200,
+          rotation: 0,
+          flipX: false,
+          flipY: false,
+        },
+      },
+    });
+    const ungrouped = executeCommand(doc, {
+      kind: "ungroupCanvasBlocks",
+      slideId: "slide-1",
+      blockId: groupId,
+    });
+    expect(ungrouped.newBlockIds).toHaveLength(2);
+    const snapshot = materializeSnapshot(doc, documentId, "presentation");
+    const page = snapshot.blocks[0];
+    if (page.type !== "page") throw new Error("expected page");
+    expect(page.children).toHaveLength(2);
+    expect(page.children[0].transform.width).toBeCloseTo(200);
+    expect(page.children[0].transform.height).toBeCloseTo(200);
+    expect(page.children[1].transform.width).toBeCloseTo(200);
+    expect(page.children[1].transform.height).toBeCloseTo(100);
+    expect(page.children[0].transform.x).toBeCloseTo(50);
+    expect(page.children[1].transform.x).toBeCloseTo(450);
+  });
+
+  it("requires a minimum of one slide and one view", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "presentation", { peerId: "205", createdAt: 1 });
+    expect(() =>
+      executeCommand(doc, { kind: "deleteSlide", slideId: "slide-1" }),
+    ).toThrow(BlockCommandError);
+  });
+});
+
+describe("concurrency and undo", () => {
+  it("merges concurrent text edits from two peers and keeps local undo local", () => {
+    const seed = documentSeed();
+    const snapshot = seed.export({ mode: "snapshot" });
+    const left = LoroDoc.fromSnapshot(snapshot);
+    const right = LoroDoc.fromSnapshot(snapshot);
+    left.setPeerId("301");
+    right.setPeerId("302");
+    const undo = new UndoManager(left, { mergeInterval: 0 });
+
+    executeCommand(left, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 0,
+      end: 0,
+      insert: "A中",
+    });
+    executeCommand(right, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 0,
+      end: 0,
+      insert: "B🙂",
+    });
+    const leftUpdate = left.export({ mode: "update", from: seed.version() });
+    const rightUpdate = right.export({ mode: "update", from: seed.version() });
+    left.import(rightUpdate);
+    right.import(leftUpdate);
+
+    const leftText = materializeSnapshot(left, documentId, "document").blocks[0];
+    const rightText = materializeSnapshot(right, documentId, "document").blocks[0];
+    if (!("text" in leftText) || !("text" in rightText)) throw new Error("expected flow");
+    expect(leftText.text).toEqual(rightText.text);
+    const joined = leftText.text.map((op) => op.insert).join("");
+    expect([...joined].sort()).toEqual([..."A中B🙂"].sort());
+
+    expect(undo.canUndo()).toBe(true);
+    undo.undo();
+    const undone = materializeSnapshot(left, documentId, "document").blocks[0];
+    if (!("text" in undone)) throw new Error("expected flow");
+    expect(undone.text.map((op) => op.insert).join("")).not.toContain("A中");
+    expect(undone.text.map((op) => op.insert).join("")).toContain("B");
+  });
+
+  it("keeps two peers converging after independent slide and cell edits", () => {
+    const seed = new LoroDoc();
+    initializeDocument(seed, "presentation", { peerId: "401", createdAt: 1 });
+    const snapshot = seed.export({ mode: "snapshot" });
+    const left = LoroDoc.fromSnapshot(snapshot);
+    const right = LoroDoc.fromSnapshot(snapshot);
+    left.setPeerId("402");
+    right.setPeerId("403");
+    const page = {
+      id: newBlockId(),
+      type: "page" as const,
+      v: 1 as const,
+      props: { background: "#FFFFFF" },
+      children: [],
+    };
+    executeCommand(left, { kind: "insertSlide", page });
+    executeCommand(right, { kind: "insertCanvasBlock", slideId: "slide-1", block: defaultCanvasShapeBlock() });
+    left.import(right.export({ mode: "update", from: seed.version() }));
+    right.import(left.export({ mode: "update", from: seed.version() }));
+    const leftSnapshot = materializeSnapshot(left, documentId, "presentation");
+    const rightSnapshot = materializeSnapshot(right, documentId, "presentation");
+    expect(leftSnapshot.blocks.length).toBe(2);
+    expect(rightSnapshot.blocks.length).toBe(2);
+    expect((leftSnapshot.blocks[0] as { children: unknown[] }).children).toHaveLength(1);
+    expect((rightSnapshot.blocks[0] as { children: unknown[] }).children).toHaveLength(1);
+  });
+});

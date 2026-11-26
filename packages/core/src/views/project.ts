@@ -1,0 +1,449 @@
+import type {
+  Attachment,
+  CalendarView,
+  CellValue,
+  DatabaseData,
+  DateField,
+  Field,
+  FilterGroup,
+  FilterRule,
+  GanttView,
+  KanbanView,
+  Row,
+  SearchView,
+  SelectOption,
+  SortSpec,
+  View,
+} from "../schema.js";
+
+export interface RowMatch {
+  fieldId: string;
+  fieldName: string;
+  snippet: string;
+  score: number;
+}
+
+export interface ProjectedRow {
+  row: Row;
+  score: number;
+  matches: RowMatch[];
+}
+
+export interface RowProjection {
+  databaseId: string;
+  viewId: string;
+  viewType: View["type"];
+  rows: ProjectedRow[];
+}
+
+export interface KanbanGroup {
+  key: string;
+  label: string;
+  color: string | null;
+  rows: ProjectedRow[];
+}
+
+export interface CalendarDay {
+  date: string;
+  rows: ProjectedRow[];
+}
+
+export interface GanttBar {
+  row: Row;
+  start: string;
+  end: string;
+  progress: number;
+  lane: number;
+  spanDays: number;
+}
+
+export interface GanttProjection {
+  range: { start: string; end: string } | null;
+  bars: GanttBar[];
+  unscheduled: RowProjection["rows"];
+  lanes: number;
+}
+
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+export function projectRows(database: DatabaseData, view: View): RowProjection {
+  const fieldById = new Map(database.fields.map((field) => [field.id, field]));
+  const filtered = database.rows.filter((row) =>
+    matchesFilterGroup(row, view.config.filters, fieldById),
+  );
+
+  let projected: ProjectedRow[];
+  if (view.type === "search") {
+    projected = searchRows(filtered, database.fields, view as SearchView);
+  } else {
+    projected = filtered.map((row) => ({ row, score: 0, matches: [] }));
+  }
+
+  const sorts = view.config.sorts;
+  if (sorts.length > 0) {
+    sortProjectedRows(projected, sorts, fieldById);
+  } else if (view.type !== "search") {
+    // Base row order is already stable from database.rows.
+  }
+
+  return {
+    databaseId: database.id,
+    viewId: view.id,
+    viewType: view.type,
+    rows: projected,
+  };
+}
+
+export function matchesFilterGroup(
+  row: Row,
+  group: FilterGroup,
+  fieldById: Map<string, Field>,
+): boolean {
+  if (group.rules.length === 0) return true;
+  const values = group.rules.map((rule) => {
+    if ("fieldId" in rule) return matchesFilterRule(row, rule, fieldById);
+    return matchesFilterGroup(row, rule, fieldById);
+  });
+  return group.op === "and" ? values.every(Boolean) : values.some(Boolean);
+}
+
+export function matchesFilterRule(
+  row: Row,
+  rule: FilterRule,
+  fieldById: Map<string, Field>,
+): boolean {
+  const field = fieldById.get(rule.fieldId);
+  if (!field) return true;
+  const value = row.cells[field.id] ?? null;
+  const operator = rule.operator;
+
+  if (operator === "isEmpty") return isCellEmpty(value);
+  if (operator === "isNotEmpty") return !isCellEmpty(value);
+
+  if (field.type === "text" || field.type === "url") {
+    const text = normalizeText(typeof value === "string" ? value : "");
+    const expected = normalizeText(String(rule.value ?? ""));
+    if (operator === "contains") return text.includes(expected);
+    if (operator === "notContains") return !text.includes(expected);
+    if (operator === "eq") return text === expected;
+    if (operator === "neq") return text !== expected;
+    return false;
+  }
+
+  if (field.type === "number") {
+    const number = typeof value === "number" ? value : null;
+    const expected = typeof rule.value === "number" ? rule.value : Number.NaN;
+    if (number === null || Number.isNaN(expected)) return false;
+    if (operator === "eq") return number === expected;
+    if (operator === "neq") return number !== expected;
+    if (operator === "gt") return number > expected;
+    if (operator === "gte") return number >= expected;
+    if (operator === "lt") return number < expected;
+    if (operator === "lte") return number <= expected;
+    return false;
+  }
+
+  if (field.type === "checkbox") {
+    const checked = value === true;
+    if (operator === "eq") return checked === (rule.value === true);
+    return false;
+  }
+
+  if (field.type === "singleSelect") {
+    if (operator === "eq") return value === rule.value;
+    if (operator === "neq") return value !== rule.value;
+    return false;
+  }
+
+  if (field.type === "multiSelect") {
+    const selected = Array.isArray(value) ? value.map(String) : [];
+    const expected = Array.isArray(rule.value) ? rule.value.map(String) : [];
+    if (operator === "eq") return expected.every((id) => selected.includes(String(id)));
+    if (operator === "neq") return !expected.every((id) => selected.includes(String(id)));
+    return false;
+  }
+
+  if (field.type === "date") {
+    const date = typeof value === "string" && DATE_PATTERN.test(value) ? value : "";
+    const expected = typeof rule.value === "string" ? rule.value : "";
+    if (operator === "eq") return date === expected;
+    if (operator === "neq") return date !== expected;
+    if (operator === "before") return date !== "" && date < expected;
+    if (operator === "after") return date !== "" && date > expected;
+    return false;
+  }
+
+  return false;
+}
+
+export function isCellEmpty(value: CellValue | undefined): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value === "string") return value.length === 0;
+  if (Array.isArray(value)) return value.length === 0;
+  return false;
+}
+
+function normalizeText(value: string): string {
+  return value.normalize("NFKC").toLocaleLowerCase();
+}
+
+function searchRows(rows: Row[], fields: Field[], view: SearchView): ProjectedRow[] {
+  const query = normalizeText(view.config.searchText.trim());
+  if (query.length === 0) {
+    return rows.map((row) => ({ row, score: 0, matches: [] }));
+  }
+  const result: ProjectedRow[] = [];
+  for (const row of rows) {
+    const matches: RowMatch[] = [];
+    let score = 0;
+    for (const field of fields) {
+      const value = row.cells[field.id];
+      if (value === null || value === undefined) continue;
+      const text = cellText(field, value);
+      if (!text) continue;
+      const normalized = normalizeText(text);
+      const index = normalized.indexOf(query);
+      if (index < 0) continue;
+      const matchScore = normalized === query ? 100 : index === 0 ? 50 : 10;
+      score += matchScore;
+      const from = Math.max(0, index - 24);
+      const to = Math.min(text.length, index + query.length + 40);
+      matches.push({
+        fieldId: field.id,
+        fieldName: field.name,
+        snippet: text.slice(from, to),
+        score: matchScore,
+      });
+    }
+    if (matches.length > 0) result.push({ row, score, matches });
+  }
+  if (view.config.sorts.length === 0) {
+    result.sort((left, right) => right.score - left.score);
+  }
+  return result;
+}
+
+export function cellText(field: Field, value: CellValue): string {
+  if (value === null) return "";
+  if (field.type === "text" || field.type === "url") return String(value);
+  if (field.type === "number") return String(value);
+  if (field.type === "checkbox") return value === true ? "true" : "false";
+  if (field.type === "date") return String(value);
+  if (field.type === "singleSelect") {
+    return field.config.options.find((option) => option.id === value)?.label ?? "";
+  }
+  if (field.type === "multiSelect") {
+    if (!Array.isArray(value)) return "";
+    return (value as string[])
+      .map((id) => field.config.options.find((option) => option.id === id)?.label ?? id)
+      .join(", ");
+  }
+  if (field.type === "attachment") {
+    if (!Array.isArray(value)) return "";
+    return (value as Attachment[]).map((attachment) => attachment.name).join(", ");
+  }
+  return "";
+}
+
+function sortProjectedRows(
+  rows: ProjectedRow[],
+  sorts: SortSpec[],
+  fieldById: Map<string, Field>,
+): void {
+  rows.sort((left, right) => {
+    for (const sort of sorts) {
+      const field = fieldById.get(sort.fieldId);
+      if (!field) continue;
+      const leftValue = left.row.cells[field.id];
+      const rightValue = right.row.cells[field.id];
+      const leftEmpty = isCellEmpty(leftValue);
+      const rightEmpty = isCellEmpty(rightValue);
+      if (leftEmpty && rightEmpty) continue;
+      if (leftEmpty) return 1;
+      if (rightEmpty) return -1;
+      const comparison = compareCells(field, leftValue, rightValue);
+      if (comparison !== 0) return sort.direction === "asc" ? comparison : -comparison;
+    }
+    return 0;
+  });
+}
+
+function compareCells(field: Field, left: CellValue | undefined, right: CellValue | undefined): number {
+  const leftEmpty = isCellEmpty(left);
+  const rightEmpty = isCellEmpty(right);
+  if (leftEmpty && rightEmpty) return 0;
+  if (leftEmpty) return 1;
+  if (rightEmpty) return -1;
+
+  if (field.type === "number") {
+    return Number(left) - Number(right);
+  }
+  if (field.type === "checkbox") {
+    return Number(left === true) - Number(right === true);
+  }
+  if (field.type === "date" || field.type === "text" || field.type === "url") {
+    return compareCodeUnits(String(left), String(right));
+  }
+  if (field.type === "singleSelect") {
+    return optionIndex(field, left) - optionIndex(field, right);
+  }
+  if (field.type === "multiSelect") {
+    const leftValues = Array.isArray(left) ? (left as string[]) : [];
+    const rightValues = Array.isArray(right) ? (right as string[]) : [];
+    const first =
+      optionIndex(field, leftValues[0] ?? null) - optionIndex(field, rightValues[0] ?? null);
+    if (first !== 0) return first;
+    return leftValues.length - rightValues.length;
+  }
+  if (field.type === "attachment") {
+    const leftName = Array.isArray(left) ? (left as Attachment[])[0]?.name ?? "" : "";
+    const rightName = Array.isArray(right) ? (right as Attachment[])[0]?.name ?? "" : "";
+    return compareCodeUnits(leftName, rightName);
+  }
+  return 0;
+}
+
+function optionIndex(field: Field, value: CellValue | string | null | undefined): number {
+  if (value === null || value === undefined) return Number.MAX_SAFE_INTEGER;
+  const options = selectOptions(field);
+  const index = options.findIndex((option) => option.id === value);
+  return index < 0 ? Number.MAX_SAFE_INTEGER : index;
+}
+
+function selectOptions(field: Field): SelectOption[] {
+  if (field.type === "singleSelect" || field.type === "multiSelect") return field.config.options;
+  return [];
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+export function buildKanbanGroups(
+  database: DatabaseData,
+  view: KanbanView,
+  projection: RowProjection,
+): KanbanGroup[] {
+  const field = database.fields.find((item) => item.id === view.config.groupByFieldId);
+  if (!field || field.type !== "singleSelect") return [];
+  const groups: KanbanGroup[] = field.config.options.map((option) => ({
+    key: option.id,
+    label: option.label,
+    color: option.color,
+    rows: [],
+  }));
+  const noValue: KanbanGroup = { key: "", label: "No value", color: null, rows: [] };
+  for (const projected of projection.rows) {
+    const value = projected.row.cells[field.id];
+    const group = groups.find((item) => item.key === value);
+    if (group) group.rows.push(projected);
+    else noValue.rows.push(projected);
+  }
+  return [...groups, noValue];
+}
+
+export function buildCalendarDays(
+  database: DatabaseData,
+  view: CalendarView,
+  projection: RowProjection,
+  month: string,
+): CalendarDay[] {
+  const field = database.fields.find((item) => item.id === view.config.dateFieldId);
+  if (!field || field.type !== "date") return [];
+  if (!/^\d{4}-\d{2}$/.test(month)) return [];
+  const [yearText, monthText] = month.split("-");
+  const year = Number(yearText);
+  const monthIndex = Number(monthText) - 1;
+  const first = new Date(year, monthIndex, 1);
+  const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+  const leading = (first.getDay() + 6) % 7;
+  const dayCount = Math.ceil((leading + daysInMonth) / 7) * 7;
+  const result: CalendarDay[] = [];
+  for (let index = 0; index < dayCount; index += 1) {
+    const dayNumber = index - leading + 1;
+    const date = new Date(year, monthIndex, dayNumber);
+    const iso = formatDate(date);
+    const rows = projection.rows.filter((projected) => projected.row.cells[field.id] === iso);
+    result.push({ date: iso, rows });
+  }
+  return result;
+}
+
+export function buildGantt(
+  database: DatabaseData,
+  view: GanttView,
+  projection: RowProjection,
+): GanttProjection {
+  const startField = database.fields.find((item) => item.id === view.config.startFieldId);
+  const endField = database.fields.find((item) => item.id === view.config.endFieldId);
+  const progressField = database.fields.find((item) => item.id === view.config.progressFieldId);
+  if (!startField || startField.type !== "date" || !endField || endField.type !== "date") {
+    return { range: null, bars: [], unscheduled: projection.rows, lanes: 0 };
+  }
+  const unscheduled: ProjectedRow[] = [];
+  const candidates: Omit<GanttBar, "lane">[] = [];
+  for (const projected of projection.rows) {
+    const startValue = projected.row.cells[startField.id];
+    const endValue = projected.row.cells[endField.id];
+    if (typeof startValue !== "string" || typeof endValue !== "string") {
+      unscheduled.push(projected);
+      continue;
+    }
+    const start = startValue <= endValue ? startValue : endValue;
+    const end = startValue <= endValue ? endValue : startValue;
+    if (!DATE_PATTERN.test(start) || !DATE_PATTERN.test(end)) {
+      unscheduled.push(projected);
+      continue;
+    }
+    const progressValue = progressField ? projected.row.cells[progressField.id] : 0;
+    const progress =
+      typeof progressValue === "number" && Number.isFinite(progressValue)
+        ? Math.min(100, Math.max(0, progressValue))
+        : 0;
+    candidates.push({
+      row: projected.row,
+      start,
+      end,
+      progress,
+      spanDays: daysBetween(start, end) + 1,
+    });
+  }
+  if (candidates.length === 0) {
+    return { range: null, bars: [], unscheduled, lanes: 0 };
+  }
+  const rangeStart = candidates.reduce((min, bar) => (bar.start < min ? bar.start : min), candidates[0].start);
+  const rangeEnd = candidates.reduce((max, bar) => (bar.end > max ? bar.end : max), candidates[0].end);
+  const laneEnds: string[] = [];
+  const bars: GanttBar[] = candidates.map((candidate) => {
+    let lane = laneEnds.findIndex((end) => end < candidate.start);
+    if (lane < 0) {
+      lane = laneEnds.length;
+      laneEnds.push(candidate.end);
+    } else {
+      laneEnds[lane] = candidate.end;
+    }
+    return { ...candidate, lane };
+  });
+  return { range: { start: rangeStart, end: rangeEnd }, bars, unscheduled, lanes: laneEnds.length };
+}
+
+export function formatDate(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export function daysBetween(start: string, end: string): number {
+  const startDate = new Date(`${start}T00:00:00`);
+  const endDate = new Date(`${end}T00:00:00`);
+  return Math.round((endDate.getTime() - startDate.getTime()) / 86_400_000);
+}
+
+export function dateFieldOf(view: View, database: DatabaseData): DateField | undefined {
+  if (view.type !== "calendar") return undefined;
+  const field = database.fields.find((item) => item.id === view.config.dateFieldId);
+  return field?.type === "date" ? field : undefined;
+}

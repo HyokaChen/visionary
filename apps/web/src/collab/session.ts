@@ -1,0 +1,233 @@
+import { EphemeralStore, LoroDoc, type Value } from "loro-crdt";
+import { LoroWebsocketClient, ClientStatus } from "loro-websocket";
+import { LoroAdaptor, LoroEphemeralAdaptor } from "loro-adaptors/loro";
+import { configureDocument, rootMeta } from "@visionary/core";
+import {
+  appendLocalUpdate,
+  loadLocalState,
+  saveLocalCheckpoint,
+} from "./localStore.js";
+
+export type ConnectionState = "connecting" | "connected" | "disconnected";
+
+export interface PresenceTarget {
+  kind: "title" | "flow" | "grid" | "canvas" | "view";
+  blockId?: string;
+  slideId?: string;
+  databaseId?: string;
+  viewId?: string;
+  rowId?: string;
+  fieldId?: string;
+}
+
+export interface PeerPresence {
+  peerId: string;
+  name: string;
+  color: string;
+  target: PresenceTarget | null;
+  updatedAt: number;
+}
+
+interface PresenceRecord {
+  user: { name: string; color: string };
+  target: PresenceTarget | null;
+  updatedAt: number;
+}
+
+export interface CollabSessionOptions {
+  documentId: string;
+  onConnection: (state: ConnectionState) => void;
+  onPeers: (peers: PeerPresence[]) => void;
+}
+
+const NAME_KEY = "visionary.user.name";
+const COLOR_KEY = "visionary.user.color";
+const CHECKPOINT_INTERVAL = 100;
+
+function localIdentity(): { name: string; color: string } {
+  const storedName = localStorage.getItem(NAME_KEY);
+  const storedColor = localStorage.getItem(COLOR_KEY);
+  if (storedName && storedColor) return { name: storedName, color: storedColor };
+  const name = `Guest ${Math.floor(Math.random() * 900 + 100)}`;
+  const palette = ["#0D9488", "#4F46E5", "#C2410C", "#7C3AED", "#0369A1", "#BE123C"];
+  const color = palette[Math.floor(Math.random() * palette.length)];
+  localStorage.setItem(NAME_KEY, name);
+  localStorage.setItem(COLOR_KEY, color);
+  return { name, color };
+}
+
+export class CollabSession {
+  readonly doc: LoroDoc;
+  readonly store: EphemeralStore;
+  readonly documentId: string;
+  private readonly options: CollabSessionOptions;
+  private client: LoroWebsocketClient | null = null;
+  private documentRoom: Awaited<ReturnType<LoroWebsocketClient["join"]>> | null = null;
+  private ephemeralRoom: Awaited<ReturnType<LoroWebsocketClient["join"]>> | null = null;
+  private localUnsubscribe: (() => void) | null = null;
+  private readonly unsubscribes: (() => void)[] = [];
+  private sequence = 1;
+  private writes: Promise<void> = Promise.resolve();
+  private destroyed = false;
+
+  constructor(options: CollabSessionOptions, doc?: LoroDoc) {
+    this.options = options;
+    this.documentId = options.documentId;
+    this.doc = doc ?? new LoroDoc();
+    configureDocument(this.doc);
+    this.store = new EphemeralStore(30_000);
+  }
+
+  static async open(options: CollabSessionOptions): Promise<CollabSession> {
+    const doc = new LoroDoc();
+    configureDocument(doc);
+    const state = await loadLocalState(options.documentId);
+    if (state.checkpoint) {
+      doc.import(state.checkpoint.snapshot);
+      if (state.checkpoint.pending) doc.import(state.checkpoint.pending);
+    }
+    for (const update of state.updates) {
+      try {
+        doc.import(update.bytes);
+      } catch {
+        // Corrupt local tail: ignore it; the server remains authoritative.
+      }
+    }
+    const session = new CollabSession(options, doc);
+    session.sequence = (state.updates[state.updates.length - 1]?.seq ?? state.checkpoint?.seq ?? 0) + 1;
+    session.persistLocalEdits();
+    session.start();
+    return session;
+  }
+
+  get ready(): boolean {
+    const meta = rootMeta(this.doc);
+    return meta.schemaVersion === 1;
+  }
+
+  get peerId(): string {
+    return this.doc.peerIdStr;
+  }
+
+  private persistLocalEdits(): void {
+    this.localUnsubscribe = this.doc.subscribeLocalUpdates((bytes) => {
+      const seq = this.sequence++;
+      this.writes = this.writes
+        .then(() => appendLocalUpdate(this.documentId, seq, bytes))
+        .then(() => {
+          if (seq % CHECKPOINT_INTERVAL === 0) return this.checkpoint(seq);
+          return undefined;
+        })
+        .catch(() => undefined);
+    });
+  }
+
+  private async checkpoint(seq: number): Promise<void> {
+    if (this.destroyed) return;
+    const snapshot = this.doc.export({ mode: "snapshot" });
+    const pending = this.doc.exportPendingUpdates() ?? null;
+    await saveLocalCheckpoint(this.documentId, snapshot, pending, seq);
+  }
+
+  private start(): void {
+    this.options.onConnection("connecting");
+    void this.connect();
+  }
+
+  private async connect(): Promise<void> {
+    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const client = new LoroWebsocketClient({
+      url: `${protocol}//${location.host}/ws`,
+      pingIntervalMs: 20_000,
+    });
+    this.client = client;
+    const offStatus = client.onStatusChange((status) => {
+      if (this.destroyed) return;
+      if (status === ClientStatus.Connected) this.options.onConnection("connected");
+      else if (status === ClientStatus.Disconnected) this.options.onConnection("disconnected");
+      else this.options.onConnection("connecting");
+    });
+    this.unsubscribes.push(offStatus);
+
+    try {
+      await client.waitConnected();
+      const documentAdaptor = new LoroAdaptor(this.doc, {
+        onImportError: (error) => console.error("Loro import failed", error),
+        onUpdateError: (updates, code, reason) =>
+          console.error("Loro update rejected", { bytes: updates.length, code, reason }),
+      });
+      const ephemeralAdaptor = new LoroEphemeralAdaptor(this.store);
+      this.documentRoom = await client.join({
+        roomId: this.documentId,
+        crdtAdaptor: documentAdaptor,
+      });
+      this.ephemeralRoom = await client.join({
+        roomId: this.documentId,
+        crdtAdaptor: ephemeralAdaptor,
+      });
+      await Promise.all([
+        this.documentRoom.waitForReachingServerVersion().catch(() => undefined),
+        this.ephemeralRoom.waitForReachingServerVersion().catch(() => undefined),
+      ]);
+      if (this.destroyed) return;
+      this.setPresence(null);
+      this.options.onConnection("connected");
+      await this.checkpoint(this.sequence - 1);
+    } catch (error) {
+      console.error("Collaboration connection failed", error);
+      if (!this.destroyed) this.options.onConnection("disconnected");
+    }
+
+    const offStore = this.store.subscribe(() => this.emitPeers());
+    this.unsubscribes.push(offStore);
+    this.emitPeers();
+  }
+
+  setPresence(target: PresenceTarget | null): void {
+    if (this.destroyed) return;
+    const user = localIdentity();
+    this.store.set(this.doc.peerIdStr, {
+      user,
+      target,
+      updatedAt: Date.now(),
+    } as unknown as Value);
+  }
+
+  updatePresence(target: PresenceTarget | null): void {
+    this.setPresence(target);
+  }
+
+  private emitPeers(): void {
+    const records = this.store.getAllStates() as Record<string, PresenceRecord | undefined>;
+    const peers: PeerPresence[] = [];
+    for (const [peerId, record] of Object.entries(records)) {
+      if (!record || peerId === this.doc.peerIdStr) continue;
+      const color = /^#[0-9A-Fa-f]{6}$/.test(record.user?.color ?? "")
+        ? record.user.color
+        : "#64748B";
+      peers.push({
+        peerId,
+        name: record.user?.name?.trim() || "Anonymous",
+        color,
+        target: record.target ?? null,
+        updatedAt: record.updatedAt ?? 0,
+      });
+    }
+    this.options.onPeers(peers);
+  }
+
+  async flush(): Promise<void> {
+    await this.checkpoint(this.sequence - 1);
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.localUnsubscribe?.();
+    for (const unsubscribe of this.unsubscribes) unsubscribe();
+    void this.ephemeralRoom?.destroy().catch(() => undefined);
+    void this.documentRoom?.destroy().catch(() => undefined);
+    this.client?.destroy();
+    this.store.destroy();
+  }
+}

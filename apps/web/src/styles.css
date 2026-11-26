@@ -1,0 +1,53 @@
+:root {
+  color-scheme: light;
+  --bg: #f7f4ed;
+  --paper: #fffdf8;
+  --ink: #1c1917;
+  --muted: #78716c;
+  --line: #e7e1d6;
+  --accent: #0f766e;
+  --danger: #b91c1c;
+  font-family: "Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+* {
+  box-sizing: border-box;
+}
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+body {
+  background: var(--bg);
+  color: var(--ink);
+  overflow: hidden;
+}
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+::selection {
+  background: #bfdbfe;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d6cfc2;
+  border-radius: 8px;
+  border: 3px solid var(--bg);
+}
+:focus-visible {
+  outline: 2px solid #0f766e;
+  outline-offset: 2px;
+}

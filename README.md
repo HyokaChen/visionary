@@ -1,2 +1,86 @@
-# visionary
-纯 pixijs 绘制的多维表格/富文本文档
+# Visionary
+
+Canvas-native documents, databases and presentations — built with **Vue 3.5**, **PixiJS 8**, **Loro CRDT**, and **ASP.NET Core 10**.
+
+Every visible character, cell, table, shape and slide is drawn on a Pixi canvas. Vue owns only the application shell, menus, toolbars and the hidden textarea that drives keyboard/IME input. Loro is the only collaborative source of truth; the server's Loro document is the authoritative merge point.
+
+## What is implemented
+
+- **Word-like document**: Notion-style flow blocks (paragraph, headings, lists, todo, quote, code, divider, container, embedded database), rich-text marks, selection, IME-safe input, undo/redo, block split/merge/indent, embedded table blocks.
+- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search and view-local configuration.
+- **Presentation**: 1280×720 free canvas, slide rail, text/shape/image blocks, group/ungroup, resize/rotate, z-order, duplicated slides and fullscreen-style presentation mode.
+- **Collaboration**: official Loro protocol over WebSockets, server-side `LoroCs` room, presence via an ephemeral store, IndexedDB local updates/checkpoints, reconnect and offline editing.
+- **Export**: canonical JSONL (one outermost block/page per line) and PagePack `.vspk` (MessagePack records + offset index + CRC32).
+
+## Repository layout
+
+```text
+apps/web                 Vue application and Pixi renderers
+apps/server              ASP.NET Core 10 server, Loro rooms, SQLite persistence
+apps/server.Tests        xUnit protocol/persistence/seed tests
+packages/core            framework-free schema, Loro mapping, commands, views, JSONL, PagePack
+packages/pixi-editor     text layout, input bridge, flow index, canvas geometry
+apps/server/Seeds        generated .loro seed snapshots (document/database/presentation)
+```
+
+## Requirements
+
+- Node.js ≥ 24 and pnpm 12
+- .NET SDK 10 (`net10.0`)
+- Chromium for Playwright (`pnpm --filter @visionary/web exec playwright install chromium`)
+
+## Run locally
+
+```bash
+pnpm install
+pnpm seed                 # regenerate apps/server/Seeds/*.loro when schema/seed changes
+pnpm dev                  # Vite on :5173 + ASP.NET Core on :5100
+```
+
+Or run the two processes separately:
+
+```bash
+dotnet run --project apps/server --urls http://localhost:5100
+pnpm --filter @visionary/web dev
+```
+
+Open `http://127.0.0.1:5173`. Vite proxies `/api` and `/ws` to `http://localhost:5100`. The SQLite file lives at `apps/server/App_Data/visionary.db`; seeds are imported for every newly created document.
+
+## Verification
+
+```bash
+pnpm test                                  # core, editor primitives, web IndexedDB
+dotnet test apps/server.Tests              # protocol, seed, SQLite and Loro interop
+pnpm --filter @visionary/web build
+pnpm --filter @visionary/web test:e2e      # Playwright smoke flow
+```
+
+The server exposes:
+
+- `GET /api/documents`
+- `POST /api/documents` `{ "kind": "document" | "database" | "presentation", "title": "..." }`
+- `GET /api/documents/{id}`
+- `GET /ws` — Loro sync protocol (`%LOR` and `%EPH` rooms)
+
+## Data and persistence model
+
+- **Authoritative collaborative state:** server Loro snapshot + pending/update log in SQLite. Updates are appended before ACK and broadcast; snapshots compact periodically and on shutdown.
+- **Client cache:** IndexedDB `visionary-local`, containing checkpoints and ordered local updates. A client reconstructs from snapshot → pending → updates, then reconnects and converges with the server.
+- **Exports:** JSONL is canonical, deterministic and one physical line per outermost block/page. PagePack is a derived random-access binary container; neither replaces Loro.
+- **PagePack layout:** `FileHeader(64) / Record* / Index / Footer(64)`, little-endian, UUIDv5 record keys, gzip optional, IEEE CRC-32 and strict fail-closed validation.
+
+## Notes and limits
+
+- This is a single-process, trusted-environment product. There is no login, sharing ACL, multi-node scheduler or binary upload service.
+- Images and attachments are external `http(s)` URLs; unavailable/CORS-blocked images fall back to placeholders.
+- The browser Loro WASM is loaded through the `loro-crdt/browser` entry to avoid bundler-dependent WASM initialization in Vite.
+- Seeds are built once and copied by the server project; the browser never seeds a document and never supplies a snapshot on creation.
+
+## Design references
+
+- Vue `<script setup>` and macros: <https://vuejs.org/api/sfc-script-setup.html>
+- PixiJS text systems: <https://pixijs.com/8.x/guides/components/text>
+- Loro JS API: <https://loro.dev/docs/api/js>
+- Loro sync protocol: <https://github.com/loro-dev/protocol/blob/main/protocol.md>
+- loro-cs: <https://github.com/sensslen/loro-cs>
+- ASP.NET Core WebSockets: <https://learn.microsoft.com/aspnet/core/fundamentals/websockets>

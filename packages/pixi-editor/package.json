@@ -1,0 +1,25 @@
+{
+  "name": "@visionary/pixi-editor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./*": "./src/*.ts"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@visionary/core": "workspace:*",
+    "pixi.js": "8.23.0",
+    "rbush": "4.0.1"
+  },
+  "devDependencies": {
+    "@types/rbush": "4.0.0",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}
