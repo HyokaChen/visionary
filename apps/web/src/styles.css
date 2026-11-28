@@ -1,13 +1,60 @@
 :root {
   color-scheme: light;
-  --bg: #f7f4ed;
-  --paper: #fffdf8;
-  --ink: #1c1917;
-  --muted: #78716c;
-  --line: #e7e1d6;
-  --accent: #0f766e;
-  --danger: #b91c1c;
-  font-family: "Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif;
+  --color-forest-ink: #0a1d08;
+  --color-olive-press: #2b390a;
+  --color-sage-leaf: #4a6d47;
+  --color-deep-teal: #2b6b5e;
+  --color-crimson-specimen: #991e4b;
+  --color-amber-pin: #80581c;
+  --color-linen: #f8f9f5;
+  --color-bone: #eff2e8;
+  --color-mist: #e1e6df;
+  --color-slate-hollow: #2a332a;
+  --color-sage-gray: #6b7860;
+  --color-sage-mist: #a5ac9f;
+  --color-eucalyptus: #c9d5c5;
+  --color-lichen: #c5ccb6;
+  --color-blush: #e3c9d0;
+  --color-sand: #ad9d80;
+  --color-sage-foam: #729d92;
+  --color-rose-clay: #c27c93;
+  --color-surface-glow: #fdfefb;
+  --font-sans: "Inter", "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --font-display: "Newsreader", "Cormorant Garamond", "EB Garamond", Georgia, serif;
+  --font-mono: "Fragment Mono", "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-akkurat: var(--font-sans);
+  --font-newsreader: var(--font-display);
+  --font-fragment-mono: var(--font-mono);
+  --text-tag: 11px;
+  --text-caption: 14px;
+  --text-body-sm: 16px;
+  --text-subheading: 18px;
+  --text-heading-sm: 26px;
+  --text-heading: 30px;
+  --text-heading-lg: 53px;
+  --text-display: 108px;
+  --tracking-display: -0.032em;
+  --tracking-heading: -0.02em;
+  --radius-tags: 9999px;
+  --radius-cards: var(--radius-lg);
+  --radius-buttons: 20px;
+  --page-max-width: 1200px;
+  --section-gap: 96px;
+  --card-padding: 20px;
+  --element-gap: 6px;
+  --radius-sm: 1.5px;
+  --radius-md: 4px;
+  --radius-lg: 10px;
+  --radius-2xl: 20px;
+  --bg: var(--color-linen);
+  --paper: var(--color-surface-glow);
+  --bone: var(--color-bone);
+  --ink: var(--color-forest-ink);
+  --muted: var(--color-sage-gray);
+  --line: var(--color-mist);
+  --accent: var(--color-deep-teal);
+  --danger: var(--color-crimson-specimen);
+  font-family: var(--font-sans);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -22,9 +69,10 @@ body,
   margin: 0;
 }
 body {
-  background: var(--bg);
-  color: var(--ink);
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
   overflow: hidden;
+  font-family: var(--font-sans);
 }
 button,
 input,
@@ -33,7 +81,7 @@ textarea {
   font-family: inherit;
 }
 ::selection {
-  background: #bfdbfe;
+  background: var(--color-eucalyptus);
 }
 ::-webkit-scrollbar {
   width: 10px;
@@ -43,11 +91,11 @@ textarea {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #d6cfc2;
+  background: var(--color-lichen);
   border-radius: 8px;
-  border: 3px solid var(--bg);
+  border: 3px solid var(--color-linen);
 }
 :focus-visible {
-  outline: 2px solid #0f766e;
+  outline: 1.5px solid var(--color-deep-teal);
   outline-offset: 2px;
 }

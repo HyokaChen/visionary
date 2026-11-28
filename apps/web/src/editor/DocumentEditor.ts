@@ -1,6 +1,6 @@
 import { Container, Graphics, Text } from "pixi.js";
 import { createText } from "./pixiText.js";
-import { LoroDoc, UndoManager } from "loro-crdt";
+import { LoroDoc, UndoManager, type LoroEventBatch, type LoroText, type TreeID } from "loro-crdt";
 import type {
   DatabaseBlock,
   DeltaOp,
@@ -12,9 +12,12 @@ import type {
 import {
   BlockCommandError,
   defaultDatabaseData,
+  deltaFromLoroText,
   executeCommand,
   materializeSnapshot,
   newBlockId,
+  readFlowBlock,
+  rootTitle,
   paragraphBlock,
 } from "@visionary/core";
 import {
@@ -31,6 +34,44 @@ import {
 import { createRichTextDisplay } from "./textRender.js";
 import { screenToLocal, type PixiStage } from "./pixi.js";
 
+export interface SlashCommandOption {
+  id: "paragraph" | "heading1" | "heading2" | "heading3" | "bulleted" | "numbered" | "todo" | "quote" | "code" | "divider" | "database";
+  label: string;
+  description: string;
+  shortcut: string;
+}
+
+export interface SlashMenuState {
+  blockId: string;
+  query: string;
+  selectedIndex: number;
+  x: number;
+  y: number;
+  options: SlashCommandOption[];
+}
+
+export interface TextSelectionBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type DocumentSelectionKind = "none" | "title" | "text" | "blocks";
+
+export interface DocumentCaret {
+  blockId: string | null;
+  offset: number;
+  line: number;
+  column: number;
+}
+
+export interface BlockMenuState {
+  blockId: string;
+  x: number;
+  y: number;
+}
+
 export interface DocumentUiState {
   title: string;
   blockType: string;
@@ -39,7 +80,34 @@ export interface DocumentUiState {
   canRedo: boolean;
   activeBlockId: string | null;
   blockCount: number;
+  slash: SlashMenuState | null;
+  selection: TextSelectionBox | null;
+  blockMenu: BlockMenuState | null;
+  selectionKind: DocumentSelectionKind;
+  selectedBlockIds: string[];
+  selectedCharacters: number;
+  selectedWords: number;
+  wordCount: number;
+  characterCount: number;
+  caret: DocumentCaret | null;
+  align: "left" | "center" | "right";
+  indent: number;
+  composing: boolean;
 }
+
+const SLASH_OPTIONS: SlashCommandOption[] = [
+  { id: "paragraph", label: "Text", description: "Plain paragraph", shortcut: "/text" },
+  { id: "heading1", label: "Heading 1", description: "Large section heading", shortcut: "/h1" },
+  { id: "heading2", label: "Heading 2", description: "Medium section heading", shortcut: "/h2" },
+  { id: "heading3", label: "Heading 3", description: "Small section heading", shortcut: "/h3" },
+  { id: "bulleted", label: "Bulleted list", description: "Simple unordered list", shortcut: "/bullet" },
+  { id: "numbered", label: "Numbered list", description: "Ordered sequence", shortcut: "/number" },
+  { id: "todo", label: "To-do", description: "Track a task", shortcut: "/todo" },
+  { id: "quote", label: "Quote", description: "Set text apart", shortcut: "/quote" },
+  { id: "code", label: "Code", description: "Monospace code block", shortcut: "/code" },
+  { id: "divider", label: "Divider", description: "Visual separator", shortcut: "/divider" },
+  { id: "database", label: "Table", description: "Embed a database", shortcut: "/table" },
+];
 
 interface FlatBlock {
   block: FlowBlock;
@@ -63,7 +131,7 @@ type ActiveText =
 
 const PAPER_MIN_WIDTH = 720;
 const PAPER_MAX_WIDTH = 860;
-const TITLE_FONT_SIZE = 40;
+const TITLE_FONT_SIZE = 48;
 const TITLE_TOP = 64;
 const graphemeSegmenter =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
@@ -97,6 +165,31 @@ function textOf(source: FlowBlock | DeltaOp[] | undefined): string {
   return "text" in source ? source.text.map((op) => op.insert).join("") : "";
 }
 
+const wordSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "word" })
+    : null;
+
+function countWords(text: string): number {
+  if (!text.trim()) return 0;
+  if (wordSegmenter) {
+    let count = 0;
+    for (const segment of wordSegmenter.segment(text)) {
+      if (segment.isWordLike) count += 1;
+    }
+    return count;
+  }
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+function countCharacters(text: string): number {
+  return Array.from(text).length;
+}
+
+function blockText(block: FlowBlock): string {
+  return "text" in block ? textOf(block) : "";
+}
+
 export class DocumentEditor implements TextInputHost {
   private readonly stage: PixiStage;
   private readonly doc: LoroDoc;
@@ -111,7 +204,21 @@ export class DocumentEditor implements TextInputHost {
   private index = new FlowLayoutIndex();
   private titleLayout: RichTextLayout | null = null;
   private active: ActiveText | null = null;
-  private selectedId: string | null = null;
+  private selectedIds: string[] = [];
+  private blockSelectionAnchor: string | null = null;
+  private marquee: {
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    moved: boolean;
+    base: string[];
+    startBlockId: string | null;
+  } | null = null;
+  private composing = false;
+  private statsDirty = true;
+  private words = 0;
+  private characters = 0;
   private editing = false;
   private scrollY = 0;
   private contentTop = 0;
@@ -122,13 +229,38 @@ export class DocumentEditor implements TextInputHost {
   private caretVisible = true;
   private blinkTimer: number | null = null;
   private unsubscribe: (() => void) | null = null;
+  private unsubscribeResize: (() => void) | null = null;
   private cleanups: (() => void)[] = [];
   private lastStateKey = "";
   private destroyed = false;
   private readonly root = new Container();
   private readonly background = new Graphics();
   private readonly content = new Container();
+  private readonly hoverLayer = new Container();
   private readonly overlay = new Graphics();
+  private readonly blockViews = new Map<string, Container>();
+  private titleView: Container | null = null;
+  private titleDirty = true;
+  private slash: SlashMenuState | null = null;
+  private blockMenu: BlockMenuState | null = null;
+  private hoveredId: string | null = null;
+  private textSelecting: { kind: "title" | "flow"; blockId?: string; anchor: number } | null = null;
+  private drag: {
+    id: string;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    target: { id: string; side: "before" | "after" } | null;
+  } | null = null;
+
+  private get selectedId(): string | null {
+    return this.selectedIds[this.selectedIds.length - 1] ?? null;
+  }
+
+  private set selectedId(id: string | null) {
+    this.selectedIds = id ? [id] : [];
+    this.blockSelectionAnchor = id;
+  }
 
   constructor(
     stage: PixiStage,
@@ -148,9 +280,16 @@ export class DocumentEditor implements TextInputHost {
     });
     this.input.attach(this);
     stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.content, this.overlay);
+    this.root.addChild(this.background, this.content, this.hoverLayer, this.overlay);
     this.bindPointer();
-    this.unsubscribe = doc.subscribe(() => this.refresh());
+    this.bindBlockSelectionKeyboard();
+    this.unsubscribeResize = this.stage.onResize(() => {
+      if (this.destroyed || !this.snapshot) return;
+      this.layout();
+      this.render(true);
+      this.emitState();
+    });
+    this.unsubscribe = doc.subscribe((batch) => this.handleLoroBatch(batch));
     this.refresh();
     this.blinkTimer = window.setInterval(() => {
       if (!this.editing) return;
@@ -164,6 +303,7 @@ export class DocumentEditor implements TextInputHost {
     this.destroyed = true;
     if (this.blinkTimer) window.clearInterval(this.blinkTimer);
     this.unsubscribe?.();
+    this.unsubscribeResize?.();
     for (const cleanup of this.cleanups) cleanup();
     this.input.destroy();
     this.stage.app.stage.removeChild(this.root);
@@ -185,21 +325,42 @@ export class DocumentEditor implements TextInputHost {
 
   blur(): void {
     this.editing = false;
+    this.closeSlash();
     this.input.blur();
     this.renderOverlay();
     this.stage.render();
   }
 
   scrollTo(blockId: string): void {
-    const placed = this.index.placed().find((item) => item.id === blockId);
-    if (!placed) return;
-    this.scrollY = Math.max(0, this.contentTop + placed.y - 120);
-    this.refresh();
+    const y = this.index.getY(blockId);
+    if (y === undefined) return;
+    this.scrollY = Math.max(0, this.contentTop + y - 120);
+    this.render();
+    this.emitState();
   }
 
   setBlockType(type: TextFlowType | "todo"): void {
     const block = this.activeBlock();
     if (!block) {
+      const selected = this.active?.kind === "title" ? [] : this.topLevelSelectedBlocks();
+      const targets = selected.filter(
+        (item) =>
+          item.block.type !== "database" &&
+          item.block.type !== "divider" &&
+          item.block.type !== "container",
+      );
+      if (targets.length > 0) {
+        for (const item of targets) {
+          executeCommand(this.doc, {
+            kind: "updateFlowBlock",
+            blockId: item.block.id,
+            blockType: type,
+            ...(type === "todo" ? { checked: false } : {}),
+          });
+        }
+        this.refresh();
+        return;
+      }
       this.insertBlock(type);
       return;
     }
@@ -210,7 +371,7 @@ export class DocumentEditor implements TextInputHost {
       blockType: type,
       ...(type === "todo" ? { checked: false } : {}),
     });
-    this.refresh();
+    this.render();
     this.refocus();
   }
 
@@ -309,28 +470,402 @@ export class DocumentEditor implements TextInputHost {
         marks: { [mark]: mark === "link" || mark === "color" ? undefined : true },
       });
     }
-    this.refresh();
+    this.render();
     this.refocus();
   }
 
-  toggleTodoActive(): void {
-    const block = this.activeBlock();
-    if (!block || block.type === "database" || block.type === "divider" || block.type === "container") {
-      return;
-    }
-    if (block.type === "todo") {
+  setTextColor(color: string): void {
+    if (!/^#[0-9a-f]{6}$/i.test(color)) return;
+    const active = this.active;
+    if (!active || active.kind !== "flow") return;
+    const block = this.findBlock(active.blockId);
+    if (!block) return;
+    const start = Math.min(active.anchor, active.focus);
+    const end = Math.max(active.anchor, active.focus);
+    if (start === end) return;
+    executeCommand(this.doc, {
+      kind: "markText",
+      target: { kind: "flow", blockId: block.block.id },
+      start,
+      end,
+      marks: { color },
+    });
+    this.render();
+    this.refocus();
+  }
+
+  setLink(url: string | null): void {
+    const active = this.active;
+    if (!active || active.kind !== "flow") return;
+    const block = this.findBlock(active.blockId);
+    if (!block) return;
+    const start = Math.min(active.anchor, active.focus);
+    const end = Math.max(active.anchor, active.focus);
+    if (start === end) return;
+    if (url === null) {
       executeCommand(this.doc, {
-        kind: "updateFlowBlock",
-        blockId: block.id,
-        blockType: "paragraph",
+        kind: "unmarkText",
+        target: { kind: "flow", blockId: block.block.id },
+        start,
+        end,
+        marks: ["link"],
       });
     } else {
+      const value = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+      executeCommand(this.doc, {
+        kind: "markText",
+        target: { kind: "flow", blockId: block.block.id },
+        start,
+        end,
+        marks: { link: value },
+      });
+    }
+    this.render();
+    this.refocus();
+  }
+
+  convertBlock(id: string, type: TextFlowType | "todo"): void {
+    const block = this.findBlock(id);
+    if (!block || block.block.type === "database" || block.block.type === "divider" || block.block.type === "container") {
+      return;
+    }
+    try {
       executeCommand(this.doc, {
         kind: "updateFlowBlock",
-        blockId: block.id,
-        blockType: "todo",
-        checked: false,
+        blockId: id,
+        blockType: type,
       });
+      this.blockMenu = null;
+      this.selectedId = id;
+      this.refresh();
+    } catch (error) {
+      if (!(error instanceof BlockCommandError)) throw error;
+    }
+  }
+
+
+  clearBlockSelection(): void {
+    if (this.selectedIds.length === 0) return;
+    this.selectedIds = [];
+    this.blockSelectionAnchor = null;
+    this.active = null;
+    this.editing = false;
+    this.input.blur();
+    this.render();
+    this.emitState();
+  }
+
+  editBlockSelection(): void {
+    const target = this.topLevelSelectedBlocks().at(-1);
+    if (!target || !("text" in target.block)) return;
+    const length = textOf(target.block).length;
+    this.selectedIds = [target.block.id];
+    this.blockSelectionAnchor = target.block.id;
+    this.active = { kind: "flow", blockId: target.block.id, anchor: length, focus: length };
+    this.editing = true;
+    this.render();
+    this.refocus();
+  }
+
+  deleteBlockSelection(): void {
+    const selected = this.topLevelSelectedBlocks();
+    if (selected.length === 0) return;
+    const selectedSet = new Set(selected.map((item) => item.block.id));
+    const lastOrder = Math.max(...selected.map((item) => item.order));
+    const firstOrder = Math.min(...selected.map((item) => item.order));
+    const fallback =
+      this.blocks.find((item) => item.order > lastOrder && !selectedSet.has(item.block.id)) ??
+      this.blocks
+        .filter((item) => item.order < firstOrder && !selectedSet.has(item.block.id))
+        .at(-1) ??
+      null;
+    for (const item of [...selected].sort((a, b) => b.order - a.order)) {
+      try {
+        executeCommand(this.doc, { kind: "deleteFlowBlock", blockId: item.block.id });
+      } catch (error) {
+        if (!(error instanceof BlockCommandError)) throw error;
+      }
+    }
+    this.selectedIds = [];
+    this.blockSelectionAnchor = null;
+    this.active = null;
+    this.editing = false;
+    this.input.blur();
+    this.refresh();
+    if (fallback && this.findBlock(fallback.block.id)) {
+      this.selectedIds = [fallback.block.id];
+      this.blockSelectionAnchor = fallback.block.id;
+      this.render();
+      this.emitState();
+    }
+  }
+
+  duplicateBlockSelection(): void {
+    const selected = this.topLevelSelectedBlocks();
+    if (selected.length === 0) return;
+    const created: string[] = [];
+    for (const item of selected) {
+      try {
+        const result = executeCommand(this.doc, {
+          kind: "duplicateFlowBlock",
+          blockId: item.block.id,
+        });
+        created.push(...(result.newBlockIds ?? []));
+      } catch (error) {
+        if (!(error instanceof BlockCommandError)) throw error;
+      }
+    }
+    if (created.length === 0) return;
+    this.selectedIds = created;
+    this.blockSelectionAnchor = created[0] ?? null;
+    this.active = null;
+    this.editing = false;
+    this.input.blur();
+    this.refresh();
+  }
+
+  setSelectionAlign(align: "left" | "center" | "right"): void {
+    const targets = this.active?.kind === "flow"
+      ? [this.findBlock(this.active.blockId)].filter((item): item is FlatBlock => Boolean(item))
+      : this.topLevelSelectedBlocks();
+    const candidates = targets.filter(
+      (item) =>
+        item.block.type !== "database" &&
+        item.block.type !== "divider" &&
+        item.block.type !== "container",
+    );
+    if (candidates.length === 0) return;
+    for (const item of candidates) {
+      executeCommand(this.doc, {
+        kind: "updateFlowBlock",
+        blockId: item.block.id,
+        align,
+      });
+    }
+    this.refresh();
+    if (this.active) this.refocus();
+  }
+
+  moveBlockSelection(direction: -1 | 1, extend = false): void {
+    if (this.selectedIds.length === 0) return;
+    if (extend) {
+      const anchorId = this.blockSelectionAnchor ?? this.selectedIds[0];
+      const edgeId = direction > 0 ? this.selectedIds[this.selectedIds.length - 1] : this.selectedIds[0];
+      const edge = this.findBlock(edgeId);
+      if (!edge) return;
+      const next = this.blocks[edge.order + direction];
+      if (!next) return;
+      this.selectBlockIds(this.blockIdsBetween(anchorId, next.block.id), anchorId);
+      return;
+    }
+    const current = this.findBlock(this.selectedIds[this.selectedIds.length - 1]);
+    if (!current) return;
+    const next = this.blocks[current.order + direction];
+    if (!next) return;
+    this.selectedIds = [next.block.id];
+    this.blockSelectionAnchor = next.block.id;
+    this.active = null;
+    this.editing = false;
+    this.input.blur();
+    this.render();
+    this.emitState();
+  }
+
+  selectAllBlocks(): void {
+    if (this.blocks.length === 0) return;
+    this.selectedIds = this.blocks.map((item) => item.block.id);
+    this.blockSelectionAnchor = this.blocks[0]?.block.id ?? null;
+    this.active = null;
+    this.editing = false;
+    this.input.blur();
+    this.render();
+    this.emitState();
+  }
+
+  private orderedSelectedBlocks(): FlatBlock[] {
+    const selected = new Set(this.selectedIds);
+    return this.blocks.filter((item) => selected.has(item.block.id));
+  }
+
+  private topLevelSelectedBlocks(): FlatBlock[] {
+    const selected = new Set(this.selectedIds);
+    return this.blocks.filter((item) => selected.has(item.block.id) && !this.hasSelectedAncestor(item, selected));
+  }
+
+  private hasSelectedAncestor(block: FlatBlock, selected: Set<string>): boolean {
+    let parentId = block.parentId;
+    while (parentId) {
+      if (selected.has(parentId)) return true;
+      parentId = this.findBlock(parentId)?.parentId ?? null;
+    }
+    return false;
+  }
+
+  private blockIdsBetween(anchorId: string, focusId: string): string[] {
+    const anchor = this.findBlock(anchorId);
+    const focus = this.findBlock(focusId);
+    if (!anchor || !focus) return [];
+    const start = Math.min(anchor.order, focus.order);
+    const end = Math.max(anchor.order, focus.order);
+    return this.blocks.slice(start, end + 1).map((item) => item.block.id);
+  }
+
+  private selectBlockIds(ids: string[], anchorId: string | null): void {
+    const selected = new Set(ids);
+    this.selectedIds = this.blocks.filter((item) => selected.has(item.block.id)).map((item) => item.block.id);
+    this.blockSelectionAnchor = anchorId && selected.has(anchorId) ? anchorId : this.selectedIds[0] ?? null;
+    this.active = null;
+    this.editing = false;
+    this.input.blur();
+    this.render();
+    this.emitState();
+  }
+
+  private beginBlockMarquee(point: { x: number; y: number }, additive: boolean): void {
+    const contentY = point.y + this.scrollY - this.contentTop;
+    const startBlockId =
+      this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height)?.id ??
+      null;
+    this.marquee = {
+      startX: point.x,
+      startY: point.y,
+      x: point.x,
+      y: point.y,
+      moved: false,
+      base: additive ? [...this.selectedIds] : [],
+      startBlockId,
+    };
+    if (!additive) this.selectedIds = [];
+    this.blockSelectionAnchor = startBlockId;
+    this.active = null;
+    this.editing = false;
+    this.closeSlash();
+    this.input.blur();
+    this.render();
+    this.emitState();
+  }
+
+  private updateBlockMarquee(point: { x: number; y: number }): void {
+    if (!this.marquee) return;
+    if (Math.hypot(point.x - this.marquee.startX, point.y - this.marquee.startY) > 4) {
+      this.marquee.moved = true;
+    }
+    this.marquee.x = point.x;
+    this.marquee.y = point.y;
+    if (!this.marquee.moved) {
+      this.render();
+      return;
+    }
+    const top = Math.min(this.marquee.startY, this.marquee.y);
+    const bottom = Math.max(this.marquee.startY, this.marquee.y);
+    const inBand = this.blocks.filter((item) => {
+      const y = this.index.getY(item.block.id);
+      if (y === undefined) return false;
+      const screenTop = this.contentTop + y - this.scrollY;
+      return screenTop < bottom && screenTop + item.height > top;
+    });
+    const merged = new Set([...this.marquee.base, ...inBand.map((item) => item.block.id)]);
+    this.selectedIds = this.blocks.filter((item) => merged.has(item.block.id)).map((item) => item.block.id);
+    this.blockSelectionAnchor = this.selectedIds[0] ?? null;
+    this.render();
+    this.emitState();
+  }
+
+  private finishBlockMarquee(): void {
+    const marquee = this.marquee;
+    if (!marquee) return;
+    this.marquee = null;
+    if (!marquee.moved) {
+      if (marquee.startBlockId && this.findBlock(marquee.startBlockId)) {
+        this.selectedIds = [marquee.startBlockId];
+        this.blockSelectionAnchor = marquee.startBlockId;
+      } else {
+        this.selectedIds = [];
+        this.blockSelectionAnchor = null;
+      }
+    } else if (marquee.startBlockId) {
+      this.blockSelectionAnchor = marquee.startBlockId;
+    }
+    this.render();
+    this.emitState();
+  }
+
+  private blockSelectionText(): string {
+    return this.orderedSelectedBlocks()
+      .map((item) => {
+        if (item.block.type === "database") return item.block.props.name;
+        if (item.block.type === "divider" || item.block.type === "container") return "";
+        return blockText(item.block);
+      })
+      .filter((text) => text.length > 0)
+      .join("\n");
+  }
+
+  private blockSelectionBox(): TextSelectionBox | null {
+    const selected = this.orderedSelectedBlocks();
+    if (selected.length === 0) return null;
+    const boxes = selected
+      .map((item) => {
+        const y = this.index.getY(item.block.id);
+        if (y === undefined) return null;
+        return {
+          x: this.paperX + this.padding - 10,
+          y: this.contentTop + y - this.scrollY,
+          width: this.contentWidth + 20,
+          height: Math.max(24, item.height),
+        };
+      })
+      .filter((box): box is TextSelectionBox => box !== null);
+    if (boxes.length === 0) return null;
+    const minX = Math.min(...boxes.map((box) => box.x));
+    const minY = Math.min(...boxes.map((box) => box.y));
+    const maxX = Math.max(...boxes.map((box) => box.x + box.width));
+    const maxY = Math.max(...boxes.map((box) => box.y + box.height));
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+  }
+
+  private selectionText(): string {
+    if (!this.active && this.selectedIds.length > 0) return this.blockSelectionText();
+    const active = this.active;
+    if (!active) return "";
+    if (active.kind === "title") {
+      const title = this.snapshot?.manifest.title ?? "";
+      return title.slice(Math.min(active.anchor, active.focus), Math.max(active.anchor, active.focus));
+    }
+    const block = this.findBlock(active.blockId);
+    if (!block) return "";
+    return textOf(block.block).slice(
+      Math.min(active.anchor, active.focus),
+      Math.max(active.anchor, active.focus),
+    );
+  }
+  toggleTodoActive(): void {
+    const block = this.activeBlock();
+    const targets = block
+      ? [this.findBlock(block.id)].filter((item): item is FlatBlock => Boolean(item))
+      : this.topLevelSelectedBlocks();
+    const candidates = targets.filter(
+      (item) =>
+        item.block.type !== "database" &&
+        item.block.type !== "divider" &&
+        item.block.type !== "container",
+    );
+    if (candidates.length === 0) return;
+    for (const item of candidates) {
+      if (item.block.type === "todo") {
+        executeCommand(this.doc, {
+          kind: "updateFlowBlock",
+          blockId: item.block.id,
+          blockType: "paragraph",
+        });
+      } else {
+        executeCommand(this.doc, {
+          kind: "updateFlowBlock",
+          blockId: item.block.id,
+          blockType: "todo",
+          checked: false,
+        });
+      }
     }
     this.refresh();
   }
@@ -377,7 +912,8 @@ export class DocumentEditor implements TextInputHost {
     if (active.kind === "title") {
       executeCommand(this.doc, { kind: "replaceTitle", start, end, insert: text });
       this.active = { kind: "title", anchor: start + text.length, focus: start + text.length };
-      this.refresh();
+      this.closeSlash();
+      this.render();
       this.refocus();
       return;
     }
@@ -394,8 +930,53 @@ export class DocumentEditor implements TextInputHost {
       anchor: start + text.length,
       focus: start + text.length,
     };
-    this.refresh();
+    this.render();
     this.refocus();
+    if (this.applyMarkdownShortcut(active.blockId)) {
+      this.updateSlashMenu();
+      this.emitState();
+      return;
+    }
+    this.updateSlashMenu();
+    this.emitState();
+  }
+
+  private applyMarkdownShortcut(blockId: string): boolean {
+    const active = this.active;
+    const block = this.findBlock(blockId);
+    if (!active || active.kind !== "flow" || !block || !("text" in block.block)) return false;
+    const text = textOf(block.block);
+    if (active.focus !== text.length) return false;
+    const rules: { prefix: string; type: TextFlowType | "todo" }[] = [
+      { prefix: "# ", type: "heading1" },
+      { prefix: "## ", type: "heading2" },
+      { prefix: "### ", type: "heading3" },
+      { prefix: "- ", type: "bulleted" },
+      { prefix: "* ", type: "bulleted" },
+      { prefix: "1. ", type: "numbered" },
+      { prefix: "[] ", type: "todo" },
+      { prefix: "> ", type: "quote" },
+    ];
+    const rule = rules.find((item) => text === item.prefix);
+    if (!rule) return false;
+    executeCommand(this.doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId },
+      start: 0,
+      end: rule.prefix.length,
+      insert: "",
+    });
+    executeCommand(this.doc, {
+      kind: "updateFlowBlock",
+      blockId,
+      blockType: rule.type,
+      ...(rule.type === "todo" ? { checked: false } : {}),
+    });
+    this.active = { kind: "flow", blockId, anchor: 0, focus: 0 };
+    this.selectedId = blockId;
+    this.render();
+    this.refocus();
+    return true;
   }
 
   deleteBackward(): void {
@@ -435,7 +1016,7 @@ export class DocumentEditor implements TextInputHost {
           focus: result.selection.focus.offset,
         };
         this.selectedId = result.selection.focus.blockId;
-        this.refresh();
+        this.render();
         this.refocus();
       }
     } catch (error) {
@@ -472,6 +1053,21 @@ export class DocumentEditor implements TextInputHost {
   handleKey(event: KeyboardEvent): boolean {
     const active = this.active;
     if (!active) return false;
+    if (this.slash) {
+      if (event.key === "Escape") {
+        this.closeSlash();
+        return true;
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        this.setSlashIndex((this.slash.selectedIndex + delta + this.slash.options.length) % this.slash.options.length);
+        return true;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        this.chooseSlash(this.slash.selectedIndex);
+        return true;
+      }
+    }
     const isMod = event.metaKey || event.ctrlKey;
     if (isMod) {
       const key = event.key.toLowerCase();
@@ -481,6 +1077,23 @@ export class DocumentEditor implements TextInputHost {
       }
       if (key === "e") {
         this.toggleMark("code");
+        return true;
+      }
+      if (key === "a") {
+        if (active.kind === "title") {
+          const length = this.snapshot?.manifest.title.length ?? 0;
+          this.active = { kind: "title", anchor: 0, focus: length };
+        } else {
+          const flat = this.findBlock(active.blockId);
+          if (flat && "text" in flat.block) {
+            const length = textOf(flat.block).length;
+            this.active = { kind: "flow", blockId: active.blockId, anchor: 0, focus: length };
+            this.selectedId = active.blockId;
+          }
+        }
+        this.renderOverlay();
+        this.focusInput();
+        this.emitState();
         return true;
       }
       if (key === "z") {
@@ -556,25 +1169,34 @@ export class DocumentEditor implements TextInputHost {
     }
     if (event.key === "PageUp") {
       this.scrollY = Math.max(0, this.scrollY - this.stage.height * 0.8);
-      this.refresh();
+      this.render();
+      this.emitState();
       return true;
     }
     if (event.key === "PageDown") {
       this.scrollY = Math.min(this.maxScroll(), this.scrollY + this.stage.height * 0.8);
-      this.refresh();
+      this.render();
+      this.emitState();
       return true;
     }
     return false;
   }
 
   copySelection(): Promise<string> {
+    if (!this.active && this.selectedIds.length > 0) {
+      return Promise.resolve(this.blockSelectionText());
+    }
     const active = this.active;
     if (!active) return Promise.resolve("");
-    const text = this.selectionText();
-    return Promise.resolve(text);
+    return Promise.resolve(this.selectionText());
   }
 
   cutSelection(): Promise<string> {
+    if (!this.active && this.selectedIds.length > 0) {
+      const text = this.blockSelectionText();
+      this.deleteBlockSelection();
+      return Promise.resolve(text);
+    }
     const text = this.selectionText();
     this.deleteSelection();
     return Promise.resolve(text);
@@ -593,6 +1215,7 @@ export class DocumentEditor implements TextInputHost {
   focusChanged(focused: boolean): void {
     if (!focused) {
       this.editing = false;
+      this.closeSlash();
       this.ensureTitle();
       this.renderOverlay();
       this.stage.render();
@@ -603,29 +1226,22 @@ export class DocumentEditor implements TextInputHost {
     if (!this.snapshot) return;
     if (this.snapshot.manifest.title.trim().length > 0) return;
     executeCommand(this.doc, { kind: "replaceTitle", start: 0, end: 0, insert: "Untitled" });
-    this.refresh();
+    this.render();
   }
 
-  compositionPreview(_text: string | null): void {
-    // The final composition is committed once on compositionend.
+  compositionPreview(text: string | null): void {
+    const composing = text !== null;
+    if (composing === this.composing) return;
+    this.composing = composing;
+    this.emitState();
   }
 
-  private selectionText(): string {
-    const active = this.active;
-    if (!active) return "";
-    if (active.kind === "title") {
-      const title = this.snapshot?.manifest.title ?? "";
-      return title.slice(Math.min(active.anchor, active.focus), Math.max(active.anchor, active.focus));
-    }
-    const block = this.findBlock(active.blockId);
-    if (!block) return "";
-    return textOf(block.block).slice(
-      Math.min(active.anchor, active.focus),
-      Math.max(active.anchor, active.focus),
-    );
-  }
 
   private deleteSelection(): void {
+    if (!this.active && this.selectedIds.length > 0) {
+      this.deleteBlockSelection();
+      return;
+    }
     const active = this.active;
     if (!active || active.anchor === active.focus) return;
     this.replaceRange(
@@ -655,7 +1271,7 @@ export class DocumentEditor implements TextInputHost {
           blockId: block.block.id,
           blockType: "paragraph",
         });
-        this.refresh();
+        this.render();
         this.refocus();
         return;
       }
@@ -683,7 +1299,7 @@ export class DocumentEditor implements TextInputHost {
         this.active = { kind: "flow", blockId: nextId, anchor: 0, focus: 0 };
         this.selectedId = nextId;
       }
-      this.refresh();
+      this.render();
       this.refocus();
     } catch (error) {
       if (!(error instanceof BlockCommandError)) throw error;
@@ -705,7 +1321,7 @@ export class DocumentEditor implements TextInputHost {
       if (direction === "home") focus = 0;
       if (direction === "end") focus = text.length;
       this.active = { kind: "title", anchor, focus };
-      this.refresh();
+      this.render();
       this.refocus();
       return;
     }
@@ -733,7 +1349,7 @@ export class DocumentEditor implements TextInputHost {
       focus = block.layout.hitTest({ x: caret.x, y: targetY });
     }
     this.active = { kind: "flow", blockId: active.blockId, anchor, focus };
-    this.refresh();
+    this.render();
     this.refocus();
   }
 
@@ -752,7 +1368,7 @@ export class DocumentEditor implements TextInputHost {
       };
       this.selectedId = next.block.id;
     }
-    this.refresh();
+    this.render();
     this.refocus();
   }
 
@@ -780,7 +1396,7 @@ export class DocumentEditor implements TextInputHost {
         afterId: parent.block.id,
       });
     }
-    this.refresh();
+    this.render();
     this.refocus();
   }
 
@@ -818,24 +1434,178 @@ export class DocumentEditor implements TextInputHost {
   private bindPointer(): void {
     const canvas = this.stage.app.canvas;
     const onPointerDown = (event: PointerEvent) => this.pointerDown(event);
+    const onPointerMove = (event: PointerEvent) => this.pointerMove(event);
+    const onPointerUp = (event: PointerEvent) => this.pointerUp(event);
+    const onPointerLeave = () => {
+      if (this.drag || this.marquee) return;
+      if (this.hoveredId) {
+        this.hoveredId = null;
+        this.render();
+      }
+    };
     const onWheel = (event: WheelEvent) => {
       if (event.ctrlKey || event.metaKey) return;
       event.preventDefault();
       this.scrollY = Math.max(0, Math.min(this.maxScroll(), this.scrollY + event.deltaY));
-      this.refresh();
+      this.render();
+      this.emitState();
     };
     canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerleave", onPointerLeave);
+    canvas.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointerup", onPointerUp);
     canvas.addEventListener("wheel", onWheel, { passive: false });
     this.cleanups.push(() => {
       canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("wheel", onWheel);
     });
+  }
+
+  private bindBlockSelectionKeyboard(): void {
+    const handler = (event: KeyboardEvent) => {
+      if (this.destroyed || this.editing || this.active) return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        target.closest("input, textarea, select, button, a, [contenteditable='true'], [role='dialog'], .popover")
+      ) {
+        return;
+      }
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        if (this.blocks.length > 0) this.selectAllBlocks();
+        return;
+      }
+      if (this.selectedIds.length === 0) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        this.clearBlockSelection();
+        return;
+      }
+      if (event.key === "Backspace" || event.key === "Delete") {
+        event.preventDefault();
+        this.deleteBlockSelection();
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        this.editBlockSelection();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) this.redo();
+        else this.undo();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === "d") {
+        event.preventDefault();
+        this.duplicateBlockSelection();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === "c") {
+        event.preventDefault();
+        void this.copySelection().then((text) => {
+          if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
+        });
+        return;
+      }
+      if (mod && event.key.toLowerCase() === "x") {
+        event.preventDefault();
+        void this.cutSelection().then((text) => {
+          if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
+        });
+        return;
+      }
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        this.moveBlockSelection(event.key === "ArrowUp" ? -1 : 1, event.shiftKey);
+      }
+    };
+    window.addEventListener("keydown", handler);
+    this.cleanups.push(() => window.removeEventListener("keydown", handler));
   }
 
   private pointerDown(event: PointerEvent): void {
     if (!this.snapshot) return;
     event.preventDefault();
+    if (this.blockMenu) {
+      this.blockMenu = null;
+      this.emitState();
+    }
     const point = screenToLocal(this.stage.app.canvas, event);
+    const control = this.hitHoverControl(point);
+    if (control && this.hoveredId) {
+      const block = this.findBlock(this.hoveredId);
+      if (!block) return;
+      if (control === "add") {
+        this.active = { kind: "flow", blockId: block.block.id, anchor: 0, focus: 0 };
+        this.selectedId = block.block.id;
+        this.insertBlock("paragraph");
+        return;
+      }
+      this.closeSlash();
+      this.input.blur();
+      this.editing = false;
+      this.active = null;
+      if (event.shiftKey) {
+        const anchorId =
+          this.blockSelectionAnchor ?? this.selectedIds[0] ?? block.block.id;
+        this.selectBlockIds(this.blockIdsBetween(anchorId, block.block.id), anchorId);
+        return;
+      }
+      if (event.metaKey || event.ctrlKey) {
+        const exists = this.selectedIds.includes(block.block.id);
+        const next = exists
+          ? this.selectedIds.filter((id) => id !== block.block.id)
+          : [...this.selectedIds, block.block.id];
+        this.selectBlockIds(next, block.block.id);
+        return;
+      }
+      this.selectedId = block.block.id;
+      this.drag = {
+        id: block.block.id,
+        startX: point.x,
+        startY: point.y,
+        moved: false,
+        target: null,
+      };
+      this.stage.app.canvas.setPointerCapture(event.pointerId);
+      this.stage.app.canvas.style.cursor = "grabbing";
+      this.render();
+      return;
+    }
+    const inMargin =
+      point.x < this.paperX + this.padding - 4 ||
+      point.x > this.paperX + this.padding + this.contentWidth + 4;
+    if (event.button === 0 && inMargin) {
+      const marginY = point.y + this.scrollY - this.contentTop;
+      const marginBlock = this.index
+        .placed()
+        .find((item) => marginY >= item.y && marginY < item.y + item.height);
+      if (marginBlock && event.shiftKey) {
+        const anchorId = this.blockSelectionAnchor ?? marginBlock.id;
+        this.selectBlockIds(this.blockIdsBetween(anchorId, marginBlock.id), anchorId);
+        return;
+      }
+      if (marginBlock && (event.metaKey || event.ctrlKey)) {
+        const exists = this.selectedIds.includes(marginBlock.id);
+        this.selectBlockIds(
+          exists ? this.selectedIds.filter((id) => id !== marginBlock.id) : [...this.selectedIds, marginBlock.id],
+          marginBlock.id,
+        );
+        return;
+      }
+      this.beginBlockMarquee(point, false);
+      this.stage.app.canvas.setPointerCapture(event.pointerId);
+      return;
+    }
     const contentY = point.y + this.scrollY - this.contentTop;
     const titleY = TITLE_TOP - this.scrollY;
     if (
@@ -848,11 +1618,15 @@ export class DocumentEditor implements TextInputHost {
           x: point.x - (this.paperX + this.padding),
           y: point.y - titleY,
         }) ?? 0;
-      this.active = { kind: "title", anchor: offset, focus: offset };
+      const anchor = event.shiftKey && this.active?.kind === "title" ? this.active.anchor : offset;
+      this.active = { kind: "title", anchor, focus: offset };
+      this.textSelecting = { kind: "title", anchor };
       this.selectedId = null;
       this.editing = true;
-      this.refresh();
+      this.closeSlash();
+      this.render();
       this.refocus();
+      this.emitState();
       return;
     }
     const placed = this.index.placed();
@@ -861,7 +1635,7 @@ export class DocumentEditor implements TextInputHost {
       this.active = null;
       this.selectedId = null;
       this.blur();
-      this.refresh();
+      this.render();
       return;
     }
     const block = this.findBlock(item.id);
@@ -871,16 +1645,304 @@ export class DocumentEditor implements TextInputHost {
     if (!block.layout) {
       this.active = null;
       this.editing = false;
-      this.refresh();
+      this.render();
       return;
     }
     const localY = contentY - item.y - block.marginTop;
     const localX = point.x - block.textX;
     const offset = block.layout.hitTest({ x: localX, y: Math.max(0, localY) });
-    this.active = { kind: "flow", blockId: block.block.id, anchor: offset, focus: offset };
+    const anchor =
+      event.shiftKey && this.active?.kind === "flow" && this.active.blockId === block.block.id
+        ? this.active.anchor
+        : offset;
+    this.active = { kind: "flow", blockId: block.block.id, anchor, focus: offset };
+    this.textSelecting = { kind: "flow", blockId: block.block.id, anchor };
     this.editing = true;
-    this.refresh();
+    this.render();
     this.refocus();
+    this.updateSlashMenu();
+    this.emitState();
+  }
+
+  private pointerMove(event: PointerEvent): void {
+    if (!this.snapshot) return;
+    const point = screenToLocal(this.stage.app.canvas, event);
+    if (this.marquee) {
+      this.updateBlockMarquee(point);
+      return;
+    }
+    if (this.drag) {
+      if (Math.hypot(point.x - this.drag.startX, point.y - this.drag.startY) > 4) {
+        this.drag.moved = true;
+      }
+      const contentY = point.y + this.scrollY - this.contentTop;
+      const entry = this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height);
+      if (!entry) {
+        this.drag.target = null;
+      } else {
+        const flat = this.findBlock(entry.id);
+        if (flat) {
+          const local = contentY - entry.y;
+          this.drag.target = {
+            id: flat.block.id,
+            side: local < entry.height / 2 ? "before" : "after",
+          };
+        }
+      }
+      this.render();
+      return;
+    }
+    if (this.textSelecting) {
+      if (this.textSelecting.kind === "title" && this.titleLayout) {
+        const titleY = TITLE_TOP - this.scrollY;
+        const offset = this.titleLayout.hitTest({
+          x: point.x - (this.paperX + this.padding),
+          y: point.y - titleY,
+        });
+        this.active = { kind: "title", anchor: this.textSelecting.anchor, focus: offset };
+      } else if (this.textSelecting.kind === "flow" && this.textSelecting.blockId) {
+        const flat = this.findBlock(this.textSelecting.blockId);
+        const blockY = this.index.getY(this.textSelecting.blockId);
+        if (flat?.layout && blockY !== undefined) {
+          const localY = point.y + this.scrollY - this.contentTop - blockY - flat.marginTop;
+          const offset = flat.layout.hitTest({
+            x: point.x - flat.textX,
+            y: Math.max(0, localY),
+          });
+          this.active = {
+            kind: "flow",
+            blockId: this.textSelecting.blockId,
+            anchor: this.textSelecting.anchor,
+            focus: offset,
+          };
+        }
+      }
+      this.renderOverlay();
+      this.focusInput();
+      this.emitState();
+      this.stage.render();
+      return;
+    }
+    const contentY = point.y + this.scrollY - this.contentTop;
+    const entry = this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height);
+    const next = entry && this.findBlock(entry.id) ? entry.id : null;
+    if (next !== this.hoveredId) {
+      this.hoveredId = next;
+      this.stage.app.canvas.style.cursor = "default";
+      this.render();
+    }
+    const control = this.hitHoverControl(point);
+    this.stage.app.canvas.style.cursor = control === "grip" ? "grab" : control === "add" ? "pointer" : "default";
+  }
+
+  private pointerUp(_event: PointerEvent): void {
+    if (this.marquee) {
+      this.finishBlockMarquee();
+      return;
+    }
+    if (this.textSelecting) {
+      this.textSelecting = null;
+      this.emitState();
+      this.renderOverlay();
+      this.stage.render();
+      return;
+    }
+    const drag = this.drag;
+    if (!drag) return;
+    this.drag = null;
+    this.hoveredId = null;
+    this.stage.app.canvas.style.cursor = "default";
+    try {
+      const target = drag.target;
+      if (!drag.moved) {
+        const block = this.findBlock(drag.id);
+        const y = this.index.getY(drag.id);
+        if (block && y !== undefined) {
+          this.blockMenu = {
+            blockId: drag.id,
+            x: Math.max(12, drag.startX - 210),
+            y: Math.min(window.innerHeight - 200, drag.startY + 24),
+          };
+          this.emitState();
+        }
+        return;
+      }
+      if (!target || target.id === drag.id) return;
+      const targetBlock = this.findBlock(target.id);
+      if (!targetBlock) return;
+      const parentId = targetBlock.parentId;
+      let afterId: string | null = null;
+      if (target.side === "after") {
+        afterId = targetBlock.block.id;
+      } else {
+        const siblings = this.blocks.filter((item) => item.parentId === parentId);
+        const index = siblings.findIndex((item) => item.block.id === targetBlock.block.id);
+        afterId = index > 0 ? siblings[index - 1].block.id : null;
+      }
+      executeCommand(this.doc, {
+        kind: "moveFlowBlock",
+        blockId: drag.id,
+        parentId,
+        afterId,
+      });
+    } catch (error) {
+      if (!(error instanceof BlockCommandError)) console.error("Block drag failed", error);
+    } finally {
+      this.render();
+    }
+  }
+
+  private hitHoverControl(point: { x: number; y: number }): "add" | "grip" | null {
+    if (!this.hoveredId || this.drag) return null;
+    const block = this.findBlock(this.hoveredId);
+    const y = this.index.getY(this.hoveredId);
+    if (!block || y === undefined) return null;
+    const top = this.contentTop + y - this.scrollY;
+    const x = this.paperX + this.padding - 58;
+    if (point.y < top + 1 || point.y > top + 28) return null;
+    if (point.x >= x && point.x <= x + 22) return "add";
+    if (point.x >= x + 25 && point.x <= x + 47) return "grip";
+    return null;
+  }
+
+  private renderHoverControls(): void {
+    this.hoverLayer.removeChildren().forEach((child) => child.destroy({ children: true }));
+    if (!this.snapshot || !this.hoveredId || this.drag || this.textSelecting) return;
+    if (this.active && this.active.anchor !== this.active.focus) return;
+    const block = this.findBlock(this.hoveredId);
+    const blockY = this.index.getY(this.hoveredId);
+    if (!block || blockY === undefined) return;
+    const y = this.contentTop + blockY - this.scrollY + 2;
+    const x = this.paperX + this.padding - 58;
+    const controls = [
+      { x, glyph: "+" },
+      { x: x + 25, glyph: "⋮⋮" },
+    ];
+    for (const control of controls) {
+      this.hoverLayer.addChild(
+        new Graphics()
+          .roundRect(control.x, y, 22, 22, 5)
+          .fill({ color: 0xfdfefb })
+          .stroke({ color: 0xe1e6df, width: 1 }),
+      );
+      if (control.glyph === "+") {
+        const label = createText({
+          text: "+",
+          style: { fontFamily: "Inter", fontSize: 14, fontWeight: 500, fill: 0x6b7860 },
+        });
+        label.x = control.x + 7;
+        label.y = y + 3;
+        this.hoverLayer.addChild(label);
+      } else {
+        const dots = new Graphics();
+        for (const column of [8, 14]) {
+          for (const row of [8, 12, 16]) {
+            dots.circle(control.x + column, y + row, 1.1).fill({ color: 0x6b7860 });
+          }
+        }
+        this.hoverLayer.addChild(dots);
+      }
+    }
+  }
+
+  private renderDropIndicator(): void {
+    if (!this.drag?.moved || !this.drag.target) return;
+    const block = this.findBlock(this.drag.target.id);
+    const y = this.index.getY(this.drag.target.id);
+    if (!block || y === undefined) return;
+    const top = this.contentTop + y - this.scrollY + (this.drag.target.side === "after" ? block.height : 0);
+    this.overlay
+      .rect(this.paperX + this.padding - 8, top, this.contentWidth + 16, 2)
+      .fill({ color: 0x2b6b5e });
+    this.overlay
+      .circle(this.paperX + this.padding - 12, top + 1, 3)
+      .fill({ color: 0x2b6b5e });
+  }
+
+  private handleLoroBatch(batch: LoroEventBatch): void {
+    if (!this.snapshot) {
+      this.refresh();
+      return;
+    }
+    let structural = false;
+    let titleDirty = false;
+    const dirty = new Set<string>();
+    const tree = this.doc.getTree("blocks");
+
+    for (const event of batch.events) {
+      const path = event.path as (string | number)[];
+      if (path[0] === "title") {
+        titleDirty = true;
+        continue;
+      }
+      if (path[0] !== "blocks") continue;
+      if (event.diff.type === "tree" || path.length < 3) {
+        structural = true;
+        continue;
+      }
+      const node = tree.getNodeByID(String(path[1]) as TreeID);
+      if (!node || node.isDeleted()) {
+        structural = true;
+        continue;
+      }
+      const id = String(node.data.get("id") ?? "");
+      const flat = this.findBlock(id);
+      if (!flat) {
+        structural = true;
+        continue;
+      }
+      try {
+        if (event.diff.type === "text" && path[2] === "text" && "text" in flat.block) {
+          const text = node.data.get("text") as LoroText | undefined;
+          if (text) flat.block.text = deltaFromLoroText(text);
+        } else {
+          flat.block = readFlowBlock(node);
+        }
+        dirty.add(id);
+      } catch {
+        structural = true;
+      }
+    }
+
+    if (structural) {
+      this.refresh();
+      return;
+    }
+
+    if (titleDirty) {
+      this.snapshot.manifest.title = rootTitle(this.doc);
+      this.layoutTitle();
+      if (this.active?.kind === "title") {
+        const length = this.snapshot.manifest.title.length;
+        this.active = {
+          kind: "title",
+          anchor: Math.min(this.active.anchor, length),
+          focus: Math.min(this.active.focus, length),
+        };
+      }
+    }
+    for (const id of dirty) {
+      const flat = this.findBlock(id);
+      if (!flat) continue;
+      this.layoutBlock(flat);
+      this.index.updateHeight(id, flat.height);
+      if (this.active?.kind === "flow" && this.active.blockId === id) {
+        const length = textOf(flat.block).length;
+        this.active = {
+          kind: "flow",
+          blockId: id,
+          anchor: Math.min(this.active.anchor, length),
+          focus: Math.min(this.active.focus, length),
+        };
+      }
+    }
+    if (titleDirty || dirty.size > 0) this.statsDirty = true;
+    if (titleDirty || dirty.size > 0) {
+      this.render(false, dirty);
+      this.updateSlashMenu();
+      this.emitState();
+      if (this.editing) this.focusInput();
+    }
   }
 
   private refresh(): void {
@@ -888,6 +1950,12 @@ export class DocumentEditor implements TextInputHost {
     const snapshot = materializeSnapshot(this.doc, this.documentId, "document");
     this.snapshot = snapshot;
     this.blocks = this.flatten(snapshot.blocks.filter((block): block is FlowBlock => block.type !== "page"));
+    const existing = new Set(this.blocks.map((item) => item.block.id));
+    this.selectedIds = this.selectedIds.filter((id) => existing.has(id));
+    if (this.blockSelectionAnchor && !existing.has(this.blockSelectionAnchor)) {
+      this.blockSelectionAnchor = this.selectedIds[0] ?? null;
+    }
+    this.statsDirty = true;
     this.layout();
     if (this.active) {
       if (this.active.kind === "flow") {
@@ -911,7 +1979,7 @@ export class DocumentEditor implements TextInputHost {
         };
       }
     }
-    this.render();
+    this.render(true);
     this.emitState();
     if (this.editing) this.focusInput();
   }
@@ -957,6 +2025,20 @@ export class DocumentEditor implements TextInputHost {
     return result;
   }
 
+  private layoutTitle(): void {
+    const title = this.snapshot?.manifest.title ?? "";
+    const titleStyle: BlockTextStyle = {
+      ...flowTextStyle("heading1", "left", this.contentWidth),
+      fontFamily: "serif",
+      fontSize: TITLE_FONT_SIZE,
+      fontWeight: 300,
+      lineHeight: 1.04,
+    };
+    this.titleLayout = layoutRichText([{ insert: title }], titleStyle, this.contentWidth, this.measure);
+    this.contentTop = TITLE_TOP + this.titleLayout.height + 20;
+    this.titleDirty = true;
+  }
+
   private layout(): void {
     const width = this.stage.width;
     const height = this.stage.height;
@@ -965,15 +2047,7 @@ export class DocumentEditor implements TextInputHost {
     this.padding = width < 700 ? 32 : 64;
     this.contentWidth = this.paperWidth - this.padding * 2;
 
-    const title = this.snapshot?.manifest.title ?? "";
-    const titleStyle: BlockTextStyle = {
-      ...flowTextStyle("heading1", "left", this.contentWidth),
-      fontSize: TITLE_FONT_SIZE,
-      fontWeight: 700,
-      lineHeight: 1.2,
-    };
-    this.titleLayout = layoutRichText([{ insert: title }], titleStyle, this.contentWidth, this.measure);
-    this.contentTop = TITLE_TOP + this.titleLayout.height + 20;
+    this.layoutTitle();
 
     for (const flat of this.blocks) {
       this.layoutBlock(flat);
@@ -982,13 +2056,15 @@ export class DocumentEditor implements TextInputHost {
       this.blocks.map((item) => ({ id: item.block.id, height: item.height })),
     );
     this.scrollY = Math.min(this.scrollY, this.maxScroll());
-    this.stage.app.renderer.background.color = 0xf4f0e8;
+    this.stage.app.renderer.background.color = 0xf8f9f5;
     this.stage.app.stage.hitArea = undefined;
     this.drawBackground(width, height);
   }
 
   private layoutBlock(flat: FlatBlock): void {
     const block = flat.block;
+    flat.layout = null;
+    flat.style = null;
     const indent = Math.min(flat.depth, 8) * 24;
     const markerOffset = flat.listMarker ? 28 : 0;
     const baseWidth = Math.max(80, this.contentWidth - indent);
@@ -1049,123 +2125,163 @@ export class DocumentEditor implements TextInputHost {
 
   private drawBackground(width: number, height: number): void {
     this.background.clear();
-    this.background.rect(0, 0, width, height).fill({ color: 0xf4f0e8 });
+    this.background.rect(0, 0, width, height).fill({ color: 0xf8f9f5 });
     this.background
-      .roundRect(this.paperX - 18, 8, this.paperWidth + 36, height - 16, 20)
-      .fill({ color: 0xe7e0d4, alpha: 0.45 })
-      .roundRect(this.paperX, 0, this.paperWidth, height, 15)
-      .fill({ color: 0xfffdf8 })
-      .stroke({ color: 0xe7e1d6, width: 1 });
+      .roundRect(this.paperX, 0, this.paperWidth, height, 10)
+      .fill({ color: 0xfdfefb })
+      .stroke({ color: 0xe1e6df, width: 1 });
   }
 
-  private render(): void {
-    this.content.removeChildren().forEach((child) => child.destroy({ children: true }));
+  private render(rebuildAll = false, dirty = new Set<string>()): void {
     this.overlay.clear();
     if (!this.snapshot || !this.titleLayout) return;
-    const titleY = TITLE_TOP - this.scrollY;
-    const titleDisplay = createRichTextDisplay(this.titleLayout);
-    titleDisplay.x = this.paperX + this.padding;
-    titleDisplay.y = titleY;
-    this.content.addChild(titleDisplay);
+    if (!this.titleView || rebuildAll || this.titleDirty) {
+      if (this.titleView) {
+        this.content.removeChild(this.titleView);
+        this.titleView.destroy({ children: true });
+      }
+      const titleDisplay = createRichTextDisplay(this.titleLayout);
+      this.titleView = titleDisplay;
+      this.content.addChild(titleDisplay);
+      this.titleDirty = false;
+    }
+    this.titleView.x = this.paperX + this.padding;
+    this.titleView.y = TITLE_TOP - this.scrollY;
 
-    const visible = this.index
-      .placed()
-      .filter((entry) => {
-        const y = this.contentTop + entry.y - this.scrollY;
-        return y + entry.height >= -80 && y <= this.stage.height + 120;
-      });
+    const startY = this.scrollY - this.contentTop - 160;
+    const endY = this.scrollY + this.stage.height - this.contentTop + 160;
+    const visible = this.index.visibleRange(Math.max(0, startY), endY);
+    const visibleIds = new Set<string>();
     for (const entry of visible) {
       const block = this.findBlock(entry.id);
       if (!block) continue;
-      if (block.layout && block.style) {
-        const blockY = this.contentTop + entry.y - this.scrollY;
-        if (this.selectedId === block.block.id) {
-          const selection = new Graphics()
-            .roundRect(
-              this.paperX + this.padding - 10,
-              blockY + 1,
-              this.contentWidth + 20,
-              Math.max(24, block.height - 2),
-              6,
-            )
-            .fill({ color: 0xeef4ff, alpha: 0.7 });
-          this.content.addChild(selection);
+      visibleIds.add(block.block.id);
+      let view = this.blockViews.get(block.block.id);
+      if (!view || rebuildAll || dirty.has(block.block.id)) {
+        if (view) {
+          this.content.removeChild(view);
+          view.destroy({ children: true });
         }
-        if (block.block.type === "code") {
-          const codeBox = new Graphics()
-            .roundRect(
-              block.textX - 12,
-              blockY + block.marginTop - 12,
-              block.textWidth + 24,
-              block.layout.height + 24,
-              8,
-            )
-            .fill({ color: 0xf9fafb })
-            .stroke({ color: 0xe5e7eb, width: 1 });
-          this.content.addChild(codeBox);
-        }
-        if (block.block.type === "quote") {
-          const quoteBar = new Graphics()
-            .rect(block.textX - 12, blockY + block.marginTop, 3, block.layout.height)
-            .fill({ color: 0xd1d5db });
-          this.content.addChild(quoteBar);
-        }
-        if (block.block.type === "container" && block.block.props.role === "footer") {
-          const line = new Graphics()
-            .rect(block.textX, blockY + 8, block.textWidth, 1)
-            .fill({ color: 0xe5e7eb });
-          this.content.addChild(line);
-        }
-        const display = createRichTextDisplay(block.layout);
-        display.x = block.textX;
-        display.y = blockY + block.textY;
-        this.content.addChild(display);
-        if (block.layout.text.length === 0 && !(this.active?.kind === "flow" && this.active.blockId === block.block.id)) {
-          const placeholderLabel =
-            block.block.type === "heading1" ? "Heading 1"
-              : block.block.type === "heading2" ? "Heading 2"
-                : block.block.type === "heading3" ? "Heading 3"
-                  : block.block.type === "code" ? "Type code…"
-                    : "Type '/' for commands…";
-          const placeholder = createText({
-            text: placeholderLabel,
-            style: {
-              fontFamily: block.style.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
-              fontSize: block.style.fontSize,
-              fill: 0xc7c2b8,
-            },
-          });
-          placeholder.x = block.textX;
-          placeholder.y = blockY + block.textY;
-          this.content.addChild(placeholder);
-        }
-        this.drawMarker(block, blockY);
-      } else {
-        this.drawSpecialBlock(block, this.contentTop + entry.y - this.scrollY);
+        view = this.createBlockContainer(block);
+        this.blockViews.set(block.block.id, view);
+        this.content.addChild(view);
       }
+      view.y = this.contentTop + entry.y - this.scrollY;
     }
+    for (const [id, view] of this.blockViews) {
+      if (visibleIds.has(id)) continue;
+      this.content.removeChild(view);
+      view.destroy({ children: true });
+      this.blockViews.delete(id);
+    }
+    this.drawBackground(this.stage.width, this.stage.height);
+    this.drawSelectedBackground();
     this.drawScrollbar();
+    this.renderHoverControls();
     this.renderOverlay();
+    this.renderDropIndicator();
     this.stage.render();
   }
 
-  private drawMarker(block: FlatBlock, blockY: number): void {
+  private drawSelectedBackground(): void {
+    if (this.selectedIds.length === 0) return;
+    const multiple = this.selectedIds.length > 1 && !this.active;
+    const selected = this.topLevelSelectedBlocks();
+    for (const block of selected) {
+      const y = this.index.getY(block.block.id);
+      if (y === undefined) continue;
+      this.background
+        .roundRect(
+          this.paperX + this.padding - 10,
+          this.contentTop + y - this.scrollY + 1,
+          this.contentWidth + 20,
+          Math.max(24, block.height - 2),
+          multiple ? 4 : 6,
+        )
+        .fill({ color: 0xe1e6df, alpha: multiple ? 0.54 : 0.7 });
+    }
+  }
+
+  private createBlockContainer(block: FlatBlock): Container {
+    const container = new Container();
+    if (!block.layout || !block.style) {
+      this.drawSpecialBlock(block, 0, container);
+      return container;
+    }
+    if (block.block.type === "code") {
+      container.addChild(
+        new Graphics()
+          .roundRect(
+            block.textX - 12,
+            block.marginTop - 12,
+            block.textWidth + 24,
+            block.layout.height + 24,
+            8,
+          )
+          .fill({ color: 0xeff2e8 })
+          .stroke({ color: 0xe1e6df, width: 1 }),
+      );
+    }
+    if (block.block.type === "quote") {
+      container.addChild(
+        new Graphics()
+          .rect(block.textX - 12, block.marginTop, 3, block.layout.height)
+          .fill({ color: 0xc5ccb6 }),
+      );
+    }
+    if (block.block.type === "container" && block.block.props.role === "footer") {
+      container.addChild(
+        new Graphics()
+          .rect(block.textX, 8, block.textWidth, 1)
+          .fill({ color: 0xe1e6df }),
+      );
+    }
+    const display = createRichTextDisplay(block.layout);
+    display.x = block.textX;
+    display.y = block.textY;
+    container.addChild(display);
+    if (block.layout.text.length === 0) {
+      const placeholderLabel =
+        block.block.type === "heading1" ? "Heading 1"
+          : block.block.type === "heading2" ? "Heading 2"
+            : block.block.type === "heading3" ? "Heading 3"
+              : block.block.type === "code" ? "Type code…"
+                : "Type '/' for commands…";
+      const placeholder = createText({
+        text: placeholderLabel,
+        style: {
+          fontFamily: block.style.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
+          fontSize: block.style.fontSize,
+          fill: 0xa5ac9f,
+        },
+      });
+      placeholder.x = block.textX;
+      placeholder.y = block.textY;
+      container.addChild(placeholder);
+    }
+    this.drawMarker(block, 0, container);
+    return container;
+  }
+
+  private drawMarker(block: FlatBlock, blockY: number, target: Container): void {
     if (!block.listMarker || !block.layout) return;
     const markerX = block.textX - 24;
     const lineY = blockY + block.textY + (block.layout.lines[0]?.height ?? 16) / 2;
     if (block.block.type === "todo") {
-      const box = new Graphics()
-        .roundRect(markerX - 3, lineY - 8, 16, 16, 4)
-        .fill({ color: block.block.props.checked ? 0x0f766e : 0xffffff })
-        .stroke({ color: block.block.props.checked ? 0x0f766e : 0xc7c2b8, width: 1.5 });
-      this.content.addChild(box);
+      target.addChild(
+        new Graphics()
+          .roundRect(markerX - 3, lineY - 8, 16, 16, 4)
+          .fill({ color: block.block.props.checked ? 0x4a6d47 : 0xfdfefb })
+          .stroke({ color: block.block.props.checked ? 0x4a6d47 : 0xa5ac9f, width: 1.5 }),
+      );
       if (block.block.props.checked) {
-        const check = new Graphics()
-          .moveTo(markerX + 1, lineY)
-          .lineTo(markerX + 5, lineY + 4)
-          .lineTo(markerX + 12, lineY - 4)
-          .stroke({ color: 0xffffff, width: 2 });
-        this.content.addChild(check);
+        target.addChild(
+          new Graphics()
+            .moveTo(markerX + 1, lineY)
+            .lineTo(markerX + 5, lineY + 4)
+            .lineTo(markerX + 12, lineY - 4)
+            .stroke({ color: 0xfdfefb, width: 2 }),
+        );
       }
     } else if (block.block.type === "numbered") {
       const text = createText({
@@ -1174,32 +2290,23 @@ export class DocumentEditor implements TextInputHost {
           fontFamily: '"Inter", "Noto Sans SC", sans-serif',
           fontSize: 15,
           fontWeight: 500,
-          fill: 0x6b7280,
+          fill: 0x6b7860,
         },
       });
       text.x = markerX - 8;
       text.y = lineY - 10;
-      this.content.addChild(text);
+      target.addChild(text);
     } else {
-      const bullet = new Graphics().circle(markerX + 3, lineY, 2.6).fill({ color: 0x6b7280 });
-      this.content.addChild(bullet);
+      target.addChild(new Graphics().circle(markerX + 3, lineY, 2.6).fill({ color: 0x6b7860 }));
     }
   }
 
-  private drawSpecialBlock(block: FlatBlock, y: number): void {
-    const blockY = y;
+  private drawSpecialBlock(block: FlatBlock, y: number, target: Container): void {
     if (block.block.type === "divider") {
-      const selected =
-        this.selectedId === block.block.id
-          ? new Graphics()
-              .roundRect(this.paperX + this.padding - 10, blockY, this.contentWidth + 20, block.height, 6)
-              .fill({ color: 0xeef4ff, alpha: 0.7 })
-          : null;
-      if (selected) this.content.addChild(selected);
-      this.content.addChild(
+      target.addChild(
         new Graphics()
-          .rect(block.textX, blockY + 12, block.textWidth, 1)
-          .fill({ color: 0xe5e7eb }),
+          .rect(block.textX, y + 12, block.textWidth, 1)
+          .fill({ color: 0xe1e6df }),
       );
       return;
     }
@@ -1207,27 +2314,28 @@ export class DocumentEditor implements TextInputHost {
       if (block.block.props.role === "footer") {
         const label = createText({
           text: "Footer",
-          style: { fontFamily: "Inter", fontSize: 12, fill: 0x9ca3af },
+          style: { fontFamily: "Inter", fontSize: 12, fill: 0xa5ac9f },
         });
         label.x = block.textX;
-        label.y = blockY;
-        this.content.addChild(label);
+        label.y = y;
+        target.addChild(label);
       }
       return;
     }
     if (block.block.type === "database") {
-      this.drawDatabaseBlock(block, blockY);
+      this.drawDatabaseBlock(block, y, target);
     }
   }
 
-  private drawDatabaseBlock(flat: FlatBlock, y: number): void {
+  private drawDatabaseBlock(flat: FlatBlock, y: number, target: Container): void {
     const block = flat.block as DatabaseBlock;
     const width = flat.textWidth;
-    const box = new Graphics()
-      .roundRect(flat.textX, y, width, flat.height, 10)
-      .fill({ color: 0xffffff })
-      .stroke({ color: 0xe5e7eb, width: 1 });
-    this.content.addChild(box);
+    target.addChild(
+      new Graphics()
+        .roundRect(flat.textX, y, width, flat.height, 10)
+        .fill({ color: 0xfdfefb })
+        .stroke({ color: 0xe1e6df, width: 1 }),
+    );
     const title = createText({
       text: `${block.props.name.toUpperCase()}  ·  ${block.props.rows.length} ROWS`,
       style: {
@@ -1235,12 +2343,12 @@ export class DocumentEditor implements TextInputHost {
         fontSize: 11,
         fontWeight: 600,
         letterSpacing: 0.8,
-        fill: 0x6b7280,
+        fill: 0x6b7860,
       },
     });
     title.x = flat.textX + 16;
     title.y = y + 14;
-    this.content.addChild(title);
+    target.addChild(title);
 
     const fields = block.props.fields.slice(0, 4);
     const columnWidth = (width - 32) / Math.max(1, fields.length);
@@ -1248,19 +2356,19 @@ export class DocumentEditor implements TextInputHost {
       const field = fields[index];
       const text = createText({
         text: field.name,
-        style: { fontFamily: "Inter", fontSize: 12, fontWeight: 600, fill: 0x374151 },
+        style: { fontFamily: "Inter", fontSize: 12, fontWeight: 600, fill: 0x4a6d47 },
       });
       text.x = flat.textX + 16 + index * columnWidth;
       text.y = y + 42;
-      this.content.addChild(text);
+      target.addChild(text);
     }
     const rows = block.props.rows.slice(0, 4);
     rows.forEach((row, rowIndex) => {
       const rowY = y + 68 + rowIndex * 30;
-      this.content.addChild(
+      target.addChild(
         new Graphics()
           .rect(flat.textX + 16, rowY, width - 32, 1)
-          .fill({ color: 0xf3f4f6 }),
+          .fill({ color: 0xeff2e8 }),
       );
       fields.forEach((field, fieldIndex) => {
         const value = row.cells[field.id];
@@ -1278,21 +2386,21 @@ export class DocumentEditor implements TextInputHost {
                   : String(value);
         const text = createText({
           text: rendered,
-          style: { fontFamily: "Inter", fontSize: 13, fill: 0x4b5563 },
+          style: { fontFamily: "Inter", fontSize: 13, fill: 0x6b7860 },
         });
         text.x = flat.textX + 16 + fieldIndex * columnWidth;
         text.y = rowY + 8;
-        this.content.addChild(text);
+        target.addChild(text);
       });
     });
     if (rows.length === 0) {
       const empty = createText({
         text: "No rows yet",
-        style: { fontFamily: "Inter", fontSize: 13, fill: 0x9ca3af },
+        style: { fontFamily: "Inter", fontSize: 13, fill: 0xa5ac9f },
       });
       empty.x = flat.textX + 16;
       empty.y = y + 68;
-      this.content.addChild(empty);
+      target.addChild(empty);
     }
   }
 
@@ -1303,19 +2411,39 @@ export class DocumentEditor implements TextInputHost {
     const trackHeight = this.stage.height - 28;
     this.background
       .roundRect(trackX, 14, 5, trackHeight, 3)
-      .fill({ color: 0xe7e0d4, alpha: 0.7 });
+      .fill({ color: 0xe1e6df, alpha: 0.7 });
     const thumbHeight = Math.max(36, (this.stage.height / (max + this.stage.height)) * trackHeight);
     const thumbY = 14 + (this.scrollY / max) * (trackHeight - thumbHeight);
     this.background
       .roundRect(trackX, thumbY, 5, thumbHeight, 3)
-      .fill({ color: 0xb9b0a1 });
+      .fill({ color: 0xa5ac9f });
   }
 
   private renderOverlay(): void {
     this.overlay.clear();
     if (!this.snapshot) return;
+    if (this.marquee) {
+      const x = Math.min(this.marquee.startX, this.marquee.x);
+      const y = Math.min(this.marquee.startY, this.marquee.y);
+      const width = Math.abs(this.marquee.x - this.marquee.startX);
+      const height = Math.abs(this.marquee.y - this.marquee.startY);
+      if (width > 1 && height > 1) {
+        this.overlay
+          .rect(x, y, width, height)
+          .fill({ color: 0x2b6b5e, alpha: 0.06 })
+          .stroke({ color: 0x2b6b5e, width: 1, alpha: 0.45 });
+      }
+    }
     const active = this.active;
-    if (!active) return;
+    if (!active) {
+      const box = this.selectedIds.length > 0 ? this.blockSelectionBox() : null;
+      if (box) {
+        this.overlay
+          .roundRect(box.x - 1, box.y - 1, box.width + 2, box.height + 2, 6)
+          .stroke({ color: 0x4a6d47, width: 1, alpha: 0.5 });
+      }
+      return;
+    }
     if (active.kind === "title") {
       if (!this.titleLayout) return;
       const titleY = TITLE_TOP - this.scrollY;
@@ -1325,37 +2453,211 @@ export class DocumentEditor implements TextInputHost {
         for (const rect of this.titleLayout.selectionRects(start, end)) {
           this.overlay
             .rect(this.paperX + this.padding + rect.x, titleY + rect.y, rect.width, rect.height)
-            .fill({ color: 0xbfdbfe, alpha: 0.55 });
+            .fill({ color: 0xc9d5c5, alpha: 0.55 });
         }
       }
       if (active.anchor === active.focus && this.editing && this.caretVisible) {
         const caret = this.titleLayout.caretRect(active.focus);
         this.overlay
           .rect(this.paperX + this.padding + caret.x, titleY + caret.y, 1.5, caret.height)
-          .fill({ color: 0x111827 });
+          .fill({ color: 0x0a1d08 });
       }
       return;
     }
     const block = this.findBlock(active.blockId);
     if (!block || !block.layout) return;
-    const placed = this.index.placed().find((entry) => entry.id === block.block.id);
-    if (!placed) return;
-    const blockY = this.contentTop + placed.y - this.scrollY + block.textY;
+    const placedY = this.index.getY(block.block.id);
+    if (placedY === undefined) return;
+    const blockY = this.contentTop + placedY - this.scrollY + block.textY;
     const start = Math.min(active.anchor, active.focus);
     const end = Math.max(active.anchor, active.focus);
     if (start !== end) {
       for (const rect of block.layout.selectionRects(start, end)) {
         this.overlay
           .rect(block.textX + rect.x, blockY + rect.y, rect.width, rect.height)
-          .fill({ color: 0xbfdbfe, alpha: 0.55 });
+          .fill({ color: 0xc9d5c5, alpha: 0.55 });
       }
     }
     if (active.anchor === active.focus && this.editing && this.caretVisible) {
       const caret = block.layout.caretRect(active.focus);
       this.overlay
         .rect(block.textX + caret.x, blockY + caret.y, 1.5, caret.height)
-        .fill({ color: 0x111827 });
+        .fill({ color: 0x0a1d08 });
     }
+  }
+
+  private updateSlashMenu(): void {
+    const active = this.active;
+    if (!this.editing || !active || active.kind !== "flow") {
+      this.closeSlash();
+      return;
+    }
+    const block = this.findBlock(active.blockId);
+    const layout = block?.layout;
+    if (!block || !layout) {
+      this.closeSlash();
+      return;
+    }
+    const text = textOf(block.block);
+    const line = layout.lines.find((item) => active.focus >= item.start && active.focus <= item.end);
+    if (!line) {
+      this.closeSlash();
+      return;
+    }
+    const before = text.slice(line.start, active.focus);
+    const match = /^\/([^/]*)$/.exec(before);
+    if (!match) {
+      this.closeSlash();
+      return;
+    }
+    const query = match[1].trim().toLocaleLowerCase();
+    const options = SLASH_OPTIONS.filter((option) => {
+      if (!query) return true;
+      return `${option.label} ${option.description} ${option.shortcut}`.toLocaleLowerCase().includes(query);
+    });
+    if (options.length === 0) {
+      this.closeSlash();
+      return;
+    }
+    const previous = this.slash?.blockId === block.block.id ? this.slash.selectedIndex : 0;
+    const caret = layout.caretRect(active.focus);
+    const y = this.index.getY(block.block.id);
+    if (y === undefined) {
+      this.closeSlash();
+      return;
+    }
+    this.slash = {
+      blockId: block.block.id,
+      query,
+      selectedIndex: Math.min(previous, options.length - 1),
+      x: block.textX + caret.x,
+      y: this.contentTop + y - this.scrollY + block.textY + caret.y + caret.height + 8,
+      options,
+    };
+  }
+
+  private closeSlash(): void {
+    if (!this.slash) return;
+    this.slash = null;
+    this.emitState();
+  }
+
+  closeBlockMenu(): void {
+    if (!this.blockMenu) return;
+    this.blockMenu = null;
+    this.emitState();
+  }
+
+  duplicateBlock(id: string): void {
+    this.blockMenu = null;
+    try {
+      const result = executeCommand(this.doc, { kind: "duplicateFlowBlock", blockId: id });
+      const next = result.newBlockIds?.[0];
+      if (next) {
+        this.selectedId = next;
+        this.active = { kind: "flow", blockId: next, anchor: 0, focus: 0 };
+      }
+    } catch (error) {
+      if (!(error instanceof BlockCommandError)) throw error;
+    }
+    this.refresh();
+  }
+
+  deleteBlock(id: string): void {
+    this.blockMenu = null;
+    executeCommand(this.doc, { kind: "deleteFlowBlock", blockId: id });
+    if (this.selectedId === id) this.selectedId = null;
+    if (this.active?.kind === "flow" && this.active.blockId === id) this.active = null;
+    this.refresh();
+  }
+
+  moveBlock(id: string, direction: -1 | 1): void {
+    this.blockMenu = null;
+    const block = this.findBlock(id);
+    if (!block) return;
+    const siblings = this.blocks.filter((item) => item.parentId === block.parentId);
+    const index = siblings.findIndex((item) => item.block.id === id);
+    const target = siblings[index + direction];
+    if (!target) return;
+    if (direction < 0) {
+      const before = siblings[index - 2];
+      executeCommand(this.doc, {
+        kind: "moveFlowBlock",
+        blockId: id,
+        parentId: block.parentId,
+        afterId: before?.block.id ?? null,
+      });
+    } else {
+      executeCommand(this.doc, {
+        kind: "moveFlowBlock",
+        blockId: id,
+        parentId: block.parentId,
+        afterId: target.block.id,
+      });
+    }
+    this.refresh();
+  }
+
+  setSlashIndex(index: number): void {
+    if (!this.slash || this.slash.options.length === 0) return;
+    this.slash = {
+      ...this.slash,
+      selectedIndex: Math.max(0, Math.min(index, this.slash.options.length - 1)),
+    };
+    this.emitState();
+  }
+
+  chooseSlash(index: number): void {
+    const menu = this.slash;
+    if (!menu) return;
+    const option = menu.options[index];
+    if (!option) return;
+    const block = this.findBlock(menu.blockId);
+    if (!block) {
+      this.closeSlash();
+      return;
+    }
+    const text = textOf(block.block);
+    const active = this.active;
+    const focus = active?.kind === "flow" && active.blockId === block.block.id ? active.focus : text.length;
+    const removeStart = text.slice(0, focus).lastIndexOf("/");
+    const removeEnd = focus;
+    this.slash = null;
+    if (removeStart >= 0) {
+      executeCommand(this.doc, {
+        kind: "replaceText",
+        target: { kind: "flow", blockId: block.block.id },
+        start: removeStart,
+        end: removeEnd,
+        insert: "",
+      });
+    }
+    if (option.id === "divider" || option.id === "database") {
+      const oldId = block.block.id;
+      const remaining = `${text.slice(0, removeStart)}${text.slice(removeEnd)}`;
+      this.insertBlock(option.id);
+      if (remaining.trim().length === 0) {
+        try {
+          executeCommand(this.doc, { kind: "deleteFlowBlock", blockId: oldId });
+        } catch (error) {
+          if (!(error instanceof BlockCommandError)) throw error;
+        }
+        this.refresh();
+      }
+      return;
+    }
+    executeCommand(this.doc, {
+      kind: "updateFlowBlock",
+      blockId: block.block.id,
+      blockType: option.id,
+      ...(option.id === "todo" ? { checked: false } : {}),
+    });
+    this.active = { kind: "flow", blockId: block.block.id, anchor: removeStart, focus: removeStart };
+    this.selectedId = block.block.id;
+    this.render();
+    this.refocus();
+    this.updateSlashMenu();
+    this.emitState();
   }
 
   private focusInput(): void {
@@ -1374,12 +2676,12 @@ export class DocumentEditor implements TextInputHost {
       selection = { start: active.anchor, end: active.focus };
     } else if (active.kind === "flow") {
       const block = this.findBlock(active.blockId);
-      const placed = this.index.placed().find((entry) => entry.id === active.blockId);
-      if (block?.layout && placed) {
+      const y = this.index.getY(active.blockId);
+      if (block?.layout && y !== undefined) {
         const caretRect = block.layout.caretRect(active.focus);
         caret = {
           x: canvasRect.left + block.textX + caretRect.x,
-          y: canvasRect.top + this.contentTop + placed.y - this.scrollY + block.textY + caretRect.y,
+          y: canvasRect.top + this.contentTop + y - this.scrollY + block.textY + caretRect.y,
           height: caretRect.height,
         };
         selection = { start: active.anchor, end: active.focus };
@@ -1389,25 +2691,148 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private emitState(): void {
-    const block = this.activeBlock();
+    const active = this.active;
+    const block =
+      this.activeBlock() ??
+      (this.selectedId ? this.findBlock(this.selectedId)?.block ?? null : null);
     const marks: TextMarks = {};
-    if (block && this.active?.kind === "flow") {
-      const start = Math.min(this.active.anchor, this.active.focus);
-      const end = Math.max(this.active.anchor, this.active.focus);
+    if (block && active?.kind === "flow") {
+      const start = Math.min(active.anchor, active.focus);
+      const end = Math.max(active.anchor, active.focus);
       if (start !== end) {
         for (const mark of ["bold", "italic", "underline", "strike", "code"] as const) {
           if (this.selectionHasMark(this.findBlock(block.id)!, start, end, mark)) marks[mark] = true;
         }
       }
     }
+
+    if (this.statsDirty) {
+      const text = [this.snapshot?.manifest.title ?? "", ...this.blocks.map((item) => blockText(item.block))]
+        .filter((part) => part.length > 0)
+        .join("\n");
+      this.words = countWords(text);
+      this.characters = countCharacters(text);
+      this.statsDirty = false;
+    }
+
+    let selectionKind: DocumentSelectionKind = "none";
+    let selectedCharacters = 0;
+    let selectedWords = 0;
+    let selection: TextSelectionBox | null = null;
+    let caretBlock = active?.kind === "flow" ? active.blockId : null;
+    let caretOffset = active?.kind === "flow" ? active.focus : active?.kind === "title" ? active.focus : null;
+    let caretLine: number | null = null;
+    let caretColumn: number | null = null;
+
+    if (active) {
+      if (active.kind === "title" && this.titleLayout) {
+        const line = this.lineAt(this.titleLayout, active.focus);
+        caretLine = line.index + 1;
+        caretColumn = active.focus - line.start + 1;
+      } else if (active.kind === "flow") {
+        const flat = this.findBlock(active.blockId);
+        if (flat?.layout) {
+          const line = this.lineAt(flat.layout, active.focus);
+          caretLine = line.index + 1;
+          caretColumn = active.focus - line.start + 1;
+        }
+      }
+    }
+
+    const range = active && active.anchor !== active.focus;
+    if (range && active) {
+      selectionKind = active.kind === "title" ? "title" : "text";
+      const start = Math.min(active.anchor, active.focus);
+      const end = Math.max(active.anchor, active.focus);
+      const text = this.selectionText();
+      selectedCharacters = countCharacters(text);
+      selectedWords = countWords(text);
+      if (active.kind === "title" && this.titleLayout) {
+        const rects = this.titleLayout.selectionRects(start, end);
+        if (rects.length > 0) {
+          const minX = Math.min(...rects.map((rect) => rect.x));
+          const minY = Math.min(...rects.map((rect) => rect.y));
+          const maxX = Math.max(...rects.map((rect) => rect.x + rect.width));
+          const maxY = Math.max(...rects.map((rect) => rect.y + rect.height));
+          selection = {
+            x: this.paperX + this.padding + minX,
+            y: TITLE_TOP - this.scrollY + minY,
+            width: maxX - minX,
+            height: maxY - minY,
+          };
+        }
+      } else if (active.kind === "flow") {
+        const flat = this.findBlock(active.blockId);
+        const blockY = this.index.getY(active.blockId);
+        if (flat?.layout && blockY !== undefined) {
+          const rects = flat.layout.selectionRects(start, end);
+          if (rects.length > 0) {
+            const minX = Math.min(...rects.map((rect) => rect.x));
+            const minY = Math.min(...rects.map((rect) => rect.y));
+            const maxX = Math.max(...rects.map((rect) => rect.x + rect.width));
+            const maxY = Math.max(...rects.map((rect) => rect.y + rect.height));
+            selection = {
+              x: flat.textX + minX,
+              y: this.contentTop + blockY - this.scrollY + flat.textY + minY,
+              width: maxX - minX,
+              height: maxY - minY,
+            };
+          }
+        }
+      }
+    } else if (!active && this.selectedIds.length > 0) {
+      selectionKind = "blocks";
+      selection = this.blockSelectionBox();
+      const text = this.blockSelectionText();
+      selectedCharacters = countCharacters(text);
+      selectedWords = countWords(text);
+    }
+
+    const selectedBlocks = this.selectedIds.length > 0
+      ? this.orderedSelectedBlocks()
+      : block && this.active?.kind !== "flow"
+        ? []
+        : block
+          ? [this.findBlock(block.id)].filter((item): item is FlatBlock => Boolean(item))
+          : [];
+    const alignmentBlock = selectedBlocks.at(-1) ?? (active?.kind === "flow" ? this.findBlock(active.blockId) : null);
+    const align =
+      alignmentBlock &&
+      "props" in alignmentBlock.block &&
+      "align" in alignmentBlock.block.props &&
+      (alignmentBlock.block.props.align === "center" || alignmentBlock.block.props.align === "right")
+        ? alignmentBlock.block.props.align
+        : "left";
+
     const state: DocumentUiState = {
       title: this.snapshot?.manifest.title ?? "",
-      blockType: block?.type ?? "none",
+      blockType: block?.type ?? (active?.kind === "title" ? "title" : "none"),
       marks,
       canUndo: this.undoManager.canUndo(),
       canRedo: this.undoManager.canRedo(),
-      activeBlockId: this.selectedId,
+      activeBlockId: active?.kind === "flow" ? active.blockId : this.selectedId,
       blockCount: this.blocks.length,
+      slash: this.slash,
+      selection,
+      blockMenu: this.blockMenu,
+      selectionKind,
+      selectedBlockIds: [...this.selectedIds],
+      selectedCharacters,
+      selectedWords,
+      wordCount: this.words,
+      characterCount: this.characters,
+      caret:
+        caretOffset === null
+          ? null
+          : {
+              blockId: caretBlock,
+              offset: caretOffset,
+              line: caretLine ?? 0,
+              column: caretColumn ?? 0,
+            },
+      align,
+      indent: alignmentBlock?.depth ?? 0,
+      composing: this.composing,
     };
     const key = JSON.stringify(state);
     if (key === this.lastStateKey) return;

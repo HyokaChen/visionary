@@ -140,7 +140,7 @@ export function defaultPresentationPage(id: string = "slide-1"): Page {
     id,
     type: "page",
     v: 1,
-    props: { background: "#FFFFFF" },
+    props: { background: "#fdfefb" },
     children: [],
   };
 }
@@ -159,7 +159,7 @@ export function defaultCanvasTextBlock(): CanvasTextBlock {
       flipX: false,
       flipY: false,
     },
-    style: { fill: "#111827", opacity: 1 },
+    style: { fill: "#0a1d08", opacity: 1 },
     props: {
       variant: "body",
       bulletLevel: 0,
@@ -188,8 +188,8 @@ export function defaultCanvasShapeBlock(): CanvasShapeBlock {
       flipY: false,
     },
     style: {
-      fill: "#E5E7EB",
-      stroke: "#374151",
+      fill: "#eff2e8",
+      stroke: "#6b7860",
       strokeWidth: 2,
       opacity: 1,
     },

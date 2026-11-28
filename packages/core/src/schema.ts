@@ -160,7 +160,7 @@ export interface ViewBase<T extends string, C> {
 
 export type GridView = ViewBase<
   "grid",
-  ViewBaseConfig & { fieldWidths: Record<string, number> }
+  ViewBaseConfig & { fieldWidths: Record<string, number>; rowHeight?: number }
 >;
 export type GalleryView = ViewBase<"gallery", ViewBaseConfig & { coverFieldId: string | null }>;
 export type FormView = ViewBase<

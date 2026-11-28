@@ -14,7 +14,7 @@ export type FlowTextKind =
 export interface BlockTextStyle {
   fontFamily: FontFamilyToken;
   fontSize: number;
-  fontWeight: 400 | 500 | 600 | 700;
+  fontWeight: 300 | 400 | 500 | 600 | 700;
   italic: boolean;
   lineHeight: number;
   textColor: string;
@@ -25,19 +25,19 @@ export interface BlockTextStyle {
 }
 
 export const FONT_STACK: Record<FontFamilyToken, string> = {
-  sans: '"Inter", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
-  serif: '"Noto Serif SC", "Songti SC", Georgia, serif',
-  mono: '"JetBrains Mono", "SFMono-Regular", Consolas, monospace',
+  sans: '"Inter", "IBM Plex Sans", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif',
+  serif: '"Newsreader", "Cormorant Garamond", "Songti SC", Georgia, serif',
+  mono: '"Fragment Mono", "JetBrains Mono", "SFMono-Regular", monospace',
 };
 
-export const TEXT_COLOR = "#111827";
-export const MUTED_COLOR = "#6B7280";
-export const LINK_COLOR = "#2563EB";
-export const CODE_FILL = "#F3F4F6";
+export const TEXT_COLOR = "#0a1d08";
+export const MUTED_COLOR = "#6b7860";
+export const LINK_COLOR = "#2b6b5e";
+export const CODE_FILL = "#eff2e8";
 
 export interface FlowStyleSpec {
   fontSize: number;
-  fontWeight: 400 | 500 | 600 | 700;
+  fontWeight: 300 | 400 | 500 | 600 | 700;
   lineHeight: number;
   marginTop: number;
   marginBottom: number;
@@ -85,7 +85,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         marginTop: 4,
         marginBottom: 4,
         fontFamily: "sans",
-        textColor: "#374151",
+        textColor: "#6b7860",
       };
     case "code":
       return {
@@ -162,12 +162,15 @@ export function canvasVariantStyle(
   horizontalAlign: "left" | "center" | "right",
   maxWidth: number,
 ): BlockTextStyle {
-  const specs: Record<typeof variant, { weight: 400 | 600 | 700; lineHeight: number; color: string; family: FontFamilyToken }> = {
-    title: { weight: 700, lineHeight: 1.2, color: TEXT_COLOR, family: "sans" },
-    subtitle: { weight: 600, lineHeight: 1.25, color: TEXT_COLOR, family: "sans" },
+  const specs: Record<
+    typeof variant,
+    { weight: 300 | 400 | 600 | 700; lineHeight: number; color: string; family: FontFamilyToken }
+  > = {
+    title: { weight: 300, lineHeight: 1.1, color: TEXT_COLOR, family: "sans" },
+    subtitle: { weight: 400, lineHeight: 1.25, color: MUTED_COLOR, family: "sans" },
     body: { weight: 400, lineHeight: 1.4, color: TEXT_COLOR, family: "sans" },
     bullet: { weight: 400, lineHeight: 1.4, color: TEXT_COLOR, family: "sans" },
-    quote: { weight: 400, lineHeight: 1.4, color: "#374151", family: "sans" },
+    quote: { weight: 400, lineHeight: 1.4, color: "#6b7860", family: "sans" },
     code: { weight: 400, lineHeight: 1.5, color: TEXT_COLOR, family: "mono" },
   };
   const spec = specs[variant];

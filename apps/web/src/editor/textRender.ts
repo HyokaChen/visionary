@@ -26,10 +26,10 @@ export function createRichTextDisplay(
       text: run.text,
       style: {
         fontFamily: run.style.fontFamily === "mono"
-          ? '"JetBrains Mono", "SFMono-Regular", Consolas, monospace'
+          ? '"Fragment Mono", "JetBrains Mono", "SFMono-Regular", monospace'
           : run.style.fontFamily === "serif"
-            ? '"Noto Serif SC", "Songti SC", Georgia, serif'
-            : '"Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif',
+            ? '"Newsreader", "Cormorant Garamond", "Songti SC", Georgia, serif'
+            : '"Inter", "IBM Plex Sans", "PingFang SC", system-ui, sans-serif',
         fontSize: run.style.fontSize,
         fontWeight: run.style.fontWeight,
         fontStyle: run.style.italic ? "italic" : "normal",

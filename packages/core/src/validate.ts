@@ -531,7 +531,7 @@ function checkViewConfig(
   const baseKeys = ["visibleFieldIds", "filters", "sorts", "searchText"];
   switch (view.type) {
     case "grid":
-      forbidUnknownKeys(config, [...baseKeys, "fieldWidths"], `${path}.config`);
+      forbidUnknownKeys(config, [...baseKeys, "fieldWidths", "rowHeight"], `${path}.config`);
       requireKeys(config, ["fieldWidths"], `${path}.config`);
       {
         const widths = checkObject(config.fieldWidths, `${path}.config.fieldWidths`);
@@ -540,6 +540,10 @@ function checkViewConfig(
           if (!fieldById.has(id)) fail(`${path} field width references unknown field ${id}`);
           const value = checkNumber(width, `${path}.config.fieldWidths.${id}`);
           if (value < 40 || value > 2000) fail(`${path} field width must be [40,2000]`);
+        }
+        if (config.rowHeight !== undefined) {
+          const rowHeight = checkNumber(config.rowHeight, `${path}.config.rowHeight`);
+          if (rowHeight < 28 || rowHeight > 96) fail(`${path} row height must be [28,96]`);
         }
       }
       break;
@@ -657,7 +661,10 @@ function checkViewConfig(
     sorts,
     searchText: config.searchText,
   };
-  if (view.type === "grid") result.fieldWidths = config.fieldWidths;
+  if (view.type === "grid") {
+    result.fieldWidths = config.fieldWidths;
+    if (config.rowHeight !== undefined) result.rowHeight = config.rowHeight;
+  }
   if (view.type === "gallery") result.coverFieldId = config.coverFieldId;
   if (view.type === "form") {
     result.formFieldIds = config.formFieldIds;

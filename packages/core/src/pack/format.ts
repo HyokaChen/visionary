@@ -75,9 +75,15 @@ export function packKindFor(kind: DocumentKind): number {
   return PackKind.Document;
 }
 
-export function recordTypeFor(block: RootBlock): number {
-  if (block.type === "page") return RecordType.Page;
-  if (block.type === "database") return RecordType.DatabaseBlock;
+export function recordTypeFor(kind: DocumentKind): number {
+  if (kind === "presentation") return RecordType.Page;
+  if (kind === "database") return RecordType.DatabaseBlock;
+  return RecordType.FlowBlock;
+}
+
+export function recordTypeForPackKind(kind: number): number {
+  if (kind === PackKind.Presentation) return RecordType.Page;
+  if (kind === PackKind.Database) return RecordType.DatabaseBlock;
   return RecordType.FlowBlock;
 }
 

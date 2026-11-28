@@ -7,12 +7,17 @@ import type { CollabSession } from "@/collab/session";
 import DocumentSurface from "./DocumentSurface.vue";
 import DatabaseSurface from "./DatabaseSurface.vue";
 import PresentationSurface from "./PresentationSurface.vue";
+import type { DocumentUiState } from "@/editor/DocumentEditor";
 
 const props = defineProps<{
   doc: LoroDoc;
   documentId: string;
   kind: DocumentKind;
   session: CollabSession;
+}>();
+const emit = defineEmits<{
+  "presenting-change": [boolean];
+  "document-state": [DocumentUiState];
 }>();
 
 const ready = ref(rootMeta(props.doc).schemaVersion === 1);
@@ -40,9 +45,21 @@ watch(
 <template>
   <div class="editor-host">
     <template v-if="ready">
-      <DocumentSurface v-if="kind === 'document'" :doc="doc" :document-id="documentId" :session="session" />
+      <DocumentSurface
+        v-if="kind === 'document'"
+        :doc="doc"
+        :document-id="documentId"
+        :session="session"
+        @document-state="emit('document-state', $event)"
+      />
       <DatabaseSurface v-else-if="kind === 'database'" :doc="doc" :document-id="documentId" :session="session" />
-      <PresentationSurface v-else :doc="doc" :document-id="documentId" :session="session" />
+      <PresentationSurface
+        v-else
+        :doc="doc"
+        :document-id="documentId"
+        :session="session"
+        @presenting-change="emit('presenting-change', $event)"
+      />
     </template>
     <div v-else class="syncing">
       <span class="spinner" />
@@ -64,24 +81,24 @@ watch(
   place-content: center;
   justify-items: center;
   gap: 10px;
-  color: #78716c;
+  color: #6b7860;
   text-align: center;
 }
 .syncing p {
   margin: 0;
   font-size: 14px;
-  color: #44403c;
+  color: #2b390a;
 }
 .syncing small {
   font-size: 11px;
-  color: #a8a29e;
+  color: #a5ac9f;
 }
 .spinner {
   width: 26px;
   height: 26px;
   border-radius: 50%;
-  border: 2px solid #e7e1d6;
-  border-top-color: #0f766e;
+  border: 2px solid #e1e6df;
+  border-top-color: #2b6b5e;
   animation: spin 0.8s linear infinite;
 }
 @keyframes spin {

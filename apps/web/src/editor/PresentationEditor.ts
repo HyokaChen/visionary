@@ -3,6 +3,7 @@ import { createText } from "./pixiText.js";
 import { LoroDoc, UndoManager } from "loro-crdt";
 import type {
   CanvasBlock,
+  CanvasShapeBlock,
   CanvasTextBlock,
   DocumentSnapshot,
   Page,
@@ -36,6 +37,7 @@ export interface PresentationUiState {
   slides: { id: string; index: number }[];
   activeSlideId: string;
   activeSlideIndex: number;
+  activeBackground: string;
   selectedIds: string[];
   selectedKind: CanvasBlock["type"] | null;
   selectedVariant: CanvasTextBlock["props"]["variant"] | null;
@@ -106,10 +108,12 @@ export class PresentationEditor implements TextInputHost {
   private originX = 0;
   private originY = 0;
   private previews = new Map<string, Transform>();
+  private hoveredId: string | null = null;
   private flat: FlatCanvas[] = [];
   private blockLayouts = new Map<string, RichTextLayout>();
   private gesture: Gesture | null = null;
   private unsubscribe: (() => void) | null = null;
+  private unsubscribeResize: (() => void) | null = null;
   private cleanups: (() => void)[] = [];
   private blinkTimer: number | null = null;
   private lastStateKey = "";
@@ -134,6 +138,11 @@ export class PresentationEditor implements TextInputHost {
     this.root.addChild(this.background, this.slideLayer, this.rail, this.overlay);
     this.bindPointer();
     this.bindKeyboard();
+    this.unsubscribeResize = this.stage.onResize(() => {
+      if (this.destroyed) return;
+      this.computeViewport();
+      this.render();
+    });
     this.unsubscribe = doc.subscribe(() => this.refresh());
     this.refresh();
     this.blinkTimer = window.setInterval(() => {
@@ -147,6 +156,7 @@ export class PresentationEditor implements TextInputHost {
     this.destroyed = true;
     if (this.blinkTimer) window.clearInterval(this.blinkTimer);
     this.unsubscribe?.();
+    this.unsubscribeResize?.();
     for (const cleanup of this.cleanups) cleanup();
     this.input.destroy();
     this.stage.app.stage.removeChild(this.root);
@@ -168,7 +178,7 @@ export class PresentationEditor implements TextInputHost {
       id: newBlockId(),
       type: "page",
       v: 1,
-      props: { background: "#FFFFFF" },
+      props: { background: "#fdfefb" },
       children: [],
     };
     executeCommand(this.doc, { kind: "insertSlide", page });
@@ -212,14 +222,25 @@ export class PresentationEditor implements TextInputHost {
     this.beginTextEditing(block.id, 0);
   }
 
-  addShape(): void {
+  addShape(shapeKind: CanvasShapeBlock["props"]["shapeKind"] = "rect"): void {
     const block = defaultCanvasShapeBlock();
+    block.props = { ...block.props, shapeKind };
     executeCommand(this.doc, {
       kind: "insertCanvasBlock",
       slideId: this.requireSlideId(),
       block,
     });
     this.selectedIds = [block.id];
+    this.refresh();
+  }
+
+  setSlideBackground(color: string): void {
+    if (!/^#[0-9a-f]{6}$/i.test(color) || !this.activeSlideId) return;
+    executeCommand(this.doc, {
+      kind: "updateSlide",
+      slideId: this.activeSlideId,
+      background: color,
+    });
     this.refresh();
   }
 
@@ -361,7 +382,7 @@ export class PresentationEditor implements TextInputHost {
     this.editing = false;
     this.input.blur();
     this.selectedIds = [];
-    void this.stage.app.canvas.requestFullscreen?.().catch(() => undefined);
+    void document.documentElement.requestFullscreen?.().catch(() => undefined);
     this.refresh();
   }
 
@@ -602,21 +623,29 @@ export class PresentationEditor implements TextInputHost {
     const width = this.stage.width;
     const height = this.stage.height;
     if (this.presenting) {
-      this.scale = Math.min(width / SLIDE_WIDTH, height / SLIDE_HEIGHT);
+      const maxWidth = Math.min(940, width * 0.9);
+      const maxHeight = height * 0.72;
+      this.scale = Math.min(maxWidth / SLIDE_WIDTH, maxHeight / SLIDE_HEIGHT);
+      const slideHeight = SLIDE_HEIGHT * this.scale;
       this.originX = (width - SLIDE_WIDTH * this.scale) / 2;
-      this.originY = (height - SLIDE_HEIGHT * this.scale) / 2;
+      this.originY = Math.max(24, Math.min(height * 0.15, height - slideHeight - 90));
       return;
     }
-    const availableWidth = width - RAIL_WIDTH - 72;
-    const availableHeight = height - 88;
+    const availableWidth = width - RAIL_WIDTH - 116;
+    const availableHeight = height - 140;
     this.scale = Math.max(0.1, Math.min(availableWidth / SLIDE_WIDTH, availableHeight / SLIDE_HEIGHT));
-    this.originX = RAIL_WIDTH + 40 + (availableWidth - SLIDE_WIDTH * this.scale) / 2;
-    this.originY = 44 + (availableHeight - SLIDE_HEIGHT * this.scale) / 2;
+    this.originX = RAIL_WIDTH + 58;
+    this.originY = 88;
   }
 
   private render(): void {
     this.background.clear();
-    this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0xf4f0e8 });
+    if (this.presenting) {
+      this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0x2a332a });
+    } else {
+      this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0xf8f9f5 });
+      this.background.rect(RAIL_WIDTH, 0, 1, this.stage.height).fill({ color: 0xe1e6df });
+    }
     this.slideLayer.removeChildren().forEach((child) => child.destroy({ children: true }));
     this.rail.removeChildren().forEach((child) => child.destroy({ children: true }));
     this.overlay.clear();
@@ -626,15 +655,6 @@ export class PresentationEditor implements TextInputHost {
     if (!slide) return;
 
     if (!this.presenting) this.renderRail();
-    this.background
-      .roundRect(
-        this.originX - 12,
-        this.originY - 12,
-        SLIDE_WIDTH * this.scale + 24,
-        SLIDE_HEIGHT * this.scale + 24,
-        8,
-      )
-      .fill({ color: 0xe7e0d4, alpha: 0.5 });
 
     const slideContainer = new Container();
     slideContainer.x = this.originX;
@@ -644,16 +664,41 @@ export class PresentationEditor implements TextInputHost {
     slideContainer.addChild(
       new Graphics()
         .rect(0, 0, SLIDE_WIDTH, SLIDE_HEIGHT)
-        .fill({ color: parseInt(slide.props.background.slice(1), 16) }),
-    );
-    slideContainer.addChild(
-      new Graphics()
-        .rect(0, 0, SLIDE_WIDTH, SLIDE_HEIGHT)
-        .stroke({ color: 0xe7e1d6, width: 1 / this.scale }),
+        .fill({ color: parseInt(slide.props.background.slice(1), 16) })
+        .stroke({ color: 0xe1e6df, width: 1 / this.scale }),
     );
 
     for (const block of slide.children) {
       this.drawBlock(slideContainer, block, null, slide.id, 0, undefined);
+    }
+
+    if (!this.presenting && slide.children.length === 0) {
+      const emptyKicker = createText({
+        text: "EMPTY STAGE",
+        style: { fontFamily: "Fragment Mono, monospace", fontSize: 11, fill: 0xa5ac9f, letterSpacing: 1.4 },
+      });
+      emptyKicker.x = SLIDE_WIDTH / 2 - emptyKicker.width / 2;
+      emptyKicker.y = SLIDE_HEIGHT / 2 - 28;
+      slideContainer.addChild(emptyKicker);
+      const emptyTitle = createText({
+        text: "Make the first mark.",
+        style: {
+          fontFamily: '"Newsreader", "Songti SC", Georgia, serif',
+          fontSize: 38,
+          fontWeight: 300,
+          fill: 0x0a1d08,
+        },
+      });
+      emptyTitle.x = SLIDE_WIDTH / 2 - emptyTitle.width / 2;
+      emptyTitle.y = SLIDE_HEIGHT / 2 - 2;
+      slideContainer.addChild(emptyTitle);
+      const emptyHint = createText({
+        text: "Add text, a shape or an image from the toolbar above.",
+        style: { fontFamily: "Inter, sans-serif", fontSize: 14, fill: 0x6b7860 },
+      });
+      emptyHint.x = SLIDE_WIDTH / 2 - emptyHint.width / 2;
+      emptyHint.y = SLIDE_HEIGHT / 2 + 52;
+      slideContainer.addChild(emptyHint);
     }
 
     this.buildFlat(slide);
@@ -698,6 +743,7 @@ export class PresentationEditor implements TextInputHost {
         block.props.horizontalAlign,
         Math.max(20, block.transform.width - TEXT_PADDING_X * 2),
       );
+      if (block.style.fill) style.textColor = block.style.fill;
       const layout = layoutRichText(
         block.text,
         style,
@@ -722,7 +768,7 @@ export class PresentationEditor implements TextInputHost {
           style: {
             fontFamily: block.props.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
             fontSize: block.props.fontSize,
-            fill: 0xc7c2b8,
+            fill: 0xa5ac9f,
           },
         });
         placeholder.x = TEXT_PADDING_X;
@@ -732,15 +778,15 @@ export class PresentationEditor implements TextInputHost {
       if (block.props.variant === "bullet") {
         const marker = new Graphics()
           .circle(TEXT_PADDING_X + block.props.bulletLevel * 20 - 10, TEXT_PADDING_Y + 14, 2.5)
-          .fill({ color: 0x374151 });
+          .fill({ color: 0x2b390a });
         container.addChild(marker);
       }
     } else if (block.type === "shape") {
       const shape = new Graphics();
       const width = block.transform.width;
       const height = block.transform.height;
-      const fill = block.style.fill ? parseInt(block.style.fill.slice(1), 16) : 0xe5e7eb;
-      const stroke = block.style.stroke ? parseInt(block.style.stroke.slice(1), 16) : 0x374151;
+      const fill = block.style.fill ? parseInt(block.style.fill.slice(1), 16) : 0xeff2e8;
+      const stroke = block.style.stroke ? parseInt(block.style.stroke.slice(1), 16) : 0x2b390a;
       const strokeWidth = block.style.strokeWidth ?? 2;
       if (block.props.shapeKind === "ellipse") {
         shape.ellipse(width / 2, height / 2, width / 2, height / 2);
@@ -774,12 +820,12 @@ export class PresentationEditor implements TextInputHost {
         container.addChild(
           new Graphics()
             .rect(0, 0, block.transform.width, block.transform.height)
-            .fill({ color: 0xf3f4f6 })
-            .stroke({ color: 0xd1d5db, width: 1 }),
+            .fill({ color: 0xeff2e8 })
+            .stroke({ color: 0xc5ccb6, width: 1 }),
         );
         const placeholder = createText({
           text: "Image",
-          style: { fontFamily: "Inter", fontSize: 18, fill: 0x9ca3af },
+          style: { fontFamily: "Inter", fontSize: 18, fill: 0xa5ac9f },
         });
         placeholder.x = 16;
         placeholder.y = 16;
@@ -822,20 +868,32 @@ export class PresentationEditor implements TextInputHost {
   private renderRail(): void {
     const slideHeight = 72;
     const slideWidth = 128;
+    const label = createText({
+      text: "SLIDES",
+      style: {
+        fontFamily: '"JetBrains Mono", "SFMono-Regular", monospace',
+        fontSize: 9,
+        fill: 0xa5ac9f,
+        letterSpacing: 0.8,
+      },
+    });
+    label.x = 20;
+    label.y = 18;
+    this.rail.addChild(label);
     this.slides.forEach((slide, index) => {
-      const y = 24 + index * (slideHeight + 14);
+      const y = 46 + index * (slideHeight + 14);
       const selected = slide.id === this.activeSlideId;
       const x = 20;
       this.rail.addChild(
         new Graphics()
           .roundRect(x - 8, y - 6, slideWidth + 16, slideHeight + 12, 8)
-          .fill({ color: selected ? 0xffffff : 0xefeae1, alpha: selected ? 1 : 0.7 }),
+          .fill({ color: selected ? 0xfdfefb : 0xeff2e8, alpha: selected ? 1 : 0.7 }),
       );
       this.rail.addChild(
         new Graphics()
           .rect(x, y, slideWidth, slideHeight)
-          .fill({ color: 0xffffff })
-          .stroke({ color: selected ? 0x0f766e : 0xd6cfc2, width: selected ? 2 : 1 }),
+          .fill({ color: 0xfdfefb })
+          .stroke({ color: selected ? 0x2b6b5e : 0xc5ccb6, width: selected ? 2 : 1 }),
       );
       const scale = slideWidth / SLIDE_WIDTH;
       slide.children.slice(0, 10).forEach((block) => {
@@ -843,10 +901,10 @@ export class PresentationEditor implements TextInputHost {
         const transform = block.transform;
         const color =
           block.type === "shape"
-            ? parseInt((block.style.fill ?? "#e5e7eb").slice(1), 16)
+            ? parseInt((block.style.fill ?? "#eff2e8").slice(1), 16)
             : block.type === "text"
-              ? 0xd6d3d1
-              : 0xe5e7eb;
+              ? 0xc5ccb6
+              : 0xeff2e8;
         this.rail.addChild(
           new Graphics()
             .rect(
@@ -860,7 +918,7 @@ export class PresentationEditor implements TextInputHost {
       });
       const number = createText({
         text: String(index + 1),
-        style: { fontFamily: "Inter", fontSize: 10, fill: selected ? 0x0f766e : 0xa8a29e },
+        style: { fontFamily: "Inter", fontSize: 10, fill: selected ? 0x2b6b5e : 0xa5ac9f },
       });
       number.x = x + 5;
       number.y = y + slideHeight + 1;
@@ -869,6 +927,15 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private renderSelection(): void {
+    if (this.hoveredId && !this.selectedIds.includes(this.hoveredId)) {
+      const hovered = this.flat.find((entry) => entry.block.id === this.hoveredId);
+      if (hovered) {
+        const corners = this.screenCorners(hovered);
+        this.overlay
+          .poly(corners.flatMap((point) => [point.x, point.y]))
+          .stroke({ color: 0xc5ccb6, width: 1 });
+      }
+    }
     if (this.selectedIds.length === 0) return;
     if (this.selectedIds.length === 1) {
       const selected = this.flat.find((entry) => entry.block.id === this.selectedIds[0]);
@@ -887,7 +954,7 @@ export class PresentationEditor implements TextInputHost {
     const corners = this.screenCorners(entry);
     this.overlay
       .poly(corners.flatMap((point) => [point.x, point.y]))
-      .stroke({ color: 0x0f766e, width: 1.5 });
+      .stroke({ color: 0x2b6b5e, width: 1.5 });
   }
 
   private drawHandles(entry: FlatCanvas): void {
@@ -907,16 +974,16 @@ export class PresentationEditor implements TextInputHost {
       if (isGroup && ["n", "e", "s", "w"].includes(handle)) continue;
       this.overlay
         .rect(x - 4, y - 4, 8, 8)
-        .fill({ color: 0xffffff })
-        .stroke({ color: 0x0f766e, width: 1.5 });
+        .fill({ color: 0xfdfefb })
+        .stroke({ color: 0x2b6b5e, width: 1.5 });
     }
     const rotateY = bounds.minY - 24;
     const rotateX = (bounds.minX + bounds.maxX) / 2;
     this.overlay
       .moveTo(rotateX, bounds.minY)
       .lineTo(rotateX, rotateY + 7)
-      .stroke({ color: 0x0f766e, width: 1 });
-    this.overlay.circle(rotateX, rotateY, 4).fill({ color: 0xffffff }).stroke({ color: 0x0f766e, width: 1.5 });
+      .stroke({ color: 0x2b6b5e, width: 1 });
+    this.overlay.circle(rotateX, rotateY, 4).fill({ color: 0xfdfefb }).stroke({ color: 0x2b6b5e, width: 1.5 });
   }
 
   private screenBounds(entry: FlatCanvas): { minX: number; minY: number; maxX: number; maxY: number } {
@@ -983,7 +1050,7 @@ export class PresentationEditor implements TextInputHost {
         );
         this.overlay
           .rect(from.x, from.y, Math.max(1, to.x - from.x), Math.max(1, to.y - from.y))
-          .fill({ color: 0xbfdbfe, alpha: 0.5 });
+          .fill({ color: 0xc9d5c5, alpha: 0.5 });
       }
     }
     if (start === end && this.caretVisible) {
@@ -997,7 +1064,7 @@ export class PresentationEditor implements TextInputHost {
       const worldScale = Math.hypot(entry.world.a, entry.world.b);
       this.overlay
         .rect(point.x, point.y, 1.5, Math.max(8, caret.height * worldScale * this.scale))
-        .fill({ color: 0x111827 });
+        .fill({ color: 0x0a1d08 });
     }
   }
 
@@ -1012,11 +1079,12 @@ export class PresentationEditor implements TextInputHost {
       slides: this.slides.map((item, index) => ({ id: item.id, index })),
       activeSlideId: slide?.id ?? "",
       activeSlideIndex: this.slides.findIndex((item) => item.id === slide?.id),
+      activeBackground: slide?.props.background ?? "#fdfefb",
       selectedIds: [...this.selectedIds],
       selectedKind: selected?.type ?? null,
       selectedVariant: selected?.type === "text" ? selected.props.variant : null,
       selectedFontSize: selected?.type === "text" ? selected.props.fontSize : 0,
-      selectedFill: selected?.style.fill ?? "#111827",
+      selectedFill: selected?.style.fill ?? "#0a1d08",
       selectedShapeKind: selected?.type === "shape" ? selected.props.shapeKind : null,
       canGroup: this.selectedIds.length >= 2,
       canUngroup: selected?.type === "group",
@@ -1091,6 +1159,11 @@ export class PresentationEditor implements TextInputHost {
     };
     window.addEventListener("keydown", handler);
     this.cleanups.push(() => window.removeEventListener("keydown", handler));
+    const fullscreenHandler = () => {
+      if (this.presenting && !document.fullscreenElement) this.stopPresentation();
+    };
+    document.addEventListener("fullscreenchange", fullscreenHandler);
+    this.cleanups.push(() => document.removeEventListener("fullscreenchange", fullscreenHandler));
   }
 
   private nudgeSelected(key: string, delta: number): void {
@@ -1172,8 +1245,22 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private pointerMove(event: PointerEvent): void {
-    if (!this.gesture) return;
     const screen = screenToLocal(this.stage.app.canvas, event);
+    if (!this.gesture) {
+      if (this.presenting) return;
+      const entry = this.hitTest(screen);
+      const next = entry ? this.topLevelEntry(entry)?.block.id ?? null : null;
+      if (next !== this.hoveredId) {
+        this.hoveredId = next;
+        this.stage.app.canvas.style.cursor = next ? "move" : "default";
+        this.overlay.clear();
+        this.renderSelection();
+        this.renderEditingOverlay();
+        this.renderDragGhost();
+        this.stage.render();
+      }
+      return;
+    }
     const point = this.screenToSlide(screen);
     const start = this.screenToSlide({ x: this.gesture.startX, y: this.gesture.startY });
     const dx = point.x - start.x;

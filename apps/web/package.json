@@ -11,11 +11,13 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@lucide/vue": "^1.81.0",
     "@visionary/core": "workspace:*",
     "@visionary/pixi-editor": "workspace:*",
     "loro-adaptors": "0.6.1",
     "loro-crdt": "1.19.1",
     "loro-websocket": "0.6.2",
+    "motion-v": "2.13.0",
     "pinia": "3.0.4",
     "pixi.js": "8.23.0",
     "vue": "3.5.46",

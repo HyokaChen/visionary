@@ -1,16 +1,24 @@
 # Visionary
 
-Canvas-native documents, databases and presentations — built with **Vue 3.5**, **PixiJS 8**, **Loro CRDT**, and **ASP.NET Core 10**.
+Canvas-native documents, databases and presentations — built with **Vue 3.5**, **PixiJS 8**, **Motion for Vue**, **Lucide Vue**, **Loro CRDT**, and **ASP.NET Core 10**.
 
 Every visible character, cell, table, shape and slide is drawn on a Pixi canvas. Vue owns only the application shell, menus, toolbars and the hidden textarea that drives keyboard/IME input. Loro is the only collaborative source of truth; the server's Loro document is the authoritative merge point.
 
 ## What is implemented
 
-- **Word-like document**: Notion-style flow blocks (paragraph, headings, lists, todo, quote, code, divider, container, embedded database), rich-text marks, selection, IME-safe input, undo/redo, block split/merge/indent, embedded table blocks.
-- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search and view-local configuration.
-- **Presentation**: 1280×720 free canvas, slide rail, text/shape/image blocks, group/ungroup, resize/rotate, z-order, duplicated slides and fullscreen-style presentation mode.
+- **Word-like document**: Notion-style flow blocks (paragraph, headings, lists, todo, quote, code, divider, container, embedded database), slash commands, hover add/drag handles with reordering, selection toolbar, Markdown shortcuts, rich-text marks, IME-safe input, undo/redo, block split/merge/indent, embedded table blocks.
+- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search, view-local configuration, Notion-style click-select/double-click-edit, keyboard navigation, and rectangular TSV copy/paste.
+- **Presentation**: 1280×720 free canvas, slide rail, text/shape/image blocks, group/ungroup, resize/rotate, z-order, duplicated slides, animated inspector, empty-stage guidance and fullscreen-style presentation mode.
 - **Collaboration**: official Loro protocol over WebSockets, server-side `LoroCs` room, presence via an ephemeral store, IndexedDB local updates/checkpoints, reconnect and offline editing.
 - **Export**: canonical JSONL (one outermost block/page per line) and PagePack `.vspk` (MessagePack records + offset index + CRC32).
+
+## Documentation
+
+- [DESIGN.md](./DESIGN.md) — visual system, components, motion, and interaction contract.
+- [架构.md](./架构.md) — English architecture, data structures, protocol, persistence, and verification.
+- [design/visionary-ui.fig](./design/visionary-ui.fig) — OpenPencil design file with 12 product pages.
+- [design/previews](./design/previews) — PNG previews for every page.
+- [VISIONARY_PLAN.md](./VISIONARY_PLAN.md) — original long-form product plan (historical planning context).
 
 ## Repository layout
 

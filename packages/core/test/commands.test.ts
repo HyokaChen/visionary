@@ -70,6 +70,21 @@ describe("flow commands", () => {
     expect(snapshot.blocks[0].type).toBe("paragraph");
   });
 
+  it("moves a block after a later sibling without an out-of-range index", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("alpha") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("beta") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("gamma") });
+    executeCommand(doc, { kind: "moveFlowBlock", blockId: "alpha", parentId: null, afterId: "gamma" });
+    const snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks.map((block) => block.id)).toEqual([
+      "block-default",
+      "beta",
+      "gamma",
+      "alpha",
+    ]);
+  });
+
   it("splits a text block and merges it back without losing marks", () => {
     const doc = documentSeed();
     executeCommand(doc, {
@@ -213,6 +228,88 @@ describe("database commands", () => {
     expect(() =>
       executeCommand(doc, { kind: "deleteView", databaseId: "main", viewId: "grid" }),
     ).toThrow(BlockCommandError);
+  });
+
+  it("updates a rectangle of cells in one undoable commit", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("207");
+    initializeDocument(doc, "database", { createdAt: 1 });
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: "r1", createdAt: 2, cells: { name: "One", status: "todo" } },
+    });
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: "r2", createdAt: 3, cells: { name: "Two", status: "todo" } },
+    });
+    const undo = new UndoManager(doc, {});
+    executeCommand(doc, {
+      kind: "updateCells",
+      databaseId: "main",
+      updates: [
+        { rowId: "r1", fieldId: "name", value: "Pasted one" },
+        { rowId: "r1", fieldId: "status", value: "done" },
+        { rowId: "r2", fieldId: "name", value: "Pasted two" },
+      ],
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "database");
+    let database = snapshot.blocks[0];
+    if (database.type !== "database") throw new Error("expected database");
+    expect(database.props.rows.map((row) => [row.cells.name, row.cells.status])).toEqual([
+      ["Pasted one", "done"],
+      ["Pasted two", "todo"],
+    ]);
+    undo.undo();
+    snapshot = materializeSnapshot(doc, documentId, "database");
+    database = snapshot.blocks[0];
+    if (database.type !== "database") throw new Error("expected database");
+    expect(database.props.rows.map((row) => [row.cells.name, row.cells.status])).toEqual([
+      ["One", "todo"],
+      ["Two", "todo"],
+    ]);
+  });
+
+  it("clears grid field widths removed by updateView", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "208", createdAt: 1 });
+    const initial = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (initial.type !== "database") throw new Error("expected database");
+    const grid = initial.props.views.find((view) => view.type === "grid");
+    if (!grid || grid.type !== "grid") throw new Error("expected grid view");
+    executeCommand(doc, {
+      kind: "updateView",
+      databaseId: "main",
+      view: { ...grid, config: { ...grid.config, fieldWidths: { name: 240 } } },
+    });
+    executeCommand(doc, {
+      kind: "updateView",
+      databaseId: "main",
+      view: { ...grid, config: { ...grid.config, fieldWidths: {} } },
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (snapshot.type !== "database") throw new Error("expected database");
+    const updated = snapshot.props.views.find((view) => view.type === "grid");
+    expect(updated?.type === "grid" ? updated.config.fieldWidths : null).toEqual({});
+  });
+
+  it("persists grid row height through updateView", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "209", createdAt: 1 });
+    const initial = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (initial.type !== "database") throw new Error("expected database");
+    const grid = initial.props.views.find((view) => view.type === "grid");
+    if (!grid || grid.type !== "grid") throw new Error("expected grid view");
+    executeCommand(doc, {
+      kind: "updateView",
+      databaseId: "main",
+      view: { ...grid, config: { ...grid.config, rowHeight: 48 } },
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (snapshot.type !== "database") throw new Error("expected database");
+    const updated = snapshot.props.views.find((view) => view.type === "grid");
+    expect(updated?.type === "grid" ? updated.config.rowHeight : null).toBe(48);
   });
 
   it("clones a database view with fresh ids", () => {

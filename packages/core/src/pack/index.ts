@@ -24,6 +24,7 @@ import {
   parseRecordHeader,
   recordKeyFor,
   recordTypeFor,
+  recordTypeForPackKind,
 } from "./format.js";
 
 export interface PagePackEntry {
@@ -104,8 +105,17 @@ export class PagePackReader {
     if (bytesToHex(recordKeyFor(block.id)) !== entry.recordKey) {
       throw new SchemaValidationError("Record key does not match payload id");
     }
-    if (recordTypeFor(block) !== entry.recordType) {
-      throw new SchemaValidationError("Record payload type mismatch");
+    if (recordTypeForPackKind(this.metadata.kind) !== entry.recordType) {
+      throw new SchemaValidationError("Record type does not match PagePack kind");
+    }
+    if (this.metadata.kind === 3 && block.type !== "page") {
+      throw new SchemaValidationError("Presentation PagePack record must be a page");
+    }
+    if (this.metadata.kind === 2 && block.type !== "database") {
+      throw new SchemaValidationError("Database PagePack record must be a database block");
+    }
+    if (this.metadata.kind === 1 && block.type === "page") {
+      throw new SchemaValidationError("Document PagePack record must not be a page");
     }
     return block;
   }
@@ -137,7 +147,7 @@ export async function encodePagePack(
     const stored = await compressPayload(raw);
     records.push({
       block,
-      recordType: recordTypeFor(block),
+      recordType: recordTypeFor(snapshot.manifest.kind),
       ordinal,
       raw,
       stored: stored.bytes,

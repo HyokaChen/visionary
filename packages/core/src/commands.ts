@@ -156,6 +156,12 @@ export interface UpdateCellCommand {
   value: unknown;
 }
 
+export interface UpdateCellsCommand {
+  kind: "updateCells";
+  databaseId: string;
+  updates: { rowId: string; fieldId: string; value: unknown }[];
+}
+
 export interface DeleteRowCommand {
   kind: "deleteRow";
   databaseId: string;
@@ -285,6 +291,7 @@ export type DocumentCommand =
   | DeleteFieldCommand
   | InsertRowCommand
   | UpdateCellCommand
+  | UpdateCellsCommand
   | DeleteRowCommand
   | InsertViewCommand
   | UpdateViewCommand
@@ -373,6 +380,17 @@ function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
       return {};
     case "updateCell":
       updateCell(doc, kind, command);
+      return {};
+    case "updateCells":
+      for (const update of command.updates) {
+        updateCell(doc, kind, {
+          kind: "updateCell",
+          databaseId: command.databaseId,
+          rowId: update.rowId,
+          fieldId: update.fieldId,
+          value: update.value,
+        });
+      }
       return {};
     case "deleteRow":
       deleteRow(doc, kind, command);
@@ -509,7 +527,10 @@ function moveFlowBlock(
   const node = requireFlowNode(tree, command.blockId);
   const parent = flowParentNode(tree, command.parentId);
   if (parent && isAncestor(node, parent)) invalidCommand("A block cannot move into its own descendant");
-  const index = insertionIndex(tree, command.parentId, command.afterId);
+  const oldParentId = node.parent()?.id;
+  const oldIndex = node.index() ?? 0;
+  let index = insertionIndex(tree, command.parentId, command.afterId);
+  if ((oldParentId ?? undefined) === (parent?.id ?? undefined) && oldIndex < index) index -= 1;
   tree.move(node.id, parent?.id, index);
   return {};
 }

@@ -361,9 +361,14 @@ export function writeViewMap(map: LoroMap, view: View): void {
   map.set("searchText", view.config.searchText);
 
   if (view.type === "grid") {
+    for (const key of map.keys()) {
+      if (key.startsWith("width.")) map.delete(key);
+    }
     for (const [fieldId, width] of Object.entries(view.config.fieldWidths)) {
       map.set(`width.${fieldId}`, width);
     }
+    if (view.config.rowHeight !== undefined) map.set("rowHeight", view.config.rowHeight);
+    else map.delete("rowHeight");
   } else if (view.type === "gallery") {
     map.set("coverFieldId", view.config.coverFieldId);
   } else if (view.type === "form") {
@@ -468,7 +473,19 @@ export function readViewMap(map: LoroMap): View {
         fieldWidths[key.slice("width.".length)] = Number(map.get(key));
       }
     }
-    return { id, name, type, config: { ...base, fieldWidths } };
+    const rowHeightValue = map.get("rowHeight");
+    return {
+      id,
+      name,
+      type,
+      config: {
+        ...base,
+        fieldWidths,
+        ...(rowHeightValue === undefined || rowHeightValue === null
+          ? {}
+          : { rowHeight: Number(rowHeightValue) }),
+      },
+    };
   }
   if (type === "gallery") {
     return {

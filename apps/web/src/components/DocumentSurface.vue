@@ -1,5 +1,41 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, useTemplateRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
+import { AnimatePresence, motion } from "motion-v";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  ArrowDown,
+  ArrowUp,
+  Bold,
+  Check,
+  Code,
+  Copy,
+  CopyPlus,
+  Heading1,
+  Heading2,
+  Heading3,
+  Italic,
+  Link2,
+  List,
+  ListChecks,
+  ListOrdered,
+  Minus,
+  MousePointer2,
+  Palette,
+  Pencil,
+  Quote,
+  Redo2,
+  Scissors,
+  Strikethrough,
+  Table2,
+  Trash2,
+  Type,
+  Underline,
+  Undo2,
+  X,
+} from "@lucide/vue";
+import { springSnappy } from "@/motion";
 import type { LoroDoc } from "loro-crdt";
 import type { CollabSession } from "@/collab/session";
 import { createPixiStage, type PixiStage } from "@/editor/pixi";
@@ -13,6 +49,7 @@ const props = defineProps<{
   documentId: string;
   session: CollabSession;
 }>();
+const emit = defineEmits<{ "document-state": [DocumentUiState] }>();
 
 const host = useTemplateRef<HTMLDivElement>("host");
 const state = reactive<DocumentUiState>({
@@ -23,7 +60,26 @@ const state = reactive<DocumentUiState>({
   canRedo: false,
   activeBlockId: null,
   blockCount: 0,
+  slash: null,
+  selection: null,
+  blockMenu: null,
+  selectionKind: "none",
+  selectedBlockIds: [],
+  selectedCharacters: 0,
+  selectedWords: 0,
+  wordCount: 0,
+  characterCount: 0,
+  caret: null,
+  align: "left",
+  indent: 0,
+  composing: false,
 });
+watch(
+  () => state.selectionKind,
+  (kind) => {
+    if (kind === "blocks") paletteOpen.value = false;
+  },
+);
 let stage: PixiStage | null = null;
 let editor: DocumentEditor | null = null;
 
@@ -34,7 +90,10 @@ onMounted(async () => {
     stage,
     props.doc,
     props.documentId,
-    (next) => Object.assign(state, next),
+    (next) => {
+      Object.assign(state, next);
+      emit("document-state", { ...next });
+    },
     (blockId) => {
       props.session.updatePresence(
         blockId ? { kind: "flow", blockId } : { kind: "title" },
@@ -44,6 +103,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (noticeTimer) window.clearTimeout(noticeTimer);
   editor?.destroy();
   stage?.destroy();
   editor = null;
@@ -60,6 +120,165 @@ function command(action: () => void) {
   action();
   editor?.refocus();
 }
+
+function chooseSlash(index: number) {
+  editor?.chooseSlash(index);
+}
+
+function hoverSlash(index: number) {
+  editor?.setSlashIndex(index);
+}
+
+const paletteOpen = ref(false);
+const textColors = [
+  { value: "#0a1d08", label: "Forest ink" },
+  { value: "#6b7860", label: "Sage gray" },
+  { value: "#2b6b5e", label: "Deep teal" },
+  { value: "#4a6d47", label: "Sage leaf" },
+  { value: "#991e4b", label: "Crimson" },
+  { value: "#80581c", label: "Amber" },
+  { value: "#c27c93", label: "Rose clay" },
+];
+
+function applyTextColor(color: string) {
+  editor?.setTextColor(color);
+  paletteOpen.value = false;
+}
+
+function addLink() {
+  const url = window.prompt("Link URL (leave empty to remove)", "https://");
+  if (url === null) return;
+  editor?.setLink(url.trim() || null);
+}
+
+const notice = ref<string | null>(null);
+let noticeTimer: number | null = null;
+
+function plural(count: number, singular: string) {
+  return count === 1 ? singular : `${singular}s`;
+}
+
+function notify(message: string) {
+  notice.value = message;
+  if (noticeTimer) window.clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => {
+    notice.value = null;
+    noticeTimer = null;
+  }, 1700);
+}
+
+async function copySelectionAction() {
+  const text = await editor?.copySelection();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    notify("Copied selection");
+  } catch {
+    notify("Clipboard unavailable");
+  }
+}
+
+async function cutSelectionAction() {
+  const text = await editor?.copySelection();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    notify("Clipboard unavailable");
+    return;
+  }
+  await editor?.cutSelection();
+  notify("Cut selection");
+}
+
+function duplicateSelectionAction() {
+  editor?.duplicateBlockSelection();
+  notify("Duplicated selection");
+}
+
+function deleteSelectionAction() {
+  editor?.deleteBlockSelection();
+  notify("Deleted selection");
+}
+
+function editBlockSelectionAction() {
+  editor?.editBlockSelection();
+}
+
+function clearBlockSelectionAction() {
+  editor?.clearBlockSelection();
+}
+
+function alignSelection(align: "left" | "center" | "right") {
+  editor?.setSelectionAlign(align);
+}
+
+
+function slashIcon(id: string) {
+  const icons: Record<string, typeof Type> = {
+    paragraph: Type,
+    heading1: Heading1,
+    heading2: Heading2,
+    heading3: Heading3,
+    bulleted: List,
+    numbered: ListOrdered,
+    todo: ListChecks,
+    quote: Quote,
+    code: Code,
+    divider: Minus,
+    database: Table2,
+  };
+  return icons[id] ?? Type;
+}
+
+const turnInto = [
+  { type: "paragraph", label: "Text", icon: Type },
+  { type: "heading1", label: "Heading 1", icon: Heading1 },
+  { type: "heading2", label: "Heading 2", icon: Heading2 },
+  { type: "heading3", label: "Heading 3", icon: Heading3 },
+  { type: "bulleted", label: "Bulleted list", icon: List },
+  { type: "numbered", label: "Numbered list", icon: ListOrdered },
+  { type: "todo", label: "To-do", icon: ListChecks },
+  { type: "quote", label: "Quote", icon: Quote },
+  { type: "code", label: "Code", icon: Code },
+] as const;
+
+const slashStyle = computed(() => {
+  const menu = state.slash;
+  if (!menu) return {};
+  return {
+    left: `${Math.max(12, Math.min(menu.x, window.innerWidth - 340))}px`,
+    top: `${Math.min(menu.y, window.innerHeight - 380)}px`,
+  };
+});
+
+const blockMenuStyle = computed(() => {
+  const menu = state.blockMenu;
+  if (!menu) return {};
+  return {
+    left: `${Math.max(12, Math.min(menu.x, window.innerWidth - 220))}px`,
+    top: `${Math.max(12, Math.min(menu.y, window.innerHeight - 180))}px`,
+  };
+});
+
+const selectionStyle = computed(() => {
+  const selection = state.selection;
+  if (!selection) return {};
+  const width = state.selectionKind === "blocks" ? 456 : 348;
+  const left = Math.max(
+    12,
+    Math.min(selection.x + selection.width / 2 - width / 2, window.innerWidth - width - 12),
+  );
+  const above = selection.y - 44;
+  const below = Math.min(window.innerHeight - 52, selection.y + selection.height + 10);
+  const top =
+    state.selectionKind === "blocks"
+      ? below
+      : above >= 76
+        ? above
+        : below;
+  return { left: `${left}px`, top: `${top}px` };
+});
 
 const blockOptions = [
   ["paragraph", "Paragraph"],
@@ -79,96 +298,253 @@ const blockOptions = [
     <div ref="host" class="pixi-host" />
     <div class="floating-toolbar" role="toolbar" aria-label="Document formatting">
       <div class="toolbar-group">
-        <select
-          :value="state.blockType"
-          aria-label="Block type"
-          @change="applyType"
-          @mousedown.prevent
-        >
-          <option
-            v-for="[value, label] in blockOptions"
-            :key="value"
-            :value="value"
+        <label class="select-shell">
+          <Type :size="14" :stroke-width="1.8" aria-hidden="true" />
+          <select
+            :value="state.blockType === 'none' || state.blockType === 'title' ? 'paragraph' : state.blockType"
+            aria-label="Block type"
+            @change="applyType"
+            @mousedown.prevent
           >
-            {{ label }}
-          </option>
-          <option v-if="state.blockType === 'none'" value="none" disabled>Select a block</option>
-        </select>
+            <option
+              v-for="[value, label] in blockOptions"
+              :key="value"
+              :value="value"
+            >
+              {{ label }}
+            </option>
+          </select>
+        </label>
       </div>
       <span class="divider" />
       <div class="toolbar-group">
-        <button
-          type="button"
-          class="glyph strong"
-          :class="{ active: state.marks.bold }"
-          title="Bold (⌘B)"
-          @mousedown.prevent
-          @click="command(() => editor?.toggleMark('bold'))"
-        >
-          B
+        <button type="button" class="icon-button" aria-label="Bulleted list" title="Bulleted list" @mousedown.prevent @click="command(() => editor?.setBlockType('bulleted'))">
+          <List :size="15" :stroke-width="1.8" />
         </button>
-        <button
-          type="button"
-          class="glyph italic"
-          :class="{ active: state.marks.italic }"
-          title="Italic (⌘I)"
-          @mousedown.prevent
-          @click="command(() => editor?.toggleMark('italic'))"
-        >
-          I
+        <button type="button" class="icon-button" aria-label="To-do list" title="To-do list" @mousedown.prevent @click="command(() => editor?.toggleTodoActive())">
+          <ListChecks :size="15" :stroke-width="1.8" />
         </button>
-        <button
-          type="button"
-          class="glyph underline"
-          :class="{ active: state.marks.underline }"
-          title="Underline (⌘U)"
-          @mousedown.prevent
-          @click="command(() => editor?.toggleMark('underline'))"
-        >
-          U
+        <button type="button" class="icon-button" aria-label="Quote" title="Quote" @mousedown.prevent @click="command(() => editor?.setBlockType('quote'))">
+          <Quote :size="15" :stroke-width="1.8" />
         </button>
-        <button
-          type="button"
-          class="glyph"
-          :class="{ active: state.marks.strike }"
-          title="Strikethrough"
-          @mousedown.prevent
-          @click="command(() => editor?.toggleMark('strike'))"
-        >
-          S
-        </button>
-        <button
-          type="button"
-          class="mono"
-          :class="{ active: state.marks.code }"
-          title="Inline code"
-          @mousedown.prevent
-          @click="command(() => editor?.toggleMark('code'))"
-        >
-          &lt;/&gt;
+        <button type="button" class="icon-button" aria-label="Code block" title="Code block" @mousedown.prevent @click="command(() => editor?.setBlockType('code'))">
+          <Code :size="15" :stroke-width="1.8" />
         </button>
       </div>
       <span class="divider" />
       <div class="toolbar-group">
-        <button type="button" title="Bulleted list" @mousedown.prevent @click="command(() => editor?.setBlockType('bulleted'))">• List</button>
-        <button type="button" title="To-do" @mousedown.prevent @click="command(() => editor?.toggleTodoActive())">☑ To-do</button>
-        <button type="button" title="Quote" @mousedown.prevent @click="command(() => editor?.setBlockType('quote'))">❝ Quote</button>
-        <button type="button" title="Code block" @mousedown.prevent @click="command(() => editor?.setBlockType('code'))">Code block</button>
+        <button type="button" class="icon-button" aria-label="Insert database" title="Insert database" @mousedown.prevent @click="command(() => editor?.insertDatabase())">
+          <Table2 :size="15" :stroke-width="1.8" />
+        </button>
       </div>
       <span class="divider" />
       <div class="toolbar-group">
-        <button type="button" title="Insert divider" @mousedown.prevent @click="command(() => editor?.insertBlock('divider'))">―</button>
-        <button type="button" title="Insert database" @mousedown.prevent @click="command(() => editor?.insertDatabase())">Table</button>
-        <button type="button" title="Delete block" @mousedown.prevent @click="command(() => editor?.deleteActiveBlock())">⌫</button>
-      </div>
-      <span class="divider" />
-      <div class="toolbar-group">
-        <button type="button" title="Undo (⌘Z)" :disabled="!state.canUndo" @mousedown.prevent @click="command(() => editor?.undo())">↶</button>
-        <button type="button" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @mousedown.prevent @click="command(() => editor?.redo())">↷</button>
+        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @mousedown.prevent @click="command(() => editor?.undo())">
+          <Undo2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @mousedown.prevent @click="command(() => editor?.redo())">
+          <Redo2 :size="15" :stroke-width="1.8" />
+        </button>
       </div>
     </div>
+    <AnimatePresence>
+      <motion.div
+        v-if="state.selection && state.selectionKind !== 'blocks'"
+        key="selection-toolbar"
+        class="selection-toolbar"
+        :style="selectionStyle"
+        :initial="{ opacity: 0, y: 6, scale: 0.96 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: 4, scale: 0.97 }"
+        :transition="springSnappy"
+        @mousedown.prevent
+      >
+        <button type="button" class="icon-button" :class="{ active: state.marks.bold }" aria-label="Bold" title="Bold" @click="command(() => editor?.toggleMark('bold'))">
+          <Bold :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.marks.italic }" aria-label="Italic" title="Italic" @click="command(() => editor?.toggleMark('italic'))">
+          <Italic :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.marks.underline }" aria-label="Underline" title="Underline" @click="command(() => editor?.toggleMark('underline'))">
+          <Underline :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.marks.strike }" aria-label="Strikethrough" title="Strikethrough" @click="command(() => editor?.toggleMark('strike'))">
+          <Strikethrough :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.marks.code }" aria-label="Inline code" title="Inline code" @click="command(() => editor?.toggleMark('code'))">
+          <Code :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" :class="{ active: state.marks.link }" aria-label="Add link" title="Add link" @click="addLink">
+          <Link2 :size="15" :stroke-width="1.8" />
+        </button>
+        <div class="color-control">
+          <button type="button" class="icon-button" :class="{ active: paletteOpen || state.marks.color }" aria-label="Text color" title="Text color" @click="paletteOpen = !paletteOpen">
+            <Palette :size="15" :stroke-width="1.8" />
+          </button>
+          <div v-if="paletteOpen" class="color-palette" role="group" aria-label="Text colors">
+            <button
+              v-for="color in textColors"
+              :key="color.value"
+              type="button"
+              class="swatch"
+              :style="{ background: color.value }"
+              :aria-label="color.label"
+              :title="color.label"
+              @click="applyTextColor(color.value)"
+            >
+              <Check v-if="state.marks.color === color.value" :size="11" :stroke-width="2.4" />
+            </button>
+          </div>
+        </div>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" :class="{ active: state.align === 'left' }" aria-label="Align left" title="Align left" @click="alignSelection('left')">
+          <AlignLeft :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.align === 'center' }" aria-label="Align center" title="Align center" @click="alignSelection('center')">
+          <AlignCenter :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.align === 'right' }" aria-label="Align right" title="Align right" @click="alignSelection('right')">
+          <AlignRight :size="15" :stroke-width="1.8" />
+        </button>
+      </motion.div>
+    </AnimatePresence>
+    <AnimatePresence>
+      <motion.div
+        v-if="state.selection && state.selectionKind === 'blocks'"
+        key="block-selection-toolbar"
+        class="selection-toolbar block-toolbar"
+        :style="selectionStyle"
+        :initial="{ opacity: 0, y: 6, scale: 0.96 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: 4, scale: 0.97 }"
+        :transition="springSnappy"
+        @mousedown.prevent
+      >
+        <span class="selection-count">
+          <MousePointer2 :size="13" :stroke-width="1.8" />
+          {{ state.selectedBlockIds.length }} {{ plural(state.selectedBlockIds.length, "block") }}
+        </span>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Edit block" title="Edit block" @click="editBlockSelectionAction">
+          <Pencil :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Duplicate blocks" title="Duplicate blocks" @click="duplicateSelectionAction">
+          <CopyPlus :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Copy blocks" title="Copy blocks" @click="copySelectionAction">
+          <Copy :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Cut blocks" title="Cut blocks" @click="cutSelectionAction">
+          <Scissors :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Delete blocks" title="Delete blocks" @click="deleteSelectionAction">
+          <Trash2 :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" :class="{ active: state.align === 'left' }" aria-label="Align left" title="Align left" @click="alignSelection('left')">
+          <AlignLeft :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.align === 'center' }" aria-label="Align center" title="Align center" @click="alignSelection('center')">
+          <AlignCenter :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" :class="{ active: state.align === 'right' }" aria-label="Align right" title="Align right" @click="alignSelection('right')">
+          <AlignRight :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Clear block selection" title="Clear selection" @click="clearBlockSelectionAction">
+          <X :size="15" :stroke-width="1.8" />
+        </button>
+      </motion.div>
+    </AnimatePresence>
+    <AnimatePresence>
+      <motion.div
+        v-if="state.blockMenu"
+        key="block-menu"
+        class="block-menu"
+        :style="blockMenuStyle"
+        :initial="{ opacity: 0, y: -4, scale: 0.98 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: -3, scale: 0.99 }"
+        :transition="springSnappy"
+        @mousedown.prevent
+      >
+        <p class="block-menu-title">TURN INTO</p>
+        <button
+          v-for="option in turnInto"
+          :key="option.type"
+          type="button"
+          @click="editor?.convertBlock(state.blockMenu.blockId, option.type)"
+        >
+          <component :is="option.icon" :size="14" :stroke-width="1.8" aria-hidden="true" />
+          {{ option.label }}
+        </button>
+        <hr />
+        <p class="block-menu-title">ACTIONS</p>
+        <button type="button" @click="editor?.duplicateBlock(state.blockMenu.blockId)">
+          <Copy :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Duplicate
+        </button>
+        <button type="button" @click="editor?.moveBlock(state.blockMenu.blockId, -1)">
+          <ArrowUp :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Move up
+        </button>
+        <button type="button" @click="editor?.moveBlock(state.blockMenu.blockId, 1)">
+          <ArrowDown :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Move down
+        </button>
+        <button type="button" class="danger" @click="editor?.deleteBlock(state.blockMenu.blockId)">
+          <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Delete
+        </button>
+      </motion.div>
+    </AnimatePresence>
+    <AnimatePresence>
+      <motion.div
+        v-if="state.slash"
+        key="slash-menu"
+        class="slash-menu"
+        :style="slashStyle"
+        :initial="{ opacity: 0, y: 6, scale: 0.97 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: 4, scale: 0.98 }"
+        :transition="springSnappy"
+        @mousedown.prevent
+      >
+        <div class="slash-head">
+          <span>Basic blocks</span>
+          <span class="slash-hint">↑↓ navigate · ↵ insert</span>
+        </div>
+        <button
+          v-for="(option, index) in state.slash.options"
+          :key="option.id"
+          type="button"
+          class="slash-option"
+          :class="{ active: state.slash.selectedIndex === index }"
+          @mouseenter="hoverSlash(index)"
+          @click="chooseSlash(index)"
+        >
+          <span class="slash-icon"><component :is="slashIcon(option.id)" :size="14" :stroke-width="1.8" aria-hidden="true" /></span>
+          <span class="slash-copy">
+            <span class="slash-label">{{ option.label }}</span>
+            <span class="slash-description">{{ option.description }}</span>
+          </span>
+          <kbd>{{ option.shortcut }}</kbd>
+        </button>
+      </motion.div>
+    </AnimatePresence>
+    <div v-if="notice" class="surface-notice" role="status">{{ notice }}</div>
     <div class="surface-hint">
-      {{ state.blockCount }} blocks · click any text to edit · ⌘B / ⌘I / ⌘U
+      <template v-if="state.composing">IME composing · final text commits on compositionend</template>
+      <template v-else-if="state.selectionKind === 'blocks'">
+        {{ state.selectedBlockIds.length }} {{ plural(state.selectedBlockIds.length, "block") }} selected · ⌘C copy · ⌘D duplicate · ⌫ delete · esc clear
+      </template>
+      <template v-else-if="state.selectionKind === 'text' || state.selectionKind === 'title'">
+        {{ state.selectedWords }} {{ plural(state.selectedWords, "word") }} · {{ state.selectedCharacters }} {{ plural(state.selectedCharacters, "character") }} selected
+      </template>
+      <template v-else>
+        {{ state.wordCount }} {{ plural(state.wordCount, "word") }} · {{ state.characterCount }} {{ plural(state.characterCount, "character") }} · {{ state.blockCount }} {{ plural(state.blockCount, "block") }} · / for commands
+      </template>
     </div>
   </div>
 </template>
@@ -178,6 +554,7 @@ const blockOptions = [
   position: absolute;
   inset: 0;
   overflow: hidden;
+  background: var(--color-linen);
 }
 .pixi-host {
   position: absolute;
@@ -190,82 +567,284 @@ const blockOptions = [
   transform: translateX(-50%);
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   padding: 7px 10px;
-  border: 1px solid rgba(28, 25, 23, 0.09);
-  border-radius: 14px;
-  background: rgba(255, 253, 248, 0.92);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 12px 35px rgba(41, 37, 36, 0.12);
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-bone);
   z-index: 3;
+  max-width: calc(100% - 48px);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .toolbar-group {
   display: flex;
   align-items: center;
   gap: 2px;
+  flex: none;
+}
+.select-shell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 7px;
+  color: var(--color-sage-gray);
+}
+.icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
 }
 .divider {
   width: 1px;
-  height: 22px;
-  background: rgba(28, 25, 23, 0.1);
+  height: 20px;
+  background: var(--color-mist);
+  flex: none;
 }
 button,
 select {
   border: 0;
   background: transparent;
-  color: #44403c;
+  color: var(--color-olive-press);
   font: inherit;
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1;
   height: 28px;
-  border-radius: 7px;
+  border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
 }
 button {
-  padding: 0 8px;
+  padding: 0 9px;
 }
 button:hover,
 select:hover {
-  background: #f1ede4;
+  background: var(--color-eucalyptus);
+  color: var(--color-forest-ink);
 }
 button.active {
-  background: #0f766e;
-  color: #fff;
+  background: var(--color-eucalyptus);
+  color: var(--color-forest-ink);
 }
 button:disabled {
   opacity: 0.35;
   cursor: default;
 }
-.glyph {
-  width: 28px;
-  padding: 0;
-  font-family: Georgia, serif;
-  font-size: 14px;
-}
-.glyph.strong {
-  font-weight: 700;
-}
-.glyph.italic {
-  font-style: italic;
-}
-.glyph.underline {
-  text-decoration: underline;
-}
-.mono {
-  font-family: "JetBrains Mono", monospace;
-  font-size: 11px;
-}
-select {
-  padding: 0 22px 0 8px;
+.select-shell select {
+  height: 28px;
+  padding: 0 24px 0 4px;
   appearance: none;
-  background-image: linear-gradient(45deg, transparent 50%, #78716c 50%),
-    linear-gradient(135deg, #78716c 50%, transparent 50%);
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background-color: transparent;
+  background-image: linear-gradient(45deg, transparent 50%, var(--color-sage-gray) 50%),
+    linear-gradient(135deg, var(--color-sage-gray) 50%, transparent 50%);
   background-position:
-    calc(100% - 12px) 12px,
-    calc(100% - 8px) 12px;
+    calc(100% - 13px) 12px,
+    calc(100% - 9px) 12px;
   background-size: 4px 4px, 4px 4px;
   background-repeat: no-repeat;
+}
+.select-shell select:hover {
+  background-color: var(--color-eucalyptus);
+}
+.selection-toolbar {
+  position: absolute;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 5px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  background: var(--color-surface-glow);
+  box-shadow: 0 8px 24px rgb(10 29 8 / 8%);
+}
+.selection-toolbar .icon-button {
+  width: 28px;
+  padding: 0;
+}
+.block-toolbar {
+  gap: 1px;
+}
+.selection-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px 0 5px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-sage-gray);
+  white-space: nowrap;
+}
+.mini-divider {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--color-mist);
+}
+.color-control {
+  position: relative;
+}
+.color-palette {
+  position: absolute;
+  top: 34px;
+  right: 0;
+  display: grid;
+  grid-template-columns: repeat(4, 20px);
+  gap: 6px;
+  padding: 9px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-glow);
+  box-shadow: 0 8px 24px rgb(10 29 8 / 10%);
+}
+.color-palette .swatch {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgb(10 29 8 / 12%);
+  border-radius: 50%;
+  color: var(--color-linen);
+}
+.color-palette .swatch:hover {
+  transform: scale(1.08);
+}
+.block-menu {
+  position: absolute;
+  z-index: 6;
+  width: 210px;
+  max-height: 380px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-glow);
+}
+.block-menu-title {
+  margin: 0;
+  padding: 5px 8px 7px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  color: var(--color-sage-mist);
+}
+.block-menu hr {
+  margin: 5px 4px;
+  border: 0;
+  border-top: 1px solid var(--color-mist);
+}
+.block-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-forest-ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.block-menu button:hover {
+  background: var(--color-bone);
+}
+.block-menu button.danger {
+  color: var(--color-crimson-specimen);
+}
+.slash-menu {
+  position: absolute;
+  z-index: 6;
+  width: min(320px, calc(100% - 24px));
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-glow);
+}
+.slash-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 8px 8px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-sage-mist);
+}
+.slash-hint {
+  font-size: 8px;
+  letter-spacing: 0.01em;
+  text-transform: none;
+}
+.slash-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-forest-ink);
+  text-align: left;
+  cursor: pointer;
+}
+.slash-option:hover,
+.slash-option.active {
+  background: var(--color-bone);
+}
+.slash-icon {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+  font-family: var(--font-display);
+  font-size: 13px;
+  color: var(--color-sage-leaf);
+}
+.slash-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+}
+.slash-label {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  letter-spacing: -0.01em;
+}
+.slash-description {
+  overflow: hidden;
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slash-option kbd {
+  flex: none;
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 8px;
 }
 .surface-hint {
   position: absolute;
@@ -273,9 +852,28 @@ select {
   left: 50%;
   transform: translateX(-50%);
   z-index: 2;
-  color: #a8a29e;
-  font-size: 11px;
-  letter-spacing: 0.02em;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--color-sage-mist);
   pointer-events: none;
+}
+.surface-notice {
+  position: absolute;
+  bottom: 34px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 7;
+  padding: 7px 12px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  background: var(--color-surface-glow);
+  color: var(--color-forest-ink);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  box-shadow: 0 6px 18px rgb(10 29 8 / 10%);
 }
 </style>
