@@ -361,13 +361,18 @@ sans titles.
   indentation, active marks, edit mode and reading time.
 - Click a page margin to select one block; drag the margin to marquee-select a
   range; Shift-click expands from the anchor and Mod-click toggles one block.
+- Double-click selects the word; triple-click selects the whole block text.
+  Dragging past a block boundary promotes the text drag to a block range.
+  Drag-selection auto-scrolls while the pointer is within 52px of a viewport
+  edge.
 - A block selection shows a floating action bar below the selection with edit,
   duplicate, copy, cut, delete, alignment and clear; `⌘A`, arrows, `⌘D`,
   clipboard keys, Backspace/Delete, Enter and Escape operate on the set.
 - Block-level backgrounds, the marquee, and the selection outline are Pixi
   overlays; text-range selections keep the inline green wash and caret.
-- The status strip exposes IME composition and totals recalculate without a
-  document-wide layout pass.
+- The status strip exposes block order (`B3/12`), block range (`B2–B7`),
+  selection direction, scroll percent and IME composition; totals recalculate
+  without a document-wide layout pass.
 
 ### Database
 

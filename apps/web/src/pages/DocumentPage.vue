@@ -16,6 +16,7 @@ import {
   FileText,
   Hash,
   Italic,
+  Link2,
   MousePointer2,
   Package,
   PenLine,
@@ -287,12 +288,21 @@ function avatarLabel(name: string) {
       <span class="status-divider" />
       <div class="status-group status-selection" :class="{ active: documentState.selectionKind !== 'none' }">
         <MousePointer2 :size="13" :stroke-width="1.8" />
-        <span v-if="selectionSummary">{{ selectionSummary }}</span>
+        <span v-if="selectionSummary">
+          {{ selectionSummary }}
+          <span v-if="documentState.selectionDirection !== 'none'" class="status-direction">
+            {{ documentState.selectionDirection === "backward" ? "↑" : "↓" }}
+          </span>
+        </span>
         <span v-else class="muted">No selection</span>
       </div>
+      <span v-if="documentState.blockRange && documentState.blockRange.end !== documentState.blockRange.start" class="status-range">
+        B{{ documentState.blockRange.start }}–B{{ documentState.blockRange.end }}
+      </span>
       <span class="status-divider" />
       <div class="status-group">
         <TextCursorInput :size="13" :stroke-width="1.8" />
+        <span class="status-index">B{{ documentState.activeBlockOrder ?? "—" }}/{{ documentState.blockCount }}</span>
         <span>{{ caretSummary || "—" }}</span>
       </div>
       <span class="status-divider" />
@@ -305,12 +315,20 @@ function avatarLabel(name: string) {
       <span class="status-divider" />
       <span class="status-mode"><PenLine :size="12" :stroke-width="1.8" />{{ statusMode }}</span>
       <span class="status-item"><BookOpen :size="13" :stroke-width="1.8" />{{ readingMinutes }}<small>min read</small></span>
+      <span class="status-scroll">scroll {{ documentState.scrollPercent }}%</span>
       <div class="status-marks" aria-label="Active text marks">
         <Bold :size="13" :stroke-width="2" :class="{ on: documentState.marks.bold }" />
         <Italic :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.italic }" />
         <Underline :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.underline }" />
         <Strikethrough :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.strike }" />
         <Code :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.code }" />
+        <Link2 v-if="documentState.marks.link" :size="13" :stroke-width="1.8" class="on" :title="documentState.marks.link" />
+        <span
+          v-if="documentState.marks.color"
+          class="status-color"
+          :style="{ background: documentState.marks.color }"
+          :title="documentState.marks.color"
+        />
       </div>
       <span v-if="documentState.composing" class="status-ime">IME</span>
     </div>
@@ -558,6 +576,28 @@ function avatarLabel(name: string) {
   background: var(--color-eucalyptus);
   color: var(--color-forest-ink);
 }
+.status-direction {
+  margin-left: 4px;
+  color: var(--color-deep-teal);
+  font-size: 11px;
+}
+.status-range {
+  flex: none;
+  padding: 3px 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  color: var(--color-olive-press);
+  background: var(--color-linen);
+  font-size: 9px;
+}
+.status-index {
+  color: var(--color-sage-gray);
+}
+.status-scroll {
+  flex: none;
+  color: var(--color-sage-mist);
+  font-size: 9px;
+}
 .muted {
   color: var(--color-sage-mist);
 }
@@ -586,6 +626,13 @@ function avatarLabel(name: string) {
 .status-marks svg.on {
   color: var(--color-deep-teal);
   opacity: 1;
+}
+.status-color {
+  width: 10px;
+  height: 10px;
+  border: 1px solid var(--color-mist);
+  border-radius: 50%;
+  flex: none;
 }
 .status-ime {
   padding: 3px 6px;

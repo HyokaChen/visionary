@@ -27,6 +27,7 @@ test("creates a document, types on the canvas and exports merged JSONL", async (
   await page.keyboard.press("Enter");
   await page.keyboard.type("Second paragraph");
   await expect(page.locator(".surface-hint")).toContainText("2 blocks");
+  await expect(page.locator(".doc-status")).toContainText(/2\s*blocks/i);
 
   await page.locator(".export").click();
   const downloadPromise = page.waitForEvent("download");

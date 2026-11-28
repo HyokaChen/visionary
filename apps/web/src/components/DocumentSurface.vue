@@ -73,6 +73,10 @@ const state = reactive<DocumentUiState>({
   align: "left",
   indent: 0,
   composing: false,
+  activeBlockOrder: null,
+  blockRange: null,
+  selectionDirection: "none",
+  scrollPercent: 0,
 });
 watch(
   () => state.selectionKind,
@@ -197,7 +201,8 @@ function duplicateSelectionAction() {
 }
 
 function deleteSelectionAction() {
-  editor?.deleteBlockSelection();
+  if (state.selectionKind === "blocks") editor?.deleteBlockSelection();
+  else editor?.deleteTextSelection();
   notify("Deleted selection");
 }
 
@@ -264,13 +269,13 @@ const blockMenuStyle = computed(() => {
 const selectionStyle = computed(() => {
   const selection = state.selection;
   if (!selection) return {};
-  const width = state.selectionKind === "blocks" ? 456 : 348;
+  const width = state.selectionKind === "blocks" ? 456 : 432;
   const left = Math.max(
     12,
     Math.min(selection.x + selection.width / 2 - width / 2, window.innerWidth - width - 12),
   );
   const above = selection.y - 44;
-  const below = Math.min(window.innerHeight - 52, selection.y + selection.height + 10);
+  const below = Math.min(window.innerHeight - 52, selection.y + selection.height + 4);
   const top =
     state.selectionKind === "blocks"
       ? below
@@ -406,6 +411,16 @@ const blockOptions = [
         </button>
         <button type="button" class="icon-button" :class="{ active: state.align === 'right' }" aria-label="Align right" title="Align right" @click="alignSelection('right')">
           <AlignRight :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Copy selection" title="Copy selection" @click="copySelectionAction">
+          <Copy :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Cut selection" title="Cut selection" @click="cutSelectionAction">
+          <Scissors :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Delete selection" title="Delete selection" @click="deleteSelectionAction">
+          <Trash2 :size="15" :stroke-width="1.8" />
         </button>
       </motion.div>
     </AnimatePresence>
