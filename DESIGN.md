@@ -381,7 +381,8 @@ sans titles.
   string is drawn at the focus caret, then commits into the range on
   compositionend; the status strip reports composition while it is in flight.
   Range deletion/replacement is one Loro command, so one undo restores the
-  whole cross-block edit.
+  whole cross-block edit. Marks, color, link, alignment and block-type changes
+  are batched into one formatting transaction with the same one-step undo.
 - Block-level backgrounds, the marquee, cross-block text rectangles, and the
   selection outline are Pixi overlays; text-range selections keep the inline
   green wash and caret.

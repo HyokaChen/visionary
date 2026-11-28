@@ -199,6 +199,70 @@ describe("flow commands", () => {
     expect(second.text.map((op) => op.insert).join("")).toBe("World");
   });
 
+  it("applies cross-block formatting as one transaction and one undo step", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("second") });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 0,
+      end: 0,
+      insert: "Hello",
+    });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "second" },
+      start: 0,
+      end: 0,
+      insert: "World",
+    });
+    const undo = new UndoManager(doc, {});
+    executeCommand(doc, {
+      kind: "batch",
+      commands: [
+        {
+          kind: "markText",
+          target: { kind: "flow", blockId: "block-default" },
+          start: 0,
+          end: 5,
+          marks: { bold: true },
+        },
+        {
+          kind: "markText",
+          target: { kind: "flow", blockId: "second" },
+          start: 0,
+          end: 5,
+          marks: { italic: true },
+        },
+        {
+          kind: "updateFlowBlock",
+          blockId: "second",
+          align: "center",
+        },
+      ],
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "document");
+    let first = snapshot.blocks.find((block) => block.id === "block-default");
+    let second = snapshot.blocks.find((block) => block.id === "second");
+    if (!first || !("text" in first) || !second || !("text" in second)) {
+      throw new Error("expected text blocks");
+    }
+    expect(first.text[0].attributes?.bold).toBe(true);
+    expect(second.text[0].attributes?.italic).toBe(true);
+    expect(second.props.align).toBe("center");
+
+    undo.undo();
+    snapshot = materializeSnapshot(doc, documentId, "document");
+    first = snapshot.blocks.find((block) => block.id === "block-default");
+    second = snapshot.blocks.find((block) => block.id === "second");
+    if (!first || !("text" in first) || !second || !("text" in second)) {
+      throw new Error("expected text blocks");
+    }
+    expect(first.text[0].attributes?.bold).toBeUndefined();
+    expect(second.text[0].attributes?.italic).toBeUndefined();
+    expect(second.props.align).toBe("left");
+  });
+
   it("splits a text block and merges it back without losing marks", () => {
     const doc = documentSeed();
     executeCommand(doc, {

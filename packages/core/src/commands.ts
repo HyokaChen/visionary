@@ -293,7 +293,13 @@ export interface UngroupCanvasBlocksCommand {
   blockId: string;
 }
 
+export interface BatchCommand {
+  kind: "batch";
+  commands: DocumentCommand[];
+}
+
 export type DocumentCommand =
+  | BatchCommand
   | InsertFlowBlockCommand
   | UpdateFlowBlockCommand
   | MoveFlowBlockCommand
@@ -357,6 +363,8 @@ export function executeCommand(
 function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
   const kind = documentKind(doc);
   switch (command.kind) {
+    case "batch":
+      return applyBatch(doc, command);
     case "replaceTitle":
       replaceTitle(doc, command);
       return {};
@@ -460,6 +468,20 @@ function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
     case "ungroupCanvasBlocks":
       return ungroupCanvasBlocksCommand(doc, command);
   }
+}
+
+function applyBatch(doc: LoroDoc, command: BatchCommand): CommandResult {
+  const result: CommandResult = {};
+  for (const child of command.commands) {
+    const next = applyCommand(doc, child);
+    if (next.newBlockIds?.length) {
+      result.newBlockIds = [...(result.newBlockIds ?? []), ...next.newBlockIds];
+    }
+    if (next.selection) result.selection = next.selection;
+    if (next.activeViewId) result.activeViewId = next.activeViewId;
+    if (next.activeSlideId) result.activeSlideId = next.activeSlideId;
+  }
+  return result;
 }
 
 function replaceTitle(doc: LoroDoc, command: ReplaceTitleCommand): void {

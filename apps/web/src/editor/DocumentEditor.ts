@@ -4,6 +4,7 @@ import { LoroDoc, UndoManager, type LoroEventBatch, type LoroText, type TreeID }
 import type {
   DatabaseBlock,
   DeltaOp,
+  DocumentCommand,
   DocumentSnapshot,
   FlowBlock,
   TextFlowType,
@@ -370,19 +371,26 @@ export class DocumentEditor implements TextInputHost {
     this.emitState();
   }
 
+  private executeBatch(commands: DocumentCommand[]): void {
+    if (commands.length === 0) return;
+    executeCommand(this.doc, { kind: "batch", commands });
+  }
+
   setBlockType(type: TextFlowType | "todo"): void {
     if (this.docRange) {
+      const commands: DocumentCommand[] = [];
       const seen = new Set<string>();
       for (const { flat } of this.rangeSegments()) {
         if (seen.has(flat.block.id)) continue;
         seen.add(flat.block.id);
-        executeCommand(this.doc, {
+        commands.push({
           kind: "updateFlowBlock",
           blockId: flat.block.id,
           blockType: type,
           ...(type === "todo" ? { checked: false } : {}),
         });
       }
+      this.executeBatch(commands);
       this.refresh();
       return;
     }
@@ -396,14 +404,14 @@ export class DocumentEditor implements TextInputHost {
           item.block.type !== "container",
       );
       if (targets.length > 0) {
-        for (const item of targets) {
-          executeCommand(this.doc, {
+        this.executeBatch(
+          targets.map((item) => ({
             kind: "updateFlowBlock",
             blockId: item.block.id,
             blockType: type,
             ...(type === "todo" ? { checked: false } : {}),
-          });
-        }
+          })),
+        );
         this.refresh();
         return;
       }
@@ -495,25 +503,24 @@ export class DocumentEditor implements TextInputHost {
       const segments = this.rangeSegments();
       if (segments.length === 0) return;
       const allMarked = this.rangeHasMark(mark);
-      for (const { flat, start, end } of segments) {
-        if (allMarked) {
-          executeCommand(this.doc, {
-            kind: "unmarkText",
-            target: { kind: "flow", blockId: flat.block.id },
-            start,
-            end,
-            marks: [mark],
-          });
-        } else {
-          executeCommand(this.doc, {
-            kind: "markText",
-            target: { kind: "flow", blockId: flat.block.id },
-            start,
-            end,
-            marks: { [mark]: true },
-          });
-        }
-      }
+      const commands: DocumentCommand[] = segments.map(({ flat, start, end }) =>
+        allMarked
+          ? {
+              kind: "unmarkText",
+              target: { kind: "flow", blockId: flat.block.id },
+              start,
+              end,
+              marks: [mark],
+            }
+          : {
+              kind: "markText",
+              target: { kind: "flow", blockId: flat.block.id },
+              start,
+              end,
+              marks: { [mark]: true },
+            },
+      );
+      this.executeBatch(commands);
       this.render();
       this.emitState();
       this.stage.render();
@@ -551,15 +558,15 @@ export class DocumentEditor implements TextInputHost {
   setTextColor(color: string): void {
     if (!/^#[0-9a-f]{6}$/i.test(color)) return;
     if (this.docRange) {
-      for (const { flat, start, end } of this.rangeSegments()) {
-        executeCommand(this.doc, {
+      this.executeBatch(
+        this.rangeSegments().map(({ flat, start, end }) => ({
           kind: "markText",
           target: { kind: "flow", blockId: flat.block.id },
           start,
           end,
           marks: { color },
-        });
-      }
+        })),
+      );
       this.render();
       this.emitState();
       this.stage.render();
@@ -586,25 +593,24 @@ export class DocumentEditor implements TextInputHost {
   setLink(url: string | null): void {
     if (this.docRange) {
       const value = url === null ? null : /^https?:\/\//i.test(url) ? url : `https://${url}`;
-      for (const { flat, start, end } of this.rangeSegments()) {
-        if (value === null) {
-          executeCommand(this.doc, {
-            kind: "unmarkText",
-            target: { kind: "flow", blockId: flat.block.id },
-            start,
-            end,
-            marks: ["link"],
-          });
-        } else {
-          executeCommand(this.doc, {
-            kind: "markText",
-            target: { kind: "flow", blockId: flat.block.id },
-            start,
-            end,
-            marks: { link: value },
-          });
-        }
-      }
+      const commands: DocumentCommand[] = this.rangeSegments().map(({ flat, start, end }) =>
+        value === null
+          ? {
+              kind: "unmarkText",
+              target: { kind: "flow", blockId: flat.block.id },
+              start,
+              end,
+              marks: ["link"],
+            }
+          : {
+              kind: "markText",
+              target: { kind: "flow", blockId: flat.block.id },
+              start,
+              end,
+              marks: { link: value },
+            },
+      );
+      this.executeBatch(commands);
       this.render();
       this.emitState();
       this.stage.render();
@@ -811,16 +817,14 @@ export class DocumentEditor implements TextInputHost {
 
   setSelectionAlign(align: "left" | "center" | "right"): void {
     if (this.docRange) {
+      const commands: DocumentCommand[] = [];
       const seen = new Set<string>();
       for (const { flat } of this.rangeSegments()) {
         if (seen.has(flat.block.id)) continue;
         seen.add(flat.block.id);
-        executeCommand(this.doc, {
-          kind: "updateFlowBlock",
-          blockId: flat.block.id,
-          align,
-        });
+        commands.push({ kind: "updateFlowBlock", blockId: flat.block.id, align });
       }
+      this.executeBatch(commands);
       this.refresh();
       return;
     }
@@ -834,13 +838,13 @@ export class DocumentEditor implements TextInputHost {
         item.block.type !== "container",
     );
     if (candidates.length === 0) return;
-    for (const item of candidates) {
-      executeCommand(this.doc, {
+    this.executeBatch(
+      candidates.map((item) => ({
         kind: "updateFlowBlock",
         blockId: item.block.id,
         align,
-      });
-    }
+      })),
+    );
     this.refresh();
     if (this.active) this.refocus();
   }
