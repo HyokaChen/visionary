@@ -236,9 +236,9 @@ over the workspace near the top; it is not a second navigation bar.
 Same top dock as the editor toolbar: the bar swaps to selection controls instead
 of stacking a second floating toolbar over the document. Surface Glow pill,
 1px Mist border, 5px padding, 28px buttons. Contents: bold, italic, underline,
-strikethrough, inline code, link, color, alignment, clipboard and destructive
-actions as applicable. It never covers the selected text because it occupies
-the toolbar slot above the paper.
+strikethrough, inline code, link, color, alignment, clipboard, history and
+destructive actions as applicable. It never covers the selected text because it
+occupies the toolbar slot above the paper.
 
 ### Menus and popovers
 
@@ -371,9 +371,10 @@ sans titles.
   Drag-selection auto-scrolls while the pointer is within 52px of a viewport
   edge.
 - A block selection replaces the same top toolbar slot with edit, duplicate,
-  copy, cut, delete, alignment and clear; `⌘A`, arrows, `⌘D`, clipboard keys,
-  Backspace/Delete, Enter and Escape operate on the set. Multi-block delete and
-  duplicate are single transactions with one-step undo.
+  copy, cut, delete, alignment, indent/outdent, undo/redo and clear; `⌘A`,
+  arrows, `Tab`, `⇧Tab`, `⌘D`, clipboard keys, Backspace/Delete, Enter and
+  Escape operate on the set. Multi-block structural changes are single
+  transactions with one-step undo.
 - Dragging the grip of a block that belongs to a multi-selection moves the
   selected top-level blocks together, preserving their document order. The
   move is one Loro command, so a single undo restores every moved block.

@@ -16,6 +16,8 @@ import {
   Heading1,
   Heading2,
   Heading3,
+  IndentDecrease,
+  IndentIncrease,
   Italic,
   Link2,
   List,
@@ -413,14 +415,10 @@ async function copyContextBlockLink() {
   }
 }
 
-const selectionStyle = computed(() => {
-  const width = state.selectionKind === "blocks" ? 456 : 432;
-  return {
-    left: "50%",
-    marginLeft: `-${width / 2}px`,
-    top: "16px",
-  };
-});
+const selectionStyle = computed(() => ({
+  left: "50%",
+  top: "16px",
+}));
 
 const blockOptions = [
   ["paragraph", "Paragraph"],
@@ -566,6 +564,13 @@ const blockOptions = [
         <button type="button" class="icon-button" aria-label="Delete selection" title="Delete selection" @click="deleteSelectionAction">
           <Trash2 :size="15" :stroke-width="1.8" />
         </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="command(() => editor?.undo())">
+          <Undo2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="command(() => editor?.redo())">
+          <Redo2 :size="15" :stroke-width="1.8" />
+        </button>
       </motion.div>
     </AnimatePresence>
     <AnimatePresence>
@@ -611,6 +616,20 @@ const blockOptions = [
         </button>
         <button type="button" class="icon-button" :class="{ active: state.align === 'right' }" aria-label="Align right" title="Align right" @click="alignSelection('right')">
           <AlignRight :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Indent blocks" title="Indent blocks (Tab)" @click="editor?.changeBlockSelectionIndent(false)">
+          <IndentIncrease :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Outdent blocks" title="Outdent blocks (⇧Tab)" @click="editor?.changeBlockSelectionIndent(true)">
+          <IndentDecrease :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="command(() => editor?.undo())">
+          <Undo2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="command(() => editor?.redo())">
+          <Redo2 :size="15" :stroke-width="1.8" />
         </button>
         <span class="mini-divider" />
         <button type="button" class="icon-button" aria-label="Clear block selection" title="Clear selection" @click="clearBlockSelectionAction">
@@ -968,6 +987,7 @@ button:disabled {
 .selection-toolbar {
   position: absolute;
   z-index: 5;
+  translate: -50% 0;
   display: flex;
   align-items: center;
   gap: 2px;

@@ -1689,6 +1689,64 @@ export class DocumentEditor implements TextInputHost {
     this.refocus();
   }
 
+  changeBlockSelectionIndent(outdent: boolean): void {
+    const selected = this.topLevelSelectedBlocks();
+    if (selected.length === 0) return;
+    const commands: DocumentCommand[] = [];
+    const byParent = new Map<string | null, FlatBlock[]>();
+    for (const block of selected) {
+      const key = block.parentId ?? null;
+      const group = byParent.get(key);
+      if (group) group.push(block);
+      else byParent.set(key, [block]);
+    }
+    if (outdent) {
+      for (const [parentId, group] of byParent) {
+        if (!parentId) continue;
+        const parent = this.findBlock(parentId);
+        if (!parent) continue;
+        for (const block of [...group].sort((a, b) => b.order - a.order)) {
+          commands.push({
+            kind: "moveFlowBlock",
+            blockId: block.block.id,
+            parentId: parent.parentId ?? null,
+            afterId: parent.block.id,
+          });
+        }
+      }
+    } else {
+      for (const [parentId, group] of byParent) {
+        const siblings = this.blocks.filter((block) => block.parentId === parentId);
+        const selectedIds = new Set(group.map((block) => block.block.id));
+        let run: FlatBlock[] = [];
+        const flush = () => {
+          if (run.length === 0) return;
+          const firstIndex = siblings.findIndex((block) => block.block.id === run[0].block.id);
+          const previous = firstIndex > 0 ? siblings[firstIndex - 1] : null;
+          if (previous) {
+            for (const block of [...run].reverse()) {
+              commands.push({
+                kind: "moveFlowBlock",
+                blockId: block.block.id,
+                parentId: previous.block.id,
+                afterId: null,
+              });
+            }
+          }
+          run = [];
+        };
+        for (const sibling of siblings) {
+          if (selectedIds.has(sibling.block.id)) run.push(sibling);
+          else flush();
+        }
+        flush();
+      }
+    }
+    if (commands.length === 0) return;
+    this.executeBatch(commands);
+    this.refresh();
+  }
+
   private changeIndent(outdent: boolean): void {
     const active = this.active;
     if (!active || active.kind !== "flow") return;
@@ -2228,6 +2286,11 @@ export class DocumentEditor implements TextInputHost {
         return;
       }
       if (this.selectedIds.length === 0) return;
+      if (event.key === "Tab") {
+        event.preventDefault();
+        this.changeBlockSelectionIndent(event.shiftKey);
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         this.clearBlockSelection();
