@@ -378,7 +378,8 @@ sans titles.
   selection outline are Pixi overlays; text-range selections keep the inline
   green wash and caret.
 - The status strip exposes block order (`B3/12`), block range (`B2–B7`),
-  selection direction, scroll percent and IME composition; totals recalculate
+  anchor/focus offsets (`B2:12 → B4:8`), selected line count, selection
+  percentage, direction, scroll percent and IME composition; totals recalculate
   without a document-wide layout pass.
 
 ### Database

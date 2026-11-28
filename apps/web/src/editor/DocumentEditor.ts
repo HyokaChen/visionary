@@ -101,6 +101,10 @@ export interface DocumentUiState {
   selectedBlockIds: string[];
   selectedCharacters: number;
   selectedWords: number;
+  selectedLines: number;
+  selectionPercent: number;
+  selectionAnchor: { blockId: string | null; offset: number; order: number | null } | null;
+  selectionFocus: { blockId: string | null; offset: number; order: number | null } | null;
   wordCount: number;
   characterCount: number;
   caret: DocumentCaret | null;
@@ -652,6 +656,18 @@ export class DocumentEditor implements TextInputHost {
     }
   }
 
+
+  selectTitleAll(): void {
+    const text = this.snapshot?.manifest.title ?? "";
+    this.docRange = null;
+    this.selectedIds = [];
+    this.blockSelectionAnchor = null;
+    this.active = { kind: "title", anchor: 0, focus: text.length };
+    this.editing = true;
+    this.render();
+    this.refocus();
+    this.emitState();
+  }
 
   clearBlockSelection(): void {
     if (this.selectedIds.length === 0 && !this.docRange) return;
@@ -1545,6 +1561,16 @@ export class DocumentEditor implements TextInputHost {
 
   private moveToAdjacentBlock(block: FlatBlock, direction: -1 | 1, extend: boolean, toStart: boolean): void {
     const next = this.blocks[block.order + direction];
+    if (extend && next?.layout && this.active?.kind === "flow") {
+      this.setDocRange({
+        anchorBlockId: this.active.blockId,
+        anchorOffset: this.active.anchor,
+        focusBlockId: next.block.id,
+        focusOffset: direction > 0 ? 0 : textOf(next.block).length,
+      });
+      this.textSelecting = null;
+      return;
+    }
     if (extend && next) {
       const anchorId = this.active?.kind === "flow" ? this.active.blockId : block.block.id;
       this.selectBlockIds(this.blockIdsBetween(anchorId, next.block.id), anchorId);
@@ -1676,6 +1702,13 @@ export class DocumentEditor implements TextInputHost {
       .join("\n");
   }
 
+  private rangeLineCount(): number {
+    return this.rangeSegments().reduce((total, { flat, start, end }) => {
+      if (!flat.layout) return total;
+      return total + flat.layout.lines.filter((line) => line.end > start && line.start < end).length;
+    }, 0);
+  }
+
   private rangeBox(): TextSelectionBox | null {
     const boxes: TextSelectionBox[] = [];
     for (const { flat, start, end } of this.rangeSegments()) {
@@ -1734,6 +1767,89 @@ export class DocumentEditor implements TextInputHost {
     this.docRange = null;
     this.render();
     this.emitState();
+  }
+
+  private adjacentTextBlock(order: number, direction: -1 | 1): FlatBlock | undefined {
+    for (let index = order + direction; index >= 0 && index < this.blocks.length; index += direction) {
+      const candidate = this.blocks[index];
+      if (candidate && "text" in candidate.block && candidate.layout) return candidate;
+    }
+    return undefined;
+  }
+
+  private collapseDocRangeToFocus(): void {
+    const range = this.docRange;
+    if (!range) return;
+    const focus = this.findBlock(range.focusBlockId);
+    if (!focus) return;
+    const offset = Math.min(range.focusOffset, textOf(focus.block).length);
+    this.docRange = null;
+    this.active = { kind: "flow", blockId: focus.block.id, anchor: offset, focus: offset };
+    this.selectedIds = [focus.block.id];
+    this.blockSelectionAnchor = focus.block.id;
+    this.editing = true;
+    this.render();
+    this.refocus();
+    this.emitState();
+  }
+
+  private extendDocRange(direction: "left" | "right" | "up" | "down" | "home" | "end"): void {
+    const range = this.docRange;
+    if (!range) return;
+    const focus = this.findBlock(range.focusBlockId);
+    if (!focus || !focus.layout) return;
+    const text = textOf(focus.block);
+    let offset = Math.min(range.focusOffset, text.length);
+    let blockId = focus.block.id;
+    if (direction === "home" || direction === "end") {
+      const line = this.lineAt(focus.layout, offset);
+      offset = direction === "home" ? line.start : line.end;
+    } else if (direction === "left") {
+      offset = offset > 0 ? previousBoundary(text, offset) : offset;
+      if (offset === 0 && range.focusOffset === 0) {
+        const previous = this.adjacentTextBlock(focus.order, -1);
+        if (previous) {
+          blockId = previous.block.id;
+          offset = textOf(previous.block).length;
+        }
+      }
+    } else if (direction === "right") {
+      offset = offset < text.length ? nextBoundary(text, offset) : offset;
+      if (offset === text.length && range.focusOffset >= text.length) {
+        const next = this.adjacentTextBlock(focus.order, 1);
+        if (next) {
+          blockId = next.block.id;
+          offset = 0;
+        }
+      }
+    } else {
+      const line = this.lineAt(focus.layout, offset);
+      const caret = focus.layout.caretRect(offset);
+      if (direction === "up" && line.index === 0) {
+        const previous = this.adjacentTextBlock(focus.order, -1);
+        if (previous) {
+          blockId = previous.block.id;
+          offset = textOf(previous.block).length;
+        }
+      } else if (direction === "down" && line.index === focus.layout.lines.length - 1) {
+        const next = this.adjacentTextBlock(focus.order, 1);
+        if (next) {
+          blockId = next.block.id;
+          offset = 0;
+        }
+      } else {
+        const targetLine = direction === "up" ? line.y - 1 : line.y + line.height + 1;
+        offset = focus.layout.hitTest({ x: caret.x, y: targetLine });
+      }
+    }
+    this.docRange = {
+      ...range,
+      focusBlockId: blockId,
+      focusOffset: Math.min(offset, textOf(this.findBlock(blockId)?.block).length),
+    };
+    this.render();
+    this.emitState();
+    this.stage.render();
   }
 
   private activeBlock(): FlowBlock | null {
@@ -1960,6 +2076,27 @@ export class DocumentEditor implements TextInputHost {
           this.replaceDocRangeWithText(event.key);
           return;
         }
+        if (event.key.startsWith("Arrow") || event.key === "Home" || event.key === "End") {
+          event.preventDefault();
+          if (!event.shiftKey) {
+            this.collapseDocRangeToFocus();
+            return;
+          }
+          const direction =
+            event.key === "ArrowLeft"
+              ? "left"
+              : event.key === "ArrowRight"
+                ? "right"
+                : event.key === "ArrowUp"
+                  ? "up"
+                  : event.key === "ArrowDown"
+                    ? "down"
+                    : event.key === "Home"
+                      ? "home"
+                      : "end";
+          this.extendDocRange(direction);
+          return;
+        }
         return;
       }
       if (mod && event.key.toLowerCase() === "a") {
@@ -2027,7 +2164,7 @@ export class DocumentEditor implements TextInputHost {
 
   private updateAutoScroll(point: { x: number; y: number }): void {
     this.selectionPoint = point;
-    if (!this.textSelecting && !this.marquee) {
+    if (!this.textSelecting && !this.marquee && !this.drag) {
       this.stopAutoScroll();
       return;
     }
@@ -2043,7 +2180,7 @@ export class DocumentEditor implements TextInputHost {
     const tick = () => {
       this.autoScrollFrame = null;
       if (this.destroyed || (this.autoScrollDirection as number) === 0) return;
-      if (!this.textSelecting && !this.marquee) return;
+      if (!this.textSelecting && !this.marquee && !this.drag) return;
       const max = this.maxScroll();
       const next = Math.max(0, Math.min(max, this.scrollY + this.autoScrollDirection * 10));
       if (next === this.scrollY) {
@@ -2056,11 +2193,35 @@ export class DocumentEditor implements TextInputHost {
         this.updateTextSelectionAt(this.selectionPoint);
       } else if (this.marquee && this.selectionPoint) {
         this.updateBlockMarquee(this.selectionPoint);
+      } else if (this.drag && this.selectionPoint) {
+        this.updateDragTarget(this.selectionPoint);
       }
       if (this.destroyed || (this.autoScrollDirection as number) === 0) return;
       this.autoScrollFrame = requestAnimationFrame(tick);
     };
     this.autoScrollFrame = requestAnimationFrame(tick);
+  }
+
+  private updateDragTarget(point: { x: number; y: number }): void {
+    if (!this.drag) return;
+    const contentY = point.y + this.scrollY - this.contentTop;
+    const entry = this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height);
+    if (!entry) {
+      this.drag.target = null;
+    } else {
+      const flat = this.findBlock(entry.id);
+      const selected = new Set(this.drag.ids);
+      if (flat && !selected.has(flat.block.id) && !this.hasSelectedAncestor(flat, selected)) {
+        const local = contentY - entry.y;
+        this.drag.target = {
+          id: flat.block.id,
+          side: local < entry.height / 2 ? "before" : "after",
+        };
+      } else {
+        this.drag.target = null;
+      }
+    }
+    this.render();
   }
 
   private updateTextSelectionAt(point: { x: number; y: number }): void {
@@ -2419,24 +2580,8 @@ export class DocumentEditor implements TextInputHost {
       if (Math.hypot(point.x - this.drag.startX, point.y - this.drag.startY) > 4) {
         this.drag.moved = true;
       }
-      const contentY = point.y + this.scrollY - this.contentTop;
-      const entry = this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height);
-      if (!entry) {
-        this.drag.target = null;
-      } else {
-        const flat = this.findBlock(entry.id);
-        const selected = new Set(this.drag.ids);
-        if (flat && !selected.has(flat.block.id) && !this.hasSelectedAncestor(flat, selected)) {
-          const local = contentY - entry.y;
-          this.drag.target = {
-            id: flat.block.id,
-            side: local < entry.height / 2 ? "before" : "after",
-          };
-        } else {
-          this.drag.target = null;
-        }
-      }
-      this.render();
+      this.updateAutoScroll(point);
+      this.updateDragTarget(point);
       return;
     }
     if (this.textSelecting) {
@@ -2586,6 +2731,15 @@ export class DocumentEditor implements TextInputHost {
     this.overlay
       .circle(this.paperX + this.padding - 12, top + 1, 3)
       .fill({ color: 0x2b6b5e });
+    if (this.drag.ids.length > 1) {
+      const label = createText({
+        text: `MOVE ${this.drag.ids.length} BLOCKS`,
+        style: { fontFamily: "Fragment Mono", fontSize: 9, fill: 0x2b6b5e, letterSpacing: 0.6 },
+      });
+      label.x = this.paperX + this.padding + 4;
+      label.y = top - 16;
+      this.hoverLayer.addChild(label);
+    }
   }
 
   private handleLoroBatch(batch: LoroEventBatch): void {
@@ -3493,6 +3647,9 @@ export class DocumentEditor implements TextInputHost {
     let selectionKind: DocumentSelectionKind = "none";
     let selectedCharacters = 0;
     let selectedWords = 0;
+    let selectedLines = 0;
+    let selectionAnchor: DocumentUiState["selectionAnchor"] = null;
+    let selectionFocus: DocumentUiState["selectionFocus"] = null;
     let selection: TextSelectionBox | null = null;
     let caretBlock = active?.kind === "flow" ? active.blockId : null;
     let caretOffset = active?.kind === "flow" ? active.focus : active?.kind === "title" ? active.focus : null;
@@ -3532,6 +3689,19 @@ export class DocumentEditor implements TextInputHost {
       const text = this.rangeText();
       selectedCharacters = countCharacters(text);
       selectedWords = countWords(text);
+      selectedLines = this.rangeLineCount();
+      const anchorBlock = this.findBlock(this.docRange.anchorBlockId);
+      const focusBlock = this.findBlock(this.docRange.focusBlockId);
+      selectionAnchor = {
+        blockId: this.docRange.anchorBlockId,
+        offset: this.docRange.anchorOffset,
+        order: anchorBlock ? anchorBlock.order + 1 : null,
+      };
+      selectionFocus = {
+        blockId: this.docRange.focusBlockId,
+        offset: this.docRange.focusOffset,
+        order: focusBlock ? focusBlock.order + 1 : null,
+      };
     } else if (range && active) {
       selectionKind = active.kind === "title" ? "title" : "text";
       const start = Math.min(active.anchor, active.focus);
@@ -3539,22 +3709,40 @@ export class DocumentEditor implements TextInputHost {
       const text = this.selectionText();
       selectedCharacters = countCharacters(text);
       selectedWords = countWords(text);
-      if (active.kind === "title" && this.titleLayout) {
-        const rects = this.titleLayout.selectionRects(start, end);
-        if (rects.length > 0) {
-          const minX = Math.min(...rects.map((rect) => rect.x));
-          const minY = Math.min(...rects.map((rect) => rect.y));
-          const maxX = Math.max(...rects.map((rect) => rect.x + rect.width));
-          const maxY = Math.max(...rects.map((rect) => rect.y + rect.height));
-          selection = {
-            x: this.paperX + this.padding + minX,
-            y: TITLE_TOP - this.scrollY + minY,
-            width: maxX - minX,
-            height: maxY - minY,
-          };
+      if (active.kind === "title") {
+        selectedLines =
+          this.titleLayout?.lines.filter((line) => line.end > start && line.start < end).length ?? 0;
+        selectionAnchor = { blockId: null, offset: active.anchor, order: null };
+        selectionFocus = { blockId: null, offset: active.focus, order: null };
+        if (this.titleLayout) {
+          const rects = this.titleLayout.selectionRects(start, end);
+          if (rects.length > 0) {
+            const minX = Math.min(...rects.map((rect) => rect.x));
+            const minY = Math.min(...rects.map((rect) => rect.y));
+            const maxX = Math.max(...rects.map((rect) => rect.x + rect.width));
+            const maxY = Math.max(...rects.map((rect) => rect.y + rect.height));
+            selection = {
+              x: this.paperX + this.padding + minX,
+              y: TITLE_TOP - this.scrollY + minY,
+              width: maxX - minX,
+              height: maxY - minY,
+            };
+          }
         }
-      } else if (active.kind === "flow") {
+      } else {
         const flat = this.findBlock(active.blockId);
+        selectedLines =
+          flat?.layout?.lines.filter((line) => line.end > start && line.start < end).length ?? 0;
+        selectionAnchor = {
+          blockId: active.blockId,
+          offset: active.anchor,
+          order: flat ? flat.order + 1 : null,
+        };
+        selectionFocus = {
+          blockId: active.blockId,
+          offset: active.focus,
+          order: flat ? flat.order + 1 : null,
+        };
         const blockY = this.index.getY(active.blockId);
         if (flat?.layout && blockY !== undefined) {
           const rects = flat.layout.selectionRects(start, end);
@@ -3578,6 +3766,20 @@ export class DocumentEditor implements TextInputHost {
       const text = this.blockSelectionText();
       selectedCharacters = countCharacters(text);
       selectedWords = countWords(text);
+      const selected = this.topLevelSelectedBlocks();
+      selectedLines = selected.reduce((total, item) => total + (item.layout?.lines.length ?? 0), 0);
+      const first = selected[0];
+      const last = selected[selected.length - 1];
+      selectionAnchor = first
+        ? { blockId: first.block.id, offset: 0, order: first.order + 1 }
+        : null;
+      selectionFocus = last
+        ? {
+            blockId: last.block.id,
+            offset: textOf(last.block).length,
+            order: last.order + 1,
+          }
+        : null;
     }
 
     const selectedBlocks = this.selectedIds.length > 0
@@ -3645,6 +3847,8 @@ export class DocumentEditor implements TextInputHost {
           : "none";
     const scrollPercent =
       this.maxScroll() > 0 ? Math.min(100, Math.round((this.scrollY / this.maxScroll()) * 100)) : 0;
+    const selectionPercent =
+      this.characters > 0 ? Math.min(100, Math.round((selectedCharacters / this.characters) * 100)) : 0;
 
     const state: DocumentUiState = {
       title: this.snapshot?.manifest.title ?? "",
@@ -3666,6 +3870,10 @@ export class DocumentEditor implements TextInputHost {
       selectedBlockIds: [...this.selectedIds],
       selectedCharacters,
       selectedWords,
+      selectedLines,
+      selectionPercent,
+      selectionAnchor,
+      selectionFocus,
       wordCount: this.words,
       characterCount: this.characters,
       caret:

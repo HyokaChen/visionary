@@ -77,13 +77,29 @@ function plural(count: number, singular: string) {
 const selectionSummary = computed(() => {
   const state = documentState.value;
   if (!state || state.selectionKind === "none") return "";
+  const percent = state.selectionPercent > 0 ? ` · ${state.selectionPercent}%` : "";
+  const lines = state.selectedLines > 0 ? ` · ${state.selectedLines}L` : "";
   if (state.selectionKind === "blocks") {
-    return `${state.selectedBlockIds.length} ${plural(state.selectedBlockIds.length, "block")} · ${state.selectedWords} ${plural(state.selectedWords, "word")} · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}`;
+    return `${state.selectedBlockIds.length} ${plural(state.selectedBlockIds.length, "block")} · ${state.selectedWords} ${plural(state.selectedWords, "word")}${percent}${lines}`;
   }
   if (state.selectionKind === "title") {
-    return `title · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}`;
+    return `title · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}${percent}${lines}`;
   }
-  return `${state.selectedWords} ${plural(state.selectedWords, "word")} · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}`;
+  return `${state.selectedWords} ${plural(state.selectedWords, "word")} · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}${percent}${lines}`;
+});
+const selectionSpan = computed(() => {
+  const state = documentState.value;
+  const anchor = state?.selectionAnchor;
+  const focus = state?.selectionFocus;
+  if (!anchor || !focus) return "";
+  const label = (point: { blockId: string | null; offset: number; order: number | null }) =>
+    `${point.order === null ? "T" : `B${point.order}`}:${point.offset}`;
+  if (anchor.blockId === focus.blockId) {
+    const start = Math.min(anchor.offset, focus.offset);
+    const end = Math.max(anchor.offset, focus.offset);
+    return `${label(anchor).split(":")[0]}:${start}–${end}`;
+  }
+  return `${label(anchor)} → ${label(focus)}`;
 });
 const caretSummary = computed(() => {
   const caret = documentState.value?.caret;
@@ -299,6 +315,7 @@ function avatarLabel(name: string) {
       <span v-if="documentState.blockRange && documentState.blockRange.end !== documentState.blockRange.start" class="status-range">
         B{{ documentState.blockRange.start }}–B{{ documentState.blockRange.end }}
       </span>
+      <span v-if="selectionSpan" class="status-span">{{ selectionSpan }}</span>
       <span class="status-divider" />
       <div class="status-group">
         <TextCursorInput :size="13" :stroke-width="1.8" />
@@ -589,6 +606,12 @@ function avatarLabel(name: string) {
   color: var(--color-olive-press);
   background: var(--color-linen);
   font-size: 9px;
+}
+.status-span {
+  flex: none;
+  color: var(--color-sage-gray);
+  font-size: 9px;
+  letter-spacing: 0.01em;
 }
 .status-index {
   color: var(--color-sage-gray);

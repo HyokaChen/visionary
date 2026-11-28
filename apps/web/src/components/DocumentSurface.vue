@@ -69,6 +69,10 @@ const state = reactive<DocumentUiState>({
   selectedBlockIds: [],
   selectedCharacters: 0,
   selectedWords: 0,
+  selectedLines: 0,
+  selectionPercent: 0,
+  selectionAnchor: null,
+  selectionFocus: null,
   wordCount: 0,
   characterCount: 0,
   caret: null,
@@ -309,6 +313,18 @@ function closeContextMenu() {
 function contextCommand(action: () => void) {
   closeContextMenu();
   action();
+}
+
+async function copyContextBlockLink() {
+  if (!contextBlockId.value) return;
+  const url = new URL(window.location.href);
+  url.hash = contextBlockId.value;
+  try {
+    await navigator.clipboard.writeText(url.toString());
+    notify("Block link copied");
+  } catch {
+    notify("Clipboard unavailable");
+  }
 }
 
 const selectionStyle = computed(() => {
@@ -595,6 +611,20 @@ const blockOptions = [
             <Trash2 :size="14" :stroke-width="1.8" />
             Delete
           </button>
+          <template v-if="contextBlockId && state.selectedBlockIds.length <= 1">
+            <button type="button" @click="contextCommand(() => contextBlockId && editor?.moveBlock(contextBlockId, -1))">
+              <ArrowUp :size="14" :stroke-width="1.8" />
+              Move up
+            </button>
+            <button type="button" @click="contextCommand(() => contextBlockId && editor?.moveBlock(contextBlockId, 1))">
+              <ArrowDown :size="14" :stroke-width="1.8" />
+              Move down
+            </button>
+            <button type="button" @click="contextCommand(copyContextBlockLink)">
+              <Link2 :size="14" :stroke-width="1.8" />
+              Copy link
+            </button>
+          </template>
           <hr />
           <div class="context-align">
             <button type="button" aria-label="Align left" title="Align left" @click="contextCommand(() => alignSelection('left'))">
@@ -621,7 +651,7 @@ const blockOptions = [
               v-for="option in turnInto"
               :key="option.type"
               type="button"
-              @click="contextCommand(() => contextBlockId && editor?.convertBlock(contextBlockId, option.type))"
+              @click="contextCommand(() => editor?.setBlockType(option.type))"
             >
               <component :is="option.icon" :size="13" :stroke-width="1.8" aria-hidden="true" />
               {{ option.label }}
@@ -667,7 +697,23 @@ const blockOptions = [
                 <Link2 :size="14" :stroke-width="1.8" />
               </button>
             </div>
+            <div class="context-colors" role="group" aria-label="Text colors">
+              <button
+                v-for="color in textColors"
+                :key="color.value"
+                type="button"
+                class="context-swatch"
+                :style="{ background: color.value }"
+                :aria-label="color.label"
+                :title="color.label"
+                @click="contextCommand(() => editor?.setTextColor(color.value))"
+              />
+            </div>
           </template>
+          <button v-if="state.contextMenu.kind === 'title'" type="button" @click="contextCommand(() => editor?.selectTitleAll())">
+            <Type :size="14" :stroke-width="1.8" />
+            Select title
+          </button>
           <button type="button" @click="contextCommand(() => editor?.selectAllBlocks())">
             <MousePointer2 :size="14" :stroke-width="1.8" />
             Select all blocks
@@ -1002,6 +1048,22 @@ button:disabled {
   width: 28px;
   padding: 0;
   justify-content: center;
+}
+.context-colors {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 2px;
+}
+.context-colors .context-swatch {
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 1px solid rgb(10 29 8 / 15%);
+  border-radius: 50%;
+}
+.context-colors .context-swatch:hover {
+  transform: scale(1.1);
 }
 .context-select-all {
   margin-left: auto;
