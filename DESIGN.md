@@ -380,6 +380,8 @@ sans titles.
 - Cross-block text ranges can receive IME composition directly. The composing
   string is drawn at the focus caret, then commits into the range on
   compositionend; the status strip reports composition while it is in flight.
+  Range deletion/replacement is one Loro command, so one undo restores the
+  whole cross-block edit.
 - Block-level backgrounds, the marquee, cross-block text rectangles, and the
   selection outline are Pixi overlays; text-range selections keep the inline
   green wash and caret.

@@ -98,6 +98,18 @@ export interface MoveFlowBlocksCommand {
   afterId?: string | null;
 }
 
+export interface FlowRangeEdit {
+  blockId: string;
+  start: number;
+  end: number;
+  insert: string;
+}
+
+export interface ReplaceFlowRangeCommand {
+  kind: "replaceFlowRange";
+  edits: FlowRangeEdit[];
+}
+
 export interface DeleteFlowBlockCommand {
   kind: "deleteFlowBlock";
   blockId: string;
@@ -286,6 +298,7 @@ export type DocumentCommand =
   | UpdateFlowBlockCommand
   | MoveFlowBlockCommand
   | MoveFlowBlocksCommand
+  | ReplaceFlowRangeCommand
   | DeleteFlowBlockCommand
   | DuplicateFlowBlockCommand
   | SplitFlowBlockCommand
@@ -355,6 +368,8 @@ function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
       return moveFlowBlock(doc, kind, command);
     case "moveFlowBlocks":
       return moveFlowBlocks(doc, kind, command);
+    case "replaceFlowRange":
+      return replaceFlowRange(doc, kind, command);
     case "deleteFlowBlock":
       return deleteFlowBlock(doc, kind, command);
     case "duplicateFlowBlock":
@@ -947,6 +962,34 @@ function remapFilterGroup(
     }
   }
   return { op: group.op, rules };
+}
+
+function replaceFlowRange(
+  doc: LoroDoc,
+  kind: DocumentKind,
+  command: ReplaceFlowRangeCommand,
+): CommandResult {
+  if (kind !== "document") invalidCommand("Flow text is only valid in documents");
+  if (command.edits.length === 0) return {};
+  const tree = flowTree(doc);
+  const lengths = new Map<string, number>();
+  for (const edit of command.edits) {
+    const node = requireFlowNode(tree, edit.blockId);
+    const text = node.data.ensureMergeableText("text");
+    const length = lengths.get(edit.blockId) ?? text.length;
+    checkRange(length, edit.start, edit.end);
+    lengths.set(edit.blockId, length - (edit.end - edit.start) + edit.insert.length);
+  }
+  for (const edit of command.edits) {
+    replaceText(doc, kind, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: edit.blockId },
+      start: edit.start,
+      end: edit.end,
+      insert: edit.insert,
+    });
+  }
+  return {};
 }
 
 function replaceText(doc: LoroDoc, kind: DocumentKind, command: ReplaceTextCommand): void {

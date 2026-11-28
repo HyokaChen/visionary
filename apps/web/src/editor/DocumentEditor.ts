@@ -705,19 +705,38 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private deleteDocRange(): void {
+    this.replaceDocRange(null);
+  }
+
+  private replaceDocRangeWithText(text: string): void {
+    this.replaceDocRange(text);
+  }
+
+  private replaceDocRange(insert: string | null): void {
     const range = this.docRange;
     if (!range) return;
     const segments = this.rangeSegments();
-    const anchorLength = textOf(this.findBlock(range.anchorBlockId)?.block).length;
+    const edits: {
+      blockId: string;
+      start: number;
+      end: number;
+      insert: string;
+    }[] = [];
     for (const { flat, start, end } of segments) {
       if (end <= start) continue;
-      executeCommand(this.doc, {
-        kind: "replaceText",
-        target: { kind: "flow", blockId: flat.block.id },
-        start,
-        end,
-        insert: "",
+      edits.push({ blockId: flat.block.id, start, end, insert: "" });
+    }
+    if (insert !== null && insert.length > 0) {
+      edits.push({
+        blockId: range.anchorBlockId,
+        start: range.anchorOffset,
+        end: range.anchorOffset,
+        insert,
       });
+    }
+    const caret = range.anchorOffset + (insert?.length ?? 0);
+    if (edits.length > 0) {
+      executeCommand(this.doc, { kind: "replaceFlowRange", edits });
     }
     this.docRange = null;
     this.selectedIds = [];
@@ -725,22 +744,12 @@ export class DocumentEditor implements TextInputHost {
     this.active = {
       kind: "flow",
       blockId: range.anchorBlockId,
-      anchor: Math.min(range.anchorOffset, anchorLength),
-      focus: Math.min(range.anchorOffset, anchorLength),
+      anchor: caret,
+      focus: caret,
     };
     this.editing = true;
     this.refresh();
     this.refocus();
-  }
-
-  private replaceDocRangeWithText(text: string): void {
-    const previous = this.docRange?.anchorBlockId ?? null;
-    this.deleteDocRange();
-    if (!previous) return;
-    const active = this.active;
-    if (active?.kind === "flow" && active.blockId === previous) {
-      this.replaceRange(active.anchor, active.focus, text);
-    }
   }
 
   deleteBlockSelection(): void {

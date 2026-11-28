@@ -117,6 +117,88 @@ describe("flow commands", () => {
     ]);
   });
 
+  it("replaces a cross-block text range in one command and one undo step", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("second") });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 0,
+      end: 0,
+      insert: "Hello world",
+    });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "second" },
+      start: 0,
+      end: 0,
+      insert: "Brave new world",
+    });
+    const undo = new UndoManager(doc, {});
+    executeCommand(doc, {
+      kind: "replaceFlowRange",
+      edits: [
+        { blockId: "block-default", start: 5, end: 11, insert: "" },
+        { blockId: "second", start: 0, end: 5, insert: "" },
+        { blockId: "block-default", start: 5, end: 5, insert: " there" },
+      ],
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "document");
+    let first = snapshot.blocks.find((block) => block.id === "block-default");
+    let second = snapshot.blocks.find((block) => block.id === "second");
+    if (!first || !("text" in first) || !second || !("text" in second)) {
+      throw new Error("expected text blocks");
+    }
+    expect(first.text.map((op) => op.insert).join("")).toBe("Hello there");
+    expect(second.text.map((op) => op.insert).join("")).toBe(" new world");
+
+    undo.undo();
+    snapshot = materializeSnapshot(doc, documentId, "document");
+    first = snapshot.blocks.find((block) => block.id === "block-default");
+    second = snapshot.blocks.find((block) => block.id === "second");
+    if (!first || !("text" in first) || !second || !("text" in second)) {
+      throw new Error("expected text blocks");
+    }
+    expect(first.text.map((op) => op.insert).join("")).toBe("Hello world");
+    expect(second.text.map((op) => op.insert).join("")).toBe("Brave new world");
+  });
+
+  it("rejects an invalid cross-block range before applying any edit", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("second") });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "block-default" },
+      start: 0,
+      end: 0,
+      insert: "Hello",
+    });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "second" },
+      start: 0,
+      end: 0,
+      insert: "World",
+    });
+    expect(() =>
+      executeCommand(doc, {
+        kind: "replaceFlowRange",
+        edits: [
+          { blockId: "block-default", start: 0, end: 2, insert: "" },
+          { blockId: "second", start: 0, end: 99, insert: "" },
+        ],
+      }),
+    ).toThrow(BlockCommandError);
+    const snapshot = materializeSnapshot(doc, documentId, "document");
+    const first = snapshot.blocks.find((block) => block.id === "block-default");
+    const second = snapshot.blocks.find((block) => block.id === "second");
+    if (!first || !("text" in first) || !second || !("text" in second)) {
+      throw new Error("expected text blocks");
+    }
+    expect(first.text.map((op) => op.insert).join("")).toBe("Hello");
+    expect(second.text.map((op) => op.insert).join("")).toBe("World");
+  });
+
   it("splits a text block and merges it back without losing marks", () => {
     const doc = documentSeed();
     executeCommand(doc, {
