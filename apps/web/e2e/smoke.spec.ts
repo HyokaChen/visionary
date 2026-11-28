@@ -26,7 +26,6 @@ test("creates a document, types on the canvas and exports merged JSONL", async (
   await page.keyboard.type("A canvas-native sentence");
   await page.keyboard.press("Enter");
   await page.keyboard.type("Second paragraph");
-  await expect(page.locator(".surface-hint")).toContainText("2 blocks");
   await expect(page.locator(".doc-status")).toContainText(/2\s*blocks/i);
 
   await page.locator(".export").click();
@@ -87,7 +86,8 @@ test("database views and presentation stage stay canvas-rendered", async ({ page
   expect(database.status()).toBe(201);
   const databaseBody = (await database.json()) as { id: string };
   await page.goto(`/d/${databaseBody.id}`);
-  await page.locator(".topbar").waitFor();
+  await page.locator(".view-rail").waitFor();
+  await expect(page.locator(".view-commandbar")).toBeVisible();
   await page.getByRole("button", { name: "New view" }).click();
   await page.getByRole("button", { name: "Gantt" }).click();
   await expect(page.locator("canvas")).toBeVisible();
@@ -99,7 +99,8 @@ test("database views and presentation stage stay canvas-rendered", async ({ page
   const presentationBody = (await presentation.json()) as { id: string };
   await page.goto(`/d/${presentationBody.id}`);
   await expect(page.getByRole("button", { name: "Present" })).toBeVisible();
-  await page.getByRole("button", { name: "Text", exact: true }).click();
+  await expect(page.locator(".inspector-panel")).toBeVisible();
+  await page.getByRole("button", { name: "Add text" }).click();
   await page.keyboard.type("Canvas stage");
   await expect(page.locator(".slide-status")).toContainText("1 / 1");
   await page.getByRole("button", { name: "Present" }).click();

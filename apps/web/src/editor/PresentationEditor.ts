@@ -44,6 +44,8 @@ export interface PresentationUiState {
   selectedFontSize: number;
   selectedFill: string;
   selectedShapeKind: string | null;
+  selectedTransform: Transform | null;
+  selectedOpacity: number;
   canGroup: boolean;
   canUngroup: boolean;
   canDeleteSlide: boolean;
@@ -107,6 +109,8 @@ export class PresentationEditor implements TextInputHost {
   private scale = 1;
   private originX = 0;
   private originY = 0;
+  private railCollapsed = false;
+  private inspectorWidth = 0;
   private previews = new Map<string, Transform>();
   private hoveredId: string | null = null;
   private flat: FlatCanvas[] = [];
@@ -375,6 +379,48 @@ export class PresentationEditor implements TextInputHost {
     this.refresh();
   }
 
+  setChrome(railCollapsed: boolean, inspectorWidth: number): void {
+    if (this.railCollapsed === railCollapsed && this.inspectorWidth === inspectorWidth) return;
+    this.railCollapsed = railCollapsed;
+    this.inspectorWidth = inspectorWidth;
+    this.computeViewport();
+    this.render();
+  }
+
+  setTransform(patch: Partial<Transform>): void {
+    const block = this.selectedBlock();
+    if (!block) return;
+    const current = this.transformOf(block);
+    const next = { ...current, ...patch };
+    if (block.type === "group") {
+      const ratio = block.props.naturalWidth / Math.max(0.001, block.props.naturalHeight);
+      if (patch.width !== undefined && patch.height === undefined) next.height = next.width / ratio;
+      if (patch.height !== undefined && patch.width === undefined) next.width = next.height * ratio;
+    }
+    next.width = Math.max(0.1, next.width);
+    next.height = Math.max(0.1, next.height);
+    next.rotation = ((next.rotation % 360) + 360) % 360;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { transform: next },
+    });
+    this.refresh();
+  }
+
+  setOpacity(value: number): void {
+    const block = this.selectedBlock();
+    if (!block) return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { style: { ...block.style, opacity: Math.max(0, Math.min(1, value)) } },
+    });
+    this.refresh();
+  }
+
   startPresentation(): void {
     if (!this.activeSlideId) return;
     this.presenting = true;
@@ -631,10 +677,14 @@ export class PresentationEditor implements TextInputHost {
       this.originY = Math.max(24, Math.min(height * 0.15, height - slideHeight - 90));
       return;
     }
-    const availableWidth = width - RAIL_WIDTH - 116;
+    const railWidth = this.railCollapsed ? 0 : RAIL_WIDTH;
+    const rightEdge = width - this.inspectorWidth;
+    const availableWidth = Math.max(320, rightEdge - railWidth - 116);
     const availableHeight = height - 140;
     this.scale = Math.max(0.1, Math.min(availableWidth / SLIDE_WIDTH, availableHeight / SLIDE_HEIGHT));
-    this.originX = RAIL_WIDTH + 58;
+    this.originX =
+      railWidth +
+      Math.max(20, (rightEdge - railWidth - SLIDE_WIDTH * this.scale) / 2);
     this.originY = 88;
   }
 
@@ -644,7 +694,8 @@ export class PresentationEditor implements TextInputHost {
       this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0x2a332a });
     } else {
       this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0xf8f9f5 });
-      this.background.rect(RAIL_WIDTH, 0, 1, this.stage.height).fill({ color: 0xe1e6df });
+      const railWidth = this.railCollapsed ? 0 : RAIL_WIDTH;
+      if (railWidth > 0) this.background.rect(railWidth, 0, 1, this.stage.height).fill({ color: 0xe1e6df });
     }
     this.slideLayer.removeChildren().forEach((child) => child.destroy({ children: true }));
     this.rail.removeChildren().forEach((child) => child.destroy({ children: true }));
@@ -654,7 +705,7 @@ export class PresentationEditor implements TextInputHost {
     const slide = this.activeSlide();
     if (!slide) return;
 
-    if (!this.presenting) this.renderRail();
+    if (!this.presenting && !this.railCollapsed) this.renderRail();
 
     const slideContainer = new Container();
     slideContainer.x = this.originX;
@@ -1086,6 +1137,8 @@ export class PresentationEditor implements TextInputHost {
       selectedFontSize: selected?.type === "text" ? selected.props.fontSize : 0,
       selectedFill: selected?.style.fill ?? "#0a1d08",
       selectedShapeKind: selected?.type === "shape" ? selected.props.shapeKind : null,
+      selectedTransform: selected ? this.transformOf(selected) : null,
+      selectedOpacity: selected?.style.opacity ?? 1,
       canGroup: this.selectedIds.length >= 2,
       canUngroup: selected?.type === "group",
       canDeleteSlide: this.slides.length > 1,
@@ -1192,7 +1245,7 @@ export class PresentationEditor implements TextInputHost {
       this.nextSlide();
       return;
     }
-    if (screen.x < RAIL_WIDTH) {
+    if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
       const index = Math.max(
         0,
         Math.min(this.slides.length - 1, Math.floor((screen.y - 24) / 86)),

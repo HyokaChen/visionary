@@ -25,8 +25,10 @@ import {
   ListOrdered,
   Minus,
   MousePointer2,
+  MoreHorizontal,
   Palette,
   Pencil,
+  Plus,
   Quote,
   Redo2,
   Scissors,
@@ -118,9 +120,17 @@ onMounted(async () => {
 });
 
 function closeContextOnEscape(event: KeyboardEvent) {
-  if (event.key !== "Escape" || !state.contextMenu) return;
-  event.preventDefault();
-  closeContextMenu();
+  if (event.key !== "Escape") return;
+  if (state.contextMenu) {
+    event.preventDefault();
+    closeContextMenu();
+    return;
+  }
+  if (toolbarMenu.value || paletteOpen.value) {
+    event.preventDefault();
+    toolbarMenu.value = null;
+    paletteOpen.value = false;
+  }
 }
 
 onBeforeUnmount(() => {
@@ -152,6 +162,7 @@ function hoverSlash(index: number) {
 }
 
 const paletteOpen = ref(false);
+const toolbarMenu = ref<"insert" | "idle" | "text" | "block" | null>(null);
 const contextConvertOpen = ref(false);
 const textColors = [
   { value: "#0a1d08", label: "Forest ink" },
@@ -166,6 +177,17 @@ const textColors = [
 function applyTextColor(color: string) {
   editor?.setTextColor(color);
   paletteOpen.value = false;
+}
+
+function toggleToolbarMenu(menu: "insert" | "idle" | "text" | "block") {
+  paletteOpen.value = false;
+  toolbarMenu.value = toolbarMenu.value === menu ? null : menu;
+}
+
+function toolbarAction(action: () => void) {
+  toolbarMenu.value = null;
+  paletteOpen.value = false;
+  action();
 }
 
 function addLink() {
@@ -449,37 +471,13 @@ const blockOptions = [
             :value="state.blockType === 'none' || state.blockType === 'title' ? 'paragraph' : state.blockType"
             aria-label="Block type"
             @change="applyType"
-            @mousedown.prevent
+            @mousedown.stop
           >
-            <option
-              v-for="[value, label] in blockOptions"
-              :key="value"
-              :value="value"
-            >
-              {{ label }}
-            </option>
+            <option v-for="[value, label] in blockOptions" :key="value" :value="value">{{ label }}</option>
           </select>
         </label>
-      </div>
-      <span class="divider" />
-      <div class="toolbar-group">
-        <button type="button" class="icon-button" aria-label="Bulleted list" title="Bulleted list" @mousedown.prevent @click="command(() => editor?.setBlockType('bulleted'))">
-          <List :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="To-do list" title="To-do list" @mousedown.prevent @click="command(() => editor?.toggleTodoActive())">
-          <ListChecks :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Quote" title="Quote" @mousedown.prevent @click="command(() => editor?.setBlockType('quote'))">
-          <Quote :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Code block" title="Code block" @mousedown.prevent @click="command(() => editor?.setBlockType('code'))">
-          <Code :size="15" :stroke-width="1.8" />
-        </button>
-      </div>
-      <span class="divider" />
-      <div class="toolbar-group">
-        <button type="button" class="icon-button" aria-label="Insert database" title="Insert database" @mousedown.prevent @click="command(() => editor?.insertDatabase())">
-          <Table2 :size="15" :stroke-width="1.8" />
+        <button type="button" class="icon-button" aria-label="Insert block" title="Insert block" @mousedown.prevent @click.stop="toggleToolbarMenu('insert')">
+          <Plus :size="16" :stroke-width="1.8" />
         </button>
       </div>
       <span class="divider" />
@@ -489,6 +487,9 @@ const blockOptions = [
         </button>
         <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @mousedown.prevent @click="command(() => editor?.redo())">
           <Redo2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="More document actions" title="More" @mousedown.prevent @click.stop="toggleToolbarMenu('idle')">
+          <MoreHorizontal :size="16" :stroke-width="1.8" />
         </button>
       </div>
     </div>
@@ -545,31 +546,14 @@ const blockOptions = [
           </div>
         </div>
         <span class="mini-divider" />
-        <button type="button" class="icon-button" :class="{ active: state.align === 'left' }" aria-label="Align left" title="Align left" @click="alignSelection('left')">
-          <AlignLeft :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" :class="{ active: state.align === 'center' }" aria-label="Align center" title="Align center" @click="alignSelection('center')">
-          <AlignCenter :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" :class="{ active: state.align === 'right' }" aria-label="Align right" title="Align right" @click="alignSelection('right')">
-          <AlignRight :size="15" :stroke-width="1.8" />
-        </button>
-        <span class="mini-divider" />
-        <button type="button" class="icon-button" aria-label="Copy selection" title="Copy selection" @click="copySelectionAction">
-          <Copy :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Cut selection" title="Cut selection" @click="cutSelectionAction">
-          <Scissors :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Delete selection" title="Delete selection" @click="deleteSelectionAction">
-          <Trash2 :size="15" :stroke-width="1.8" />
-        </button>
-        <span class="mini-divider" />
         <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="command(() => editor?.undo())">
           <Undo2 :size="15" :stroke-width="1.8" />
         </button>
         <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="command(() => editor?.redo())">
           <Redo2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="More selection actions" title="More" @click.stop="toggleToolbarMenu('text')">
+          <MoreHorizontal :size="16" :stroke-width="1.8" />
         </button>
       </motion.div>
     </AnimatePresence>
@@ -592,37 +576,23 @@ const blockOptions = [
           {{ state.selectedBlockIds.length }} {{ plural(state.selectedBlockIds.length, "block") }}
         </span>
         <span class="mini-divider" />
-        <button type="button" class="icon-button" aria-label="Edit block" title="Edit block" @click="editBlockSelectionAction">
-          <Pencil :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Duplicate blocks" title="Duplicate blocks" @click="duplicateSelectionAction">
-          <CopyPlus :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Copy blocks" title="Copy blocks" @click="copySelectionAction">
-          <Copy :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Cut blocks" title="Cut blocks" @click="cutSelectionAction">
-          <Scissors :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Delete blocks" title="Delete blocks" @click="deleteSelectionAction">
-          <Trash2 :size="15" :stroke-width="1.8" />
-        </button>
-        <span class="mini-divider" />
-        <button type="button" class="icon-button" :class="{ active: state.align === 'left' }" aria-label="Align left" title="Align left" @click="alignSelection('left')">
-          <AlignLeft :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" :class="{ active: state.align === 'center' }" aria-label="Align center" title="Align center" @click="alignSelection('center')">
-          <AlignCenter :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" :class="{ active: state.align === 'right' }" aria-label="Align right" title="Align right" @click="alignSelection('right')">
-          <AlignRight :size="15" :stroke-width="1.8" />
-        </button>
-        <span class="mini-divider" />
+        <label class="select-shell">
+          <select :value="state.blockType === 'none' ? 'paragraph' : state.blockType" aria-label="Turn selected blocks into" @change="applyType" @mousedown.stop>
+            <option v-for="[value, label] in blockOptions" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
         <button type="button" class="icon-button" aria-label="Indent blocks" title="Indent blocks (Tab)" @click="editor?.changeBlockSelectionIndent(false)">
           <IndentIncrease :size="15" :stroke-width="1.8" />
         </button>
         <button type="button" class="icon-button" aria-label="Outdent blocks" title="Outdent blocks (⇧Tab)" @click="editor?.changeBlockSelectionIndent(true)">
           <IndentDecrease :size="15" :stroke-width="1.8" />
+        </button>
+        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="Duplicate blocks" title="Duplicate blocks" @click="duplicateSelectionAction">
+          <CopyPlus :size="15" :stroke-width="1.8" />
+        </button>
+        <button type="button" class="icon-button" aria-label="Delete blocks" title="Delete blocks" @click="deleteSelectionAction">
+          <Trash2 :size="15" :stroke-width="1.8" />
         </button>
         <span class="mini-divider" />
         <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="command(() => editor?.undo())">
@@ -631,10 +601,66 @@ const blockOptions = [
         <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="command(() => editor?.redo())">
           <Redo2 :size="15" :stroke-width="1.8" />
         </button>
-        <span class="mini-divider" />
+        <button type="button" class="icon-button" aria-label="More block actions" title="More" @click.stop="toggleToolbarMenu('block')">
+          <MoreHorizontal :size="16" :stroke-width="1.8" />
+        </button>
         <button type="button" class="icon-button" aria-label="Clear block selection" title="Clear selection" @click="clearBlockSelectionAction">
           <X :size="15" :stroke-width="1.8" />
         </button>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="toolbarMenu" class="toolbar-menu-backdrop" @click="toolbarMenu = null" />
+    <AnimatePresence>
+      <motion.div
+        v-if="toolbarMenu"
+        :key="toolbarMenu"
+        class="toolbar-popover"
+        :initial="{ opacity: 0, y: -5, scale: 0.98 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: -3, scale: 0.98 }"
+        :transition="springSnappy"
+        role="menu"
+      >
+        <template v-if="toolbarMenu === 'insert'">
+          <p class="popover-label">INSERT BELOW</p>
+          <button v-for="option in turnInto" :key="option.type" type="button" @click="toolbarAction(() => editor?.insertBlock(option.type))">
+            <component :is="option.icon" :size="14" :stroke-width="1.8" />
+            {{ option.label }}
+          </button>
+          <button type="button" @click="toolbarAction(() => editor?.insertBlock('divider'))"><Minus :size="14" :stroke-width="1.8" /> Divider</button>
+          <button type="button" @click="toolbarAction(() => editor?.insertBlock('database'))"><Table2 :size="14" :stroke-width="1.8" /> Database</button>
+        </template>
+        <template v-else-if="toolbarMenu === 'idle'">
+          <p class="popover-label">DOCUMENT</p>
+          <button type="button" @click="toolbarAction(() => editor?.selectAllBlocks())"><MousePointer2 :size="14" :stroke-width="1.8" /> Select all blocks</button>
+          <button type="button" @click="toolbarAction(copyContextBlockLink)"><Link2 :size="14" :stroke-width="1.8" /> Copy link to block</button>
+        </template>
+        <template v-else-if="toolbarMenu === 'text'">
+          <p class="popover-label">SELECTION</p>
+          <div class="popover-icon-row">
+            <button type="button" aria-label="Align left" title="Align left" @click="toolbarAction(() => alignSelection('left'))"><AlignLeft :size="15" :stroke-width="1.8" /></button>
+            <button type="button" aria-label="Align center" title="Align center" @click="toolbarAction(() => alignSelection('center'))"><AlignCenter :size="15" :stroke-width="1.8" /></button>
+            <button type="button" aria-label="Align right" title="Align right" @click="toolbarAction(() => alignSelection('right'))"><AlignRight :size="15" :stroke-width="1.8" /></button>
+          </div>
+          <button type="button" @click="toolbarAction(copySelectionAction)"><Copy :size="14" :stroke-width="1.8" /> Copy</button>
+          <button type="button" @click="toolbarAction(cutSelectionAction)"><Scissors :size="14" :stroke-width="1.8" /> Cut</button>
+          <button type="button" @click="toolbarAction(() => editor?.selectAllBlocks())"><MousePointer2 :size="14" :stroke-width="1.8" /> Select all blocks</button>
+          <button type="button" class="danger" @click="toolbarAction(deleteSelectionAction)"><Trash2 :size="14" :stroke-width="1.8" /> Delete selection</button>
+        </template>
+        <template v-else>
+          <p class="popover-label">BLOCKS</p>
+          <button type="button" @click="toolbarAction(editBlockSelectionAction)"><Pencil :size="14" :stroke-width="1.8" /> Edit block</button>
+          <button type="button" @click="toolbarAction(copySelectionAction)"><Copy :size="14" :stroke-width="1.8" /> Copy</button>
+          <button type="button" @click="toolbarAction(cutSelectionAction)"><Scissors :size="14" :stroke-width="1.8" /> Cut</button>
+          <button type="button" @click="toolbarAction(copyContextBlockLink)"><Link2 :size="14" :stroke-width="1.8" /> Copy link to block</button>
+          <div class="popover-icon-row">
+            <button type="button" aria-label="Align left" title="Align left" @click="toolbarAction(() => alignSelection('left'))"><AlignLeft :size="15" :stroke-width="1.8" /></button>
+            <button type="button" aria-label="Align center" title="Align center" @click="toolbarAction(() => alignSelection('center'))"><AlignCenter :size="15" :stroke-width="1.8" /></button>
+            <button type="button" aria-label="Align right" title="Align right" @click="toolbarAction(() => alignSelection('right'))"><AlignRight :size="15" :stroke-width="1.8" /></button>
+          </div>
+          <button type="button" @click="toolbarAction(() => editor?.selectAllBlocks())"><MousePointer2 :size="14" :stroke-width="1.8" /> Select all blocks</button>
+        </template>
       </motion.div>
     </AnimatePresence>
     <AnimatePresence>
@@ -868,18 +894,6 @@ const blockOptions = [
       </motion.div>
     </AnimatePresence>
     <div v-if="notice" class="surface-notice" role="status">{{ notice }}</div>
-    <div class="surface-hint">
-      <template v-if="state.composing">IME composing · final text commits on compositionend</template>
-      <template v-else-if="state.selectionKind === 'blocks'">
-        {{ state.selectedBlockIds.length }} {{ plural(state.selectedBlockIds.length, "block") }} selected · ⌘C copy · ⌘D duplicate · ⌫ delete · esc clear
-      </template>
-      <template v-else-if="state.selectionKind === 'text' || state.selectionKind === 'title'">
-        {{ state.selectedWords }} {{ plural(state.selectedWords, "word") }} · {{ state.selectedCharacters }} {{ plural(state.selectedCharacters, "character") }} selected
-      </template>
-      <template v-else>
-        {{ state.wordCount }} {{ plural(state.wordCount, "word") }} · {{ state.characterCount }} {{ plural(state.characterCount, "character") }} · {{ state.blockCount }} {{ plural(state.blockCount, "block") }} · / for commands
-      </template>
-    </div>
   </div>
 </template>
 
@@ -916,6 +930,57 @@ const blockOptions = [
   align-items: center;
   gap: 2px;
   flex: none;
+}
+.toolbar-menu-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+}
+.toolbar-popover {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  z-index: 15;
+  width: 244px;
+  max-height: min(420px, calc(100vh - 88px));
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-glow);
+  transform: translateX(-50%);
+}
+.toolbar-popover button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: var(--radius-md);
+  text-align: left;
+}
+.toolbar-popover button:hover {
+  background: var(--color-bone);
+}
+.toolbar-popover button.danger {
+  color: var(--color-crimson-specimen);
+}
+.popover-label {
+  margin: 4px 8px 6px;
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.popover-icon-row {
+  display: flex;
+  gap: 2px;
+  padding: 4px 6px;
+}
+.popover-icon-row button {
+  width: 30px;
+  justify-content: center;
 }
 .select-shell {
   display: flex;
@@ -996,9 +1061,6 @@ button:disabled {
   border-radius: 999px;
   background: var(--color-surface-glow);
   box-shadow: 0 8px 24px rgb(10 29 8 / 8%);
-  max-width: calc(100% - 48px);
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 .selection-toolbar .icon-button {
   width: 28px;
@@ -1291,19 +1353,6 @@ button:disabled {
   color: var(--color-sage-mist);
   font-family: var(--font-mono);
   font-size: 8px;
-}
-.surface-hint {
-  position: absolute;
-  bottom: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 2;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
-  color: var(--color-sage-mist);
-  pointer-events: none;
 }
 .surface-notice {
   position: absolute;

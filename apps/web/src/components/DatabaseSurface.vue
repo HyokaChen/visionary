@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import {
   ArrowUpDown,
@@ -178,6 +178,13 @@ onBeforeUnmount(() => {
   stage = null;
 });
 
+watch(
+  () => [recordOpen.value, state.selectedRowId] as const,
+  ([open, rowId]) => {
+    editor?.setSidePanelWidth(open && rowId ? 360 : 0);
+  },
+);
+
 function closeMenus() {
   viewMenuOpen.value = false;
   fieldsMenuOpen.value = false;
@@ -194,6 +201,7 @@ function selectView(id: string) {
   const view = state.views.find((item) => item.id === id);
   if (view) {
     props.session.updatePresence({ kind: "view", databaseId: state.databaseName, viewId: id });
+    if (view.type === "search") void nextTick(() => searchInput.value?.focus());
   }
 }
 
@@ -241,17 +249,6 @@ async function shareView() {
   } catch {
     showToast("Copy the address bar to share this view");
   }
-}
-
-function openSearch() {
-  closeMenus();
-  const search = state.views.find((view) => view.type === "search");
-  if (search) {
-    editor?.setActiveView(search.id);
-  } else {
-    editor?.addView("search");
-  }
-  void nextTick(() => searchInput.value?.focus());
 }
 
 function clearFilters() {
@@ -510,7 +507,7 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
   <div class="database-surface">
     <div ref="host" class="pixi-host" />
 
-    <div class="topbar">
+    <div class="view-rail">
       <div class="view-tabs">
         <button
           v-for="view in state.views"
@@ -531,7 +528,9 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <Settings2 :size="15" :stroke-width="1.8" />
         </button>
       </div>
-      <div class="toolbar-actions">
+    </div>
+    <div class="view-commandbar">
+      <div class="toolbar-actions command-primary">
         <button
           v-if="state.filters.rules.length"
           type="button"
@@ -575,11 +574,8 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
             </motion.div>
           </AnimatePresence>
         </div>
-        <button type="button" aria-label="Search records" title="Search records" @click="openSearch">
-          <Search :size="15" :stroke-width="1.8" />
-          Search
-        </button>
-        <span class="v-divider" />
+      </div>
+      <div class="toolbar-actions command-secondary">
         <button type="button" class="record-button" aria-label="Open record details" title="Record details" :disabled="!state.selectedRowId" @click="recordOpen = !recordOpen">
           <PanelRight :size="15" :stroke-width="1.8" />
           Record
@@ -835,6 +831,15 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
       </motion.aside>
     </AnimatePresence>
 
+    <footer class="database-status" aria-live="off">
+      <span>{{ state.rowCount }} {{ state.rowCount === 1 ? "record" : "records" }}</span>
+      <span>{{ state.visibleFieldIds.length }} fields</span>
+      <span v-if="state.filters.rules.length">{{ state.filters.rules.length }} filters</span>
+      <span v-if="state.sorts.length">{{ state.sorts.length }} sorts</span>
+      <span class="database-status-spacer" />
+      <span>{{ activeView?.name ?? viewTypeLabel[state.viewType ?? "grid"] }} · {{ state.rowHeight }}px rows</span>
+    </footer>
+
     <div v-if="viewMenuOpen || fieldsMenuOpen || filterMenuOpen || sortMenuOpen || rowHeightMenuOpen" class="menu-backdrop" @click="closeMenus" />
   </div>
 </template>
@@ -868,18 +873,31 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
   line-height: 1.4;
   letter-spacing: 0.02em;
 }
-.topbar {
+.view-rail {
   position: absolute;
   top: 0;
   left: 0;
   right: 0;
-  height: 64px;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  padding: 0 22px;
+  background: var(--color-linen);
+  border-bottom: 1px solid var(--color-mist);
+  z-index: 9;
+}
+.view-commandbar {
+  position: absolute;
+  top: 40px;
+  left: 0;
+  right: 0;
+  height: 48px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 18px;
   padding: 0 22px;
-  background: var(--color-linen);
+  background: var(--color-bone);
   border-bottom: 1px solid var(--color-mist);
   z-index: 9;
 }
@@ -928,6 +946,36 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
   display: flex;
   align-items: center;
   gap: 4px;
+}
+.toolbar-actions.command-primary {
+  min-width: 0;
+}
+.toolbar-actions.command-secondary {
+  flex: none;
+  margin-left: auto;
+}
+.database-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 22px;
+  border-top: 1px solid var(--color-mist);
+  background: var(--color-linen);
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  z-index: 7;
+  pointer-events: none;
+}
+.database-status-spacer {
+  flex: 1;
 }
 .toolbar-menu {
   position: relative;
@@ -995,7 +1043,7 @@ button:disabled {
 }
 .search-hero {
   position: absolute;
-  top: 186px;
+  top: 194px;
   left: 4.5%;
   right: 4.5%;
   z-index: 4;
@@ -1034,7 +1082,7 @@ button:disabled {
 }
 .calendar-controls {
   position: absolute;
-  top: 104px;
+  top: 112px;
   right: 4.5%;
   display: flex;
   align-items: center;
@@ -1061,21 +1109,21 @@ button:disabled {
   min-width: 220px;
 }
 .view-popover {
-  top: 60px;
+  top: 96px;
   left: 22px;
 }
 .fields-popover {
-  top: 60px;
+  top: 96px;
   right: 120px;
   width: 300px;
 }
 .filter-popover {
-  top: 60px;
+  top: 96px;
   right: 60px;
   width: 390px;
 }
 .sort-popover {
-  top: 60px;
+  top: 96px;
   right: 20px;
   width: 360px;
 }
@@ -1141,10 +1189,10 @@ button:disabled {
 }
 .record-panel {
   position: absolute;
-  top: 64px;
+  top: 88px;
   right: 0;
-  bottom: 0;
-  width: min(340px, calc(100% - 24px));
+  bottom: 28px;
+  width: min(360px, calc(100% - 24px));
   z-index: 11;
   padding: 18px;
   border-left: 1px solid var(--color-mist);

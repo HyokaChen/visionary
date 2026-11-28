@@ -116,7 +116,7 @@ const MONO_FONT = '"JetBrains Mono", "SFMono-Regular", monospace';
 const DEFAULT_GRID_ROW = 36;
 const HEADER_HEIGHT = 40;
 const ROW_NUMBER_WIDTH = 48;
-const TABLE_TOP = 96;
+const TABLE_TOP = 104;
 
 function buildView(type: ViewType, fields: Field[]): View {
   const ids = fields.map((field) => field.id);
@@ -209,6 +209,7 @@ export class DatabaseEditor implements TextInputHost {
   private activeCell: ActiveCell | null = null;
   private selectedRowId: string | null = null;
   private gridScrollY = 0;
+  private sidePanelWidth = 0;
   private month = formatDate(new Date()).slice(0, 7);
   private unsubscribe: (() => void) | null = null;
   private cleanups: (() => void)[] = [];
@@ -284,6 +285,13 @@ export class DatabaseEditor implements TextInputHost {
     this.input.destroy();
     this.stage.app.stage.removeChild(this.root);
     this.root.destroy({ children: true });
+  }
+
+  setSidePanelWidth(width: number): void {
+    const next = Math.max(0, width);
+    if (this.sidePanelWidth === next) return;
+    this.sidePanelWidth = next;
+    this.refresh();
   }
 
   scrollToTop(): void {
@@ -999,10 +1007,10 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   private computeLayout(): void {
-    const width = this.stage.width;
+    const width = Math.max(320, this.stage.width - this.sidePanelWidth);
     const height = this.stage.height;
     const view = this.activeView();
-    const available = Math.max(200, height - TABLE_TOP - 24);
+    const available = Math.max(200, height - TABLE_TOP - 52);
     const gutter = width < 700 ? 12 : 40;
     let panelWidth = Math.max(320, width - gutter * 2);
     let panelHeight = available;

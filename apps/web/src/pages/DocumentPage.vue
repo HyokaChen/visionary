@@ -2,29 +2,15 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import { useRouter } from "vue-router";
 import {
-  AlignCenter,
-  AlignLeft,
-  AlignRight,
   Blocks,
-  Bold,
-  BookOpen,
   ChevronDown,
-  Code,
   Database,
   Download,
   FileJson,
   FileText,
-  Hash,
-  Italic,
-  Link2,
   MousePointer2,
   Package,
-  PenLine,
-  Pilcrow,
   Presentation,
-  Strikethrough,
-  TextCursorInput,
-  Underline,
   WholeWord,
   Wifi,
 } from "@lucide/vue";
@@ -77,58 +63,18 @@ function plural(count: number, singular: string) {
 const selectionSummary = computed(() => {
   const state = documentState.value;
   if (!state || state.selectionKind === "none") return "";
-  const percent = state.selectionPercent > 0 ? ` · ${state.selectionPercent}%` : "";
-  const lines = state.selectedLines > 0 ? ` · ${state.selectedLines}L` : "";
   if (state.selectionKind === "blocks") {
-    return `${state.selectedBlockIds.length} ${plural(state.selectedBlockIds.length, "block")} · ${state.selectedWords} ${plural(state.selectedWords, "word")}${percent}${lines}`;
+    return `${state.selectedBlockIds.length} ${plural(state.selectedBlockIds.length, "block")}`;
   }
   if (state.selectionKind === "title") {
-    return `title · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}${percent}${lines}`;
+    return `title · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}`;
   }
-  return `${state.selectedWords} ${plural(state.selectedWords, "word")} · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}${percent}${lines}`;
+  return `${state.selectedWords} ${plural(state.selectedWords, "word")} · ${state.selectedCharacters} ${plural(state.selectedCharacters, "char")}`;
 });
-const selectionSpan = computed(() => {
-  const state = documentState.value;
-  const anchor = state?.selectionAnchor;
-  const focus = state?.selectionFocus;
-  if (!anchor || !focus) return "";
-  const label = (point: { blockId: string | null; offset: number; order: number | null }) =>
-    `${point.order === null ? "T" : `B${point.order}`}:${point.offset}`;
-  if (anchor.blockId === focus.blockId) {
-    const start = Math.min(anchor.offset, focus.offset);
-    const end = Math.max(anchor.offset, focus.offset);
-    return `${label(anchor).split(":")[0]}:${start}–${end}`;
-  }
-  return `${label(anchor)} → ${label(focus)}`;
-});
-const caretSummary = computed(() => {
-  const caret = documentState.value?.caret;
-  if (!caret) return "";
-  return `${caret.blockId ? "L" : "T"}${caret.line}:${caret.column}`;
-});
-const blockTypeLabel = computed(() => {
-  const type = documentState.value?.blockType ?? "none";
-  const labels: Record<string, string> = {
-    paragraph: "Paragraph",
-    heading1: "Heading 1",
-    heading2: "Heading 2",
-    heading3: "Heading 3",
-    bulleted: "Bulleted list",
-    numbered: "Numbered list",
-    todo: "To-do",
-    quote: "Quote",
-    code: "Code",
-    divider: "Divider",
-    database: "Database",
-    container: "Container",
-    title: "Title",
-  };
-  return labels[type] ?? "No block";
-});
-const alignIcon = computed(() => {
-  if (documentState.value?.align === "center") return AlignCenter;
-  if (documentState.value?.align === "right") return AlignRight;
-  return AlignLeft;
+const blockRangeSummary = computed(() => {
+  const range = documentState.value?.blockRange;
+  if (!range || range.start === range.end) return "";
+  return `B${range.start}–B${range.end}`;
 });
 const statusMode = computed(() => {
   const state = documentState.value;
@@ -139,9 +85,6 @@ const statusMode = computed(() => {
   if (state.caret) return "Editing";
   return "Ready";
 });
-const readingMinutes = computed(() =>
-  Math.max(1, Math.ceil((documentState.value?.wordCount ?? 0) / 200)),
-);
 
 const connectionLabel = computed(() => {
   if (connection.value === "connected") return "Live";
@@ -295,61 +238,6 @@ function avatarLabel(name: string) {
       </div>
     </header>
 
-    <div v-if="statusVisible && documentState" class="doc-status" role="status" aria-live="off">
-      <div class="status-group">
-        <span class="status-item"><Blocks :size="13" :stroke-width="1.8" />{{ documentState.blockCount }}<small>{{ plural(documentState.blockCount, "block") }}</small></span>
-        <span class="status-item"><WholeWord :size="13" :stroke-width="1.8" />{{ documentState.wordCount }}<small>{{ plural(documentState.wordCount, "word") }}</small></span>
-        <span class="status-item"><Hash :size="13" :stroke-width="1.8" />{{ documentState.characterCount }}<small>{{ plural(documentState.characterCount, "char") }}</small></span>
-      </div>
-      <span class="status-divider" />
-      <div class="status-group status-selection" :class="{ active: documentState.selectionKind !== 'none' }">
-        <MousePointer2 :size="13" :stroke-width="1.8" />
-        <span v-if="selectionSummary">
-          {{ selectionSummary }}
-          <span v-if="documentState.selectionDirection !== 'none'" class="status-direction">
-            {{ documentState.selectionDirection === "backward" ? "↑" : "↓" }}
-          </span>
-        </span>
-        <span v-else class="muted">No selection</span>
-      </div>
-      <span v-if="documentState.blockRange && documentState.blockRange.end !== documentState.blockRange.start" class="status-range">
-        B{{ documentState.blockRange.start }}–B{{ documentState.blockRange.end }}
-      </span>
-      <span v-if="selectionSpan" class="status-span">{{ selectionSpan }}</span>
-      <span class="status-divider" />
-      <div class="status-group">
-        <TextCursorInput :size="13" :stroke-width="1.8" />
-        <span class="status-index">B{{ documentState.activeBlockOrder ?? "—" }}/{{ documentState.blockCount }}</span>
-        <span>{{ caretSummary || "—" }}</span>
-      </div>
-      <span class="status-divider" />
-      <div class="status-group">
-        <Pilcrow :size="13" :stroke-width="1.8" />
-        <span>{{ blockTypeLabel }}</span>
-        <component :is="alignIcon" :size="13" :stroke-width="1.8" />
-        <span class="muted">indent {{ documentState.indent }}</span>
-      </div>
-      <span class="status-divider" />
-      <span class="status-mode"><PenLine :size="12" :stroke-width="1.8" />{{ statusMode }}</span>
-      <span class="status-item"><BookOpen :size="13" :stroke-width="1.8" />{{ readingMinutes }}<small>min read</small></span>
-      <span class="status-scroll">scroll {{ documentState.scrollPercent }}%</span>
-      <div class="status-marks" aria-label="Active text marks">
-        <Bold :size="13" :stroke-width="2" :class="{ on: documentState.marks.bold }" />
-        <Italic :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.italic }" />
-        <Underline :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.underline }" />
-        <Strikethrough :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.strike }" />
-        <Code :size="13" :stroke-width="1.8" :class="{ on: documentState.marks.code }" />
-        <Link2 v-if="documentState.marks.link" :size="13" :stroke-width="1.8" class="on" :title="documentState.marks.link" />
-        <span
-          v-if="documentState.marks.color"
-          class="status-color"
-          :style="{ background: documentState.marks.color }"
-          :title="documentState.marks.color"
-        />
-      </div>
-      <span v-if="documentState.composing" class="status-ime">IME</span>
-    </div>
-
     <main class="stage">
       <div v-if="loading" class="loading">
         <span class="spinner" />
@@ -375,6 +263,20 @@ function avatarLabel(name: string) {
         @document-state="documentState = $event"
       />
     </main>
+
+    <footer v-if="statusVisible && documentState" class="doc-status" role="status" aria-live="off">
+      <div class="status-group">
+        <span class="status-item"><Blocks :size="13" :stroke-width="1.8" />{{ documentState.blockCount }} {{ plural(documentState.blockCount, "block") }}</span>
+        <span class="status-item"><WholeWord :size="13" :stroke-width="1.8" />{{ documentState.wordCount }} {{ plural(documentState.wordCount, "word") }}</span>
+      </div>
+      <span v-if="selectionSummary" class="status-selection active">
+        <MousePointer2 :size="13" :stroke-width="1.8" />
+        {{ selectionSummary }}<template v-if="blockRangeSummary"> · {{ blockRangeSummary }}</template>
+      </span>
+      <span class="status-spacer" />
+      <span v-if="documentState.composing" class="status-ime">IME composing</span>
+      <span class="status-mode">{{ statusMode }}</span>
+    </footer>
   </div>
 </template>
 
@@ -546,123 +448,61 @@ function avatarLabel(name: string) {
   background: #eff2e8;
 }
 .doc-status {
-  height: 34px;
+  min-height: 30px;
   flex: none;
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 12px;
   padding: 0 20px;
-  border-bottom: 1px solid var(--color-mist);
-  background: var(--color-bone);
+  border-top: 1px solid var(--color-mist);
+  background: var(--color-linen);
   color: var(--color-sage-gray);
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.02em;
-  text-transform: uppercase;
-  overflow: hidden;
   white-space: nowrap;
 }
-.status-group {
+.status-group,
+.status-selection,
+.status-mode {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  flex: none;
+  gap: 6px;
+}
+.status-group {
+  gap: 12px;
 }
 .status-item {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   color: var(--color-olive-press);
 }
-.status-item small {
-  margin-right: 6px;
-  color: var(--color-sage-mist);
-  font-size: 8px;
-}
-.status-divider {
-  width: 1px;
-  height: 13px;
-  flex: none;
-  background: var(--color-mist);
-}
 .status-selection {
-  padding: 4px 7px;
+  max-width: min(52vw, 520px);
+  padding: 3px 7px;
   border-radius: 999px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .status-selection.active {
   background: var(--color-eucalyptus);
   color: var(--color-forest-ink);
 }
-.status-direction {
-  margin-left: 4px;
-  color: var(--color-deep-teal);
-  font-size: 11px;
-}
-.status-range {
-  flex: none;
-  padding: 3px 6px;
-  border: 1px solid var(--color-mist);
-  border-radius: 999px;
-  color: var(--color-olive-press);
-  background: var(--color-linen);
-  font-size: 9px;
-}
-.status-span {
-  flex: none;
-  color: var(--color-sage-gray);
-  font-size: 9px;
-  letter-spacing: 0.01em;
-}
-.status-index {
-  color: var(--color-sage-gray);
-}
-.status-scroll {
-  flex: none;
-  color: var(--color-sage-mist);
-  font-size: 9px;
-}
-.muted {
-  color: var(--color-sage-mist);
-}
-.status-marks {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  padding-left: 8px;
-  color: var(--color-sage-mist);
+.status-spacer {
+  flex: 1;
 }
 .status-mode {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  padding: 4px 7px;
+  padding: 3px 7px;
   border-radius: 999px;
-  background: var(--color-eucalyptus);
+  background: var(--color-bone);
   color: var(--color-forest-ink);
-  font-size: 9px;
-}
-.status-marks svg {
-  opacity: 0.3;
-}
-.status-marks svg.on {
-  color: var(--color-deep-teal);
-  opacity: 1;
-}
-.status-color {
-  width: 10px;
-  height: 10px;
-  border: 1px solid var(--color-mist);
-  border-radius: 50%;
-  flex: none;
 }
 .status-ime {
   padding: 3px 6px;
   border-radius: 999px;
   background: var(--color-blush);
   color: var(--color-crimson-specimen);
-  font-size: 8px;
 }
 .stage {
   position: relative;

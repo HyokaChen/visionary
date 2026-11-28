@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
-import { AnimatePresence, motion } from "motion-v";
 import {
   ArrowRight,
   BringToFront,
@@ -14,7 +13,6 @@ import {
   Image as ImageIcon,
   Minus,
   MousePointer2,
-  PaintBucket,
   Play,
   Plus,
   Redo2,
@@ -29,8 +27,7 @@ import {
   X,
 } from "@lucide/vue";
 import type { LoroDoc } from "loro-crdt";
-import { springSnappy } from "@/motion";
-import type { CanvasTextBlock } from "@visionary/core";
+import type { CanvasTextBlock, Transform } from "@visionary/core";
 import type { CollabSession } from "@/collab/session";
 import { createPixiStage, type PixiStage } from "@/editor/pixi";
 import {
@@ -57,6 +54,8 @@ const state = reactive<PresentationUiState>({
   selectedFontSize: 0,
   selectedFill: "#0a1d08",
   selectedShapeKind: null,
+  selectedTransform: null,
+  selectedOpacity: 1,
   canGroup: false,
   canUngroup: false,
   canDeleteSlide: false,
@@ -75,7 +74,8 @@ watch(
 let stage: PixiStage | null = null;
 let editor: PresentationEditor | null = null;
 const shapeMenuOpen = ref(false);
-const backgroundOpen = ref(false);
+const leftCollapsed = ref(false);
+const rightCollapsed = ref(false);
 const laser = ref(false);
 const laserPoint = ref({ x: 0, y: 0, visible: false });
 const shapeOptions = [
@@ -91,7 +91,6 @@ function closeFloatingMenus(event: PointerEvent) {
   const target = event.target;
   if (target instanceof Element && target.closest(".menu-control")) return;
   shapeMenuOpen.value = false;
-  backgroundOpen.value = false;
 }
 
 onMounted(async () => {
@@ -106,7 +105,12 @@ onMounted(async () => {
       props.session.updatePresence({ kind: "canvas", slideId, blockId: blockId ?? undefined });
     },
   );
+  editor.setChrome(leftCollapsed.value, rightCollapsed.value ? 0 : 292);
   document.addEventListener("pointerdown", closeFloatingMenus);
+});
+
+watch([leftCollapsed, rightCollapsed], () => {
+  editor?.setChrome(leftCollapsed.value, rightCollapsed.value ? 0 : 292);
 });
 
 onBeforeUnmount(() => {
@@ -133,7 +137,16 @@ function addImage() {
 
 function setSlideBackground(color: string) {
   editor?.setSlideBackground(color);
-  backgroundOpen.value = false;
+}
+
+function setTransformField(field: "x" | "y" | "width" | "height" | "rotation", event: Event) {
+  const value = Number((event.target as HTMLInputElement).value);
+  if (Number.isFinite(value)) editor?.setTransform({ [field]: value });
+}
+
+function setOpacity(event: Event) {
+  const value = Number((event.target as HTMLInputElement).value);
+  if (Number.isFinite(value)) editor?.setOpacity(value / 100);
 }
 
 function toggleLaser() {
@@ -183,38 +196,62 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
 <template>
   <div
     class="presentation-surface"
-    :class="{ presenting: state.presenting, laser: state.presenting && laser }"
+    :class="{
+      presenting: state.presenting,
+      laser: state.presenting && laser,
+      'rail-collapsed': leftCollapsed,
+      'inspector-collapsed': rightCollapsed,
+    }"
     @pointermove="trackLaser"
     @pointerleave="laserPoint.visible = false"
   >
     <div ref="host" class="pixi-host" />
 
+    <button
+      v-if="!state.presenting"
+      type="button"
+      class="rail-toggle"
+      :aria-label="leftCollapsed ? 'Open slide rail' : 'Collapse slide rail'"
+      :title="leftCollapsed ? 'Open slide rail' : 'Collapse slide rail'"
+      @click="leftCollapsed = !leftCollapsed"
+    >
+      <ChevronRight v-if="leftCollapsed" :size="15" :stroke-width="1.8" />
+      <ChevronLeft v-else :size="15" :stroke-width="1.8" />
+    </button>
+
+    <button
+      v-if="!state.presenting && !leftCollapsed"
+      type="button"
+      class="rail-add"
+      aria-label="Add slide"
+      title="Add slide"
+      @click="editor?.addSlide()"
+    >
+      <Plus :size="14" :stroke-width="1.8" />
+      Add slide
+    </button>
+
     <div v-if="!state.presenting" class="presentation-bar">
       <div class="group">
-        <button type="button" class="tool-button" title="Add slide" @click="editor?.addSlide()">
-          <Plus :size="15" :stroke-width="1.8" />
-          Slide
+        <button type="button" class="icon-tool" aria-label="Add slide" title="Add slide" @click="editor?.addSlide()">
+          <Plus :size="16" :stroke-width="1.8" />
         </button>
-        <button type="button" class="tool-button" title="Duplicate slide" @click="editor?.duplicateSlide()">
+        <button type="button" class="icon-tool" aria-label="Duplicate slide" title="Duplicate slide" @click="editor?.duplicateSlide()">
           <Copy :size="15" :stroke-width="1.8" />
-          Duplicate
         </button>
-        <button type="button" class="tool-button" title="Delete slide" :disabled="!state.canDeleteSlide" @click="editor?.deleteSlide()">
+        <button type="button" class="icon-tool" aria-label="Delete slide" title="Delete slide" :disabled="!state.canDeleteSlide" @click="editor?.deleteSlide()">
           <Trash2 :size="15" :stroke-width="1.8" />
-          Delete slide
         </button>
       </div>
       <span class="divider" />
       <div class="group">
-        <button type="button" class="tool-button" title="Add text" @click="addText">
-          <Type :size="15" :stroke-width="1.8" />
-          Text
+        <button type="button" class="icon-tool" aria-label="Add text" title="Add text" @click="addText">
+          <Type :size="16" :stroke-width="1.8" />
         </button>
         <div class="menu-control">
-          <button type="button" class="tool-button" title="Add shape" @click.stop="shapeMenuOpen = !shapeMenuOpen; backgroundOpen = false">
-            <Shapes :size="15" :stroke-width="1.8" />
-            Shape
-            <ChevronDown :size="12" :stroke-width="1.8" />
+          <button type="button" class="icon-tool" aria-label="Add shape" title="Add shape" @click.stop="shapeMenuOpen = !shapeMenuOpen">
+            <Shapes :size="16" :stroke-width="1.8" />
+            <ChevronDown :size="11" :stroke-width="1.8" />
           </button>
           <div v-if="shapeMenuOpen" class="inline-menu shape-menu">
             <button v-for="shape in shapeOptions" :key="shape.kind" type="button" @click="addShape(shape.kind)">
@@ -223,32 +260,9 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
             </button>
           </div>
         </div>
-        <button type="button" class="tool-button" title="Add image" @click="addImage">
-          <ImageIcon :size="15" :stroke-width="1.8" />
-          Image
+        <button type="button" class="icon-tool" aria-label="Add image" title="Add image" @click="addImage">
+          <ImageIcon :size="16" :stroke-width="1.8" />
         </button>
-        <div class="menu-control">
-          <button type="button" class="tool-button" title="Slide background" @click.stop="backgroundOpen = !backgroundOpen; shapeMenuOpen = false">
-            <PaintBucket :size="15" :stroke-width="1.8" />
-            Background
-            <ChevronDown :size="12" :stroke-width="1.8" />
-          </button>
-          <div v-if="backgroundOpen" class="inline-menu background-menu">
-            <p class="inline-title">SLIDE BACKGROUND</p>
-            <button
-              v-for="color in backgroundColors"
-              :key="color"
-              type="button"
-              class="background-swatch"
-              :style="{ background: color }"
-              :aria-label="`Background ${color}`"
-              :title="color"
-              @click="setSlideBackground(color)"
-            >
-              <Check v-if="state.activeBackground.toLowerCase() === color.toLowerCase()" :size="12" :stroke-width="2.2" />
-            </button>
-          </div>
-        </div>
       </div>
       <span class="divider" />
       <div class="group">
@@ -283,55 +297,206 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
       </button>
     </div>
 
-    <AnimatePresence>
-      <motion.div
-        v-if="!state.presenting && state.selectedKind === 'text'"
-        key="text-inspector"
-        class="inspector"
-        :initial="{ opacity: 0, y: -6, scale: 0.98 }"
-        :animate="{ opacity: 1, y: 0, scale: 1 }"
-        :exit="{ opacity: 0, y: -4, scale: 0.98 }"
-        :transition="springSnappy"
-      >
-      <label>
-        Style
-        <select :value="state.selectedVariant ?? 'body'" @change="setVariant">
-          <option v-for="variant in variants" :key="variant.value" :value="variant.value">{{ variant.label }}</option>
-        </select>
-      </label>
-      <label>
-        Size
-        <input :value="state.selectedFontSize" type="number" min="8" max="256" @change="setFontSize" />
-      </label>
-      <label class="color">
-        Color
-        <input :value="state.selectedFill" type="color" @input="setFill" />
-      </label>
-      </motion.div>
-    </AnimatePresence>
+    <button
+      v-if="!state.presenting && rightCollapsed"
+      type="button"
+      class="inspector-open"
+      aria-label="Open inspector"
+      title="Open inspector"
+      @click="rightCollapsed = false"
+    >
+      <ChevronLeft :size="15" :stroke-width="1.8" />
+    </button>
 
-    <AnimatePresence>
-      <motion.div
-        v-if="!state.presenting && state.selectedKind === 'shape'"
-        key="shape-inspector"
-        class="inspector"
-        :initial="{ opacity: 0, y: -6, scale: 0.98 }"
-        :animate="{ opacity: 1, y: 0, scale: 1 }"
-        :exit="{ opacity: 0, y: -4, scale: 0.98 }"
-        :transition="springSnappy"
-      >
-      <label>
-        Shape
-        <select :value="state.selectedShapeKind ?? 'rect'" @change="setShape">
-          <option v-for="shape in shapes" :key="shape" :value="shape">{{ shape }}</option>
-        </select>
-      </label>
-      <label class="color">
-        Color
-        <input :value="state.selectedFill" type="color" @input="setFill" />
-      </label>
-      </motion.div>
-    </AnimatePresence>
+    <aside v-if="!state.presenting && !rightCollapsed" class="inspector-panel" aria-label="Selection inspector">
+      <header class="inspector-head">
+        <span>INSPECTOR</span>
+        <button type="button" aria-label="Collapse inspector" title="Collapse inspector" @click="rightCollapsed = true">
+          <ChevronRight :size="15" :stroke-width="1.8" />
+        </button>
+      </header>
+
+      <template v-if="state.selectedIds.length === 0">
+        <section class="inspector-section">
+          <p class="inspector-kicker">SLIDE</p>
+          <h3>Slide {{ state.activeSlideIndex + 1 }}</h3>
+          <div class="inspector-field">
+            <span>Background</span>
+            <div class="swatch-grid">
+              <button
+                v-for="color in backgroundColors"
+                :key="color"
+                type="button"
+                class="background-swatch"
+                :class="{ active: state.activeBackground.toLowerCase() === color.toLowerCase() }"
+                :style="{ background: color }"
+                :aria-label="`Background ${color}`"
+                :title="color"
+                @click="setSlideBackground(color)"
+              >
+                <Check v-if="state.activeBackground.toLowerCase() === color.toLowerCase()" :size="12" :stroke-width="2.2" />
+              </button>
+            </div>
+          </div>
+          <div class="inspector-meta">1280 × 720 · 16:9</div>
+        </section>
+      </template>
+
+      <template v-else-if="state.selectedKind === 'text' && state.selectedTransform">
+        <section class="inspector-section">
+          <p class="inspector-kicker">TEXT</p>
+          <h3>{{ state.selectedIds.length === 1 ? "Text object" : `${state.selectedIds.length} objects` }}</h3>
+          <label class="inspector-field">
+            <span>Variant</span>
+            <select :value="state.selectedVariant ?? 'body'" @change="setVariant">
+              <option v-for="variant in variants" :key="variant.value" :value="variant.value">{{ variant.label }}</option>
+            </select>
+          </label>
+          <label class="inspector-field">
+            <span>Size</span>
+            <input :value="state.selectedFontSize" type="number" min="8" max="256" @change="setFontSize" />
+          </label>
+          <label class="inspector-field">
+            <span>Color</span>
+            <input :value="state.selectedFill" type="color" @input="setFill" />
+          </label>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">LAYOUT</p>
+          <div class="inspector-pair">
+            <label><span>X</span><input :value="state.selectedTransform.x" type="number" step="1" @change="setTransformField('x', $event)" /></label>
+            <label><span>Y</span><input :value="state.selectedTransform.y" type="number" step="1" @change="setTransformField('y', $event)" /></label>
+          </div>
+          <div class="inspector-pair">
+            <label><span>W</span><input :value="state.selectedTransform.width" type="number" min="1" step="1" @change="setTransformField('width', $event)" /></label>
+            <label><span>H</span><input :value="state.selectedTransform.height" type="number" min="1" step="1" @change="setTransformField('height', $event)" /></label>
+          </div>
+          <label class="inspector-field">
+            <span>Rotation</span>
+            <input :value="state.selectedTransform.rotation" type="number" step="1" @change="setTransformField('rotation', $event)" />
+          </label>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">APPEARANCE</p>
+          <label class="inspector-field">
+            <span>Opacity</span>
+            <input :value="Math.round(state.selectedOpacity * 100)" type="number" min="0" max="100" step="1" @change="setOpacity" />
+          </label>
+        </section>
+      </template>
+
+      <template v-else-if="state.selectedKind === 'shape' && state.selectedTransform">
+        <section class="inspector-section">
+          <p class="inspector-kicker">SHAPE</p>
+          <h3>{{ state.selectedIds.length === 1 ? "Shape" : `${state.selectedIds.length} objects` }}</h3>
+          <label class="inspector-field">
+            <span>Kind</span>
+            <select :value="state.selectedShapeKind ?? 'rect'" @change="setShape">
+              <option v-for="shape in shapes" :key="shape" :value="shape">{{ shape }}</option>
+            </select>
+          </label>
+          <label class="inspector-field">
+            <span>Fill</span>
+            <input :value="state.selectedFill" type="color" @input="setFill" />
+          </label>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">LAYOUT</p>
+          <div class="inspector-pair">
+            <label><span>X</span><input :value="state.selectedTransform.x" type="number" step="1" @change="setTransformField('x', $event)" /></label>
+            <label><span>Y</span><input :value="state.selectedTransform.y" type="number" step="1" @change="setTransformField('y', $event)" /></label>
+          </div>
+          <div class="inspector-pair">
+            <label><span>W</span><input :value="state.selectedTransform.width" type="number" min="1" step="1" @change="setTransformField('width', $event)" /></label>
+            <label><span>H</span><input :value="state.selectedTransform.height" type="number" min="1" step="1" @change="setTransformField('height', $event)" /></label>
+          </div>
+          <label class="inspector-field">
+            <span>Rotation</span>
+            <input :value="state.selectedTransform.rotation" type="number" step="1" @change="setTransformField('rotation', $event)" />
+          </label>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">APPEARANCE</p>
+          <label class="inspector-field">
+            <span>Opacity</span>
+            <input :value="Math.round(state.selectedOpacity * 100)" type="number" min="0" max="100" step="1" @change="setOpacity" />
+          </label>
+        </section>
+      </template>
+
+      <template v-else-if="state.selectedKind === 'group' && state.selectedTransform">
+        <section class="inspector-section">
+          <p class="inspector-kicker">GROUP</p>
+          <h3>{{ state.selectedIds.length === 1 ? "Group" : `${state.selectedIds.length} objects` }}</h3>
+          <div class="inspector-meta">Uniform scale only</div>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">LAYOUT</p>
+          <div class="inspector-pair">
+            <label><span>X</span><input :value="state.selectedTransform.x" type="number" step="1" @change="setTransformField('x', $event)" /></label>
+            <label><span>Y</span><input :value="state.selectedTransform.y" type="number" step="1" @change="setTransformField('y', $event)" /></label>
+          </div>
+          <div class="inspector-pair">
+            <label><span>W</span><input :value="state.selectedTransform.width" type="number" min="1" step="1" @change="setTransformField('width', $event)" /></label>
+            <label><span>H</span><input :value="state.selectedTransform.height" type="number" min="1" step="1" @change="setTransformField('height', $event)" /></label>
+          </div>
+          <label class="inspector-field">
+            <span>Rotation</span>
+            <input :value="state.selectedTransform.rotation" type="number" step="1" @change="setTransformField('rotation', $event)" />
+          </label>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">APPEARANCE</p>
+          <label class="inspector-field">
+            <span>Opacity</span>
+            <input :value="Math.round(state.selectedOpacity * 100)" type="number" min="0" max="100" step="1" @change="setOpacity" />
+          </label>
+          <button type="button" class="inspector-button" @click="editor?.ungroupSelected()">Ungroup</button>
+        </section>
+      </template>
+
+      <template v-else-if="state.selectedKind === 'image' && state.selectedTransform">
+        <section class="inspector-section">
+          <p class="inspector-kicker">IMAGE</p>
+          <h3>{{ state.selectedIds.length === 1 ? "Image" : `${state.selectedIds.length} objects` }}</h3>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">LAYOUT</p>
+          <div class="inspector-pair">
+            <label><span>X</span><input :value="state.selectedTransform.x" type="number" step="1" @change="setTransformField('x', $event)" /></label>
+            <label><span>Y</span><input :value="state.selectedTransform.y" type="number" step="1" @change="setTransformField('y', $event)" /></label>
+          </div>
+          <div class="inspector-pair">
+            <label><span>W</span><input :value="state.selectedTransform.width" type="number" min="1" step="1" @change="setTransformField('width', $event)" /></label>
+            <label><span>H</span><input :value="state.selectedTransform.height" type="number" min="1" step="1" @change="setTransformField('height', $event)" /></label>
+          </div>
+          <label class="inspector-field">
+            <span>Rotation</span>
+            <input :value="state.selectedTransform.rotation" type="number" step="1" @change="setTransformField('rotation', $event)" />
+          </label>
+        </section>
+        <section class="inspector-section">
+          <p class="inspector-kicker">APPEARANCE</p>
+          <label class="inspector-field">
+            <span>Opacity</span>
+            <input :value="Math.round(state.selectedOpacity * 100)" type="number" min="0" max="100" step="1" @change="setOpacity" />
+          </label>
+        </section>
+      </template>
+
+      <template v-else>
+        <section class="inspector-section">
+          <p class="inspector-kicker">SELECTION</p>
+          <h3>{{ state.selectedIds.length }} objects</h3>
+          <div class="inspector-meta">Move, group or delete the selection.</div>
+        </section>
+      </template>
+
+      <section v-if="state.selectedIds.length > 0" class="inspector-section inspector-actions">
+        <button v-if="state.canGroup" type="button" class="inspector-button" @click="editor?.groupSelected()">Group selection</button>
+        <button type="button" class="inspector-button danger" :disabled="!state.selectedIds.length" @click="editor?.deleteSelected()">Delete selection</button>
+      </section>
+    </aside>
 
     <div v-if="!state.presenting" class="slide-status">
       {{ state.activeSlideIndex + 1 }} / {{ state.slides.length }} · {{ state.selectedIds.length }} selected · drag to move · double-click text to edit
@@ -383,7 +548,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
   position: absolute;
   top: 14px;
   left: 188px;
-  right: 20px;
+  right: 304px;
   display: flex;
   align-items: center;
   gap: 7px;
@@ -393,20 +558,59 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
   background: var(--color-bone);
   z-index: 4;
 }
+.presentation-surface.rail-collapsed .presentation-bar {
+  left: 58px;
+}
+.presentation-surface.inspector-collapsed .presentation-bar {
+  right: 58px;
+}
+.rail-toggle {
+  position: absolute;
+  top: 16px;
+  left: 144px;
+  z-index: 6;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--color-mist);
+  background: var(--color-bone);
+  color: var(--color-sage-gray);
+}
+.presentation-surface.rail-collapsed .rail-toggle {
+  left: 20px;
+}
+.rail-add {
+  position: absolute;
+  left: 20px;
+  bottom: 42px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--color-mist);
+  background: var(--color-bone);
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.03em;
+}
+.rail-add:hover {
+  background: var(--color-eucalyptus);
+  color: var(--color-forest-ink);
+}
 .group {
   display: flex;
   align-items: center;
   gap: 2px;
   flex: none;
 }
-.tool-button,
 .icon-tool {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-}
-.icon-tool {
+  gap: 4px;
   width: 28px;
   padding: 0;
 }
@@ -438,28 +642,9 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
 .inline-menu button:hover {
   background: var(--color-bone);
 }
-.inline-title {
-  margin: 4px 8px 7px;
-  font-family: var(--font-mono);
-  font-size: 9px;
-  letter-spacing: 0.05em;
-  color: var(--color-sage-mist);
-}
-.background-menu {
-  display: grid;
-  grid-template-columns: repeat(4, 24px);
-  gap: 7px;
-  min-width: 0;
-  padding: 8px;
-}
-.background-menu .inline-title {
-  grid-column: 1 / -1;
-  margin: 0 0 2px;
-  white-space: nowrap;
-}
 .background-swatch {
-  width: 24px;
-  height: 24px;
+  width: 19px;
+  height: 19px;
   padding: 0 !important;
   display: grid;
   place-items: center;
@@ -469,6 +654,10 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
 }
 .background-swatch:hover {
   transform: scale(1.08);
+}
+.background-swatch.active {
+  outline: 2px solid var(--color-deep-teal);
+  outline-offset: 1px;
 }
 button.present {
   display: inline-flex;
@@ -508,48 +697,148 @@ button.present:hover {
   background: var(--color-mist);
   flex: none;
 }
-.inspector {
+.inspector-panel {
   position: absolute;
-  top: 60px;
-  right: 22px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 7px 11px;
-  background: var(--color-bone);
+  top: 14px;
+  right: 14px;
+  bottom: 44px;
+  width: 278px;
+  z-index: 5;
+  display: block;
+  overflow-y: auto;
   border: 1px solid var(--color-mist);
   border-radius: var(--radius-lg);
-  z-index: 4;
-  font-family: var(--font-mono);
-  font-size: 10px;
-  letter-spacing: 0.02em;
-  color: var(--color-sage-gray);
+  background: var(--color-bone);
 }
-.inspector label {
+.inspector-head {
   display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--color-mist);
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
 }
-.inspector select,
-.inspector input[type="number"] {
-  height: 26px;
-  border: 1px solid var(--color-mist);
-  background: var(--color-linen);
-  border-radius: var(--radius-md);
-  font: inherit;
+.inspector-head button {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  color: var(--color-sage-gray);
+}
+.inspector-head button:hover {
+  background: var(--color-eucalyptus);
+}
+.inspector-section {
+  display: grid;
+  gap: 9px;
+  padding: 14px;
+  border-bottom: 1px solid var(--color-mist);
+}
+.inspector-kicker {
+  margin: 0;
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+.inspector-section h3 {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
   color: var(--color-forest-ink);
-  padding: 0 5px;
 }
-.inspector input[type="number"] {
-  width: 56px;
+.inspector-meta {
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.03em;
 }
-.inspector input[type="color"] {
-  width: 26px;
-  height: 24px;
+.inspector-field {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.inspector-field input,
+.inspector-field select,
+.inspector-pair input {
+  width: 100%;
+  height: 30px;
+  padding: 0 7px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 11px;
+  text-transform: none;
+}
+.inspector-field input[type="color"] {
+  width: 40px;
+  padding: 2px;
+}
+.inspector-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.inspector-pair label {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+.swatch-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.inspector-button {
+  width: 100%;
+  height: 30px;
+  border: 1px solid var(--color-mist) !important;
+  border-radius: var(--radius-md) !important;
+  background: var(--color-linen) !important;
+  color: var(--color-forest-ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.03em;
+}
+.inspector-button:hover {
+  background: var(--color-eucalyptus) !important;
+}
+.inspector-button.danger {
+  color: var(--color-crimson-specimen) !important;
+}
+.inspector-actions {
+  border-bottom: 0;
+}
+.inspector-open {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  z-index: 6;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 1px solid var(--color-mist);
-  background: transparent;
-  border-radius: var(--radius-md);
+  background: var(--color-bone);
+  color: var(--color-sage-gray);
 }
 .slide-status {
   position: absolute;
@@ -561,6 +850,9 @@ button.present:hover {
   letter-spacing: 0.03em;
   text-transform: uppercase;
   pointer-events: none;
+}
+.presentation-surface.rail-collapsed .slide-status {
+  left: 20px;
 }
 .presenting-hint {
   position: absolute;

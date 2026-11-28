@@ -223,13 +223,17 @@ use sans 26–30px. Metadata uses mono 9–10px uppercase. No shadow.
 
 ### Editor toolbar
 
-Bone background, 1px Mist border, 10px radius, compact 28px controls. It floats
-over the workspace near the top; it is not a second navigation bar.
+Bone background, 1px Mist border, 10px radius, compact 28px controls. It is a
+single docked command strip, not a second navigation bar and not a temporary
+floating pill over the canvas.
 
-- Block type uses a quiet select.
-- Insert and undo controls use text or minimal glyphs.
-- Text marks are not permanently shown; they live in the selection toolbar.
-- A single divider separates block/selector operations from history.
+- Idle: block type, insert, and history; everything else lives in a More menu.
+- Text selection: inline marks, link, color, history, and More; low-frequency
+  clipboard/alignment actions live in More.
+- Block selection: count, turn-into, indent/outdent, duplicate, delete, history,
+  More, and clear.
+- The same slot switches between these states without stacking another toolbar.
+- A single divider separates command groups from history.
 
 ### Selection toolbar
 
@@ -350,9 +354,10 @@ sans titles.
 - Hover block controls in the left gutter: add-block and drag handle.
 - Slash menu and block menu animate over the canvas; there is only one top
   toolbar slot.
-- The persistent top toolbar uses Lucide icons for block type, lists, quote,
-  code, table and history. With a text or block selection it is replaced in
-  place by the contextual icon strip, not duplicated as a second floating bar.
+- The top command strip keeps only block type, Insert, and History at rest.
+  Lists, quote, code and table move into the Insert menu, and document actions
+  into More. With a text or block selection it becomes the contextual strip in
+  place, never a second floating bar.
 - Block menu exposes `Turn into` for the nine text-like block types, plus
   duplicate, move and delete actions.
 - Mark controls appear only with a text selection and use Lucide icons for
@@ -360,9 +365,12 @@ sans titles.
 - Text color opens a seven-swatch popover; the chosen hex is written as the
   `color` mark and rendered immediately. Alignment controls share the same
   top contextual strip.
-- Below the app header, a 34px document status strip shows block / word /
-  character counts, active selection, caret line/column, block type, alignment,
-  indentation, active marks, edit mode and reading time.
+- Below the canvas, a compact 30px status line shows block and word totals,
+  the selected range summary, the current mode, and composition state. It never
+  repeats the full palette or caret coordinate telemetry; those remain editor
+  internals.
+- The editor chrome is one top toolbar slot plus the bottom status line. Hover
+  block controls live in the paper gutter.
 - Click a page margin to select one block; drag the margin to marquee-select a
   range; Shift-click expands from the anchor and Mod-click toggles one block.
 - Double-click selects the word; triple-click selects the whole block text.
@@ -400,10 +408,18 @@ sans titles.
 ### Database
 
 - Shell header: same brand and crumb.
-- Top bar: view tabs with Lucide view icons left; Filter / Sort / Fields /
-  Height / Search / Record / Share / New record right.
-- View add and view settings share one icon menu: create any of seven views,
-  rename, duplicate, copy link, delete.
+- View rail: icon + name view tabs at left, `+` and view settings at right.
+  Active view uses Eucalyptus wash.
+- View command bar below the rail: Filter / Sort / Fields / Height and
+  view-specific controls at left; Record / Share / More and the single black
+  `+ New record` action at right. This is a configuration bar, not a second copy
+  of the view navigation.
+- View `+` and settings open the view menu: create any of seven views, rename,
+  duplicate, copy link, delete.
+- A bottom status line reports record count, visible fields, active filters,
+  sorts and row density.
+- Search is a real saved Search view with its own large search field; other
+  views do not show a search entry that silently has no effect.
 - Fields menu lists field types with Lucide icons, visibility toggles, inline
   rename, delete and `Add field`; form views additionally expose required.
 - Height writes `rowHeight` (28–96) to the grid view config and persists via
@@ -435,14 +451,16 @@ sans titles.
 ### Presentation
 
 - Shell header: same brand and crumb.
-- Bento-style toolbar: Lucide icons for slide, duplicate, delete, text,
-  shape, image, background, group, ungroup, z-order, delete, undo and Present.
-- Shape opens a five-item picker (rectangle, ellipse, triangle, line, arrow).
-- Background opens a seven-swatch popover and writes the active slide
-  background through `updateSlide`.
-- Left rail of 16:9 thumbnails; active thumbnail uses a Deep Teal border.
+- One icon command bar for slide add/duplicate/delete, text/shape/image,
+  group/ungroup, z-order, history and the single black Present action.
+- Left rail of 16:9 thumbnails with a DOM collapse control and `Add slide`;
+  active thumbnail uses a Deep Teal border.
+- Right inspector is a persistent 278px panel: slide background when nothing
+  is selected, text/shape/group/image properties when an object is selected.
+  It collapses to a single reopen control; the stage recomputes its fitted area.
+- Shape opens a five-item picker from the command bar; slide background lives
+  in the inspector and writes through `updateSlide`.
 - Empty stage guidance when the page has no children.
-- Inspector appears only for a selected text or shape object.
 - Presentation mode removes the shell header, paints the stage Slate Hollow,
   caps the live slide at 940px wide (72vh tall), and places the mono navigation
   hint near the bottom: `← → TO NAVIGATE · F FULLSCREEN · ESC EXIT`.
@@ -484,7 +502,8 @@ Motion for Vue `motion-v` drives DOM chrome. Pixi drives canvas motion.
 ### Documents
 
 - Click a text block to place a caret.
-- Drag inside a block to select text. A selection toolbar appears.
+- Drag inside a block to select text. The top command strip becomes the
+  selection strip; no second floating toolbar appears.
 - `Cmd/Ctrl+A` selects the current block's text.
 - `/` at the start of a line opens the slash menu. `↑↓` navigates, `Enter`
   inserts, `Escape` closes.
