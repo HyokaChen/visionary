@@ -233,10 +233,12 @@ over the workspace near the top; it is not a second navigation bar.
 
 ### Selection toolbar
 
-Surface Glow pill, 1px Mist border, 5px padding, 28px buttons. It appears above
-the selected text with a spring enter/exit. Contents: bold, italic, underline,
-strikethrough, inline code. It must never obscure the selected line when there is
-room above.
+Same top dock as the editor toolbar: the bar swaps to selection controls instead
+of stacking a second floating toolbar over the document. Surface Glow pill,
+1px Mist border, 5px padding, 28px buttons. Contents: bold, italic, underline,
+strikethrough, inline code, link, color, alignment, clipboard and destructive
+actions as applicable. It never covers the selected text because it occupies
+the toolbar slot above the paper.
 
 ### Menus and popovers
 
@@ -346,16 +348,18 @@ sans titles.
 - Document title in Newsreader 48/300.
 - Flow content in sans; headings use sans.
 - Hover block controls in the left gutter: add-block and drag handle.
-- Slash menu, selection toolbar, block menu animate over the canvas.
-- Persistent top toolbar uses Lucide icons for block type, lists, quote,
-  code, table and history.
+- Slash menu and block menu animate over the canvas; there is only one top
+  toolbar slot.
+- The persistent top toolbar uses Lucide icons for block type, lists, quote,
+  code, table and history. With a text or block selection it is replaced in
+  place by the contextual icon strip, not duplicated as a second floating bar.
 - Block menu exposes `Turn into` for the nine text-like block types, plus
   duplicate, move and delete actions.
 - Mark controls appear only with a text selection and use Lucide icons for
   bold, italic, underline, strikethrough, inline code, link and text color.
 - Text color opens a seven-swatch popover; the chosen hex is written as the
   `color` mark and rendered immediately. Alignment controls share the same
-  selection pill.
+  top contextual strip.
 - Below the app header, a 34px document status strip shows block / word /
   character counts, active selection, caret line/column, block type, alignment,
   indentation, active marks, edit mode and reading time.
@@ -366,9 +370,10 @@ sans titles.
   Shift-click extends from the active text anchor to the target block.
   Drag-selection auto-scrolls while the pointer is within 52px of a viewport
   edge.
-- A block selection shows a floating action bar below the selection with edit,
-  duplicate, copy, cut, delete, alignment and clear; `⌘A`, arrows, `⌘D`,
-  clipboard keys, Backspace/Delete, Enter and Escape operate on the set.
+- A block selection replaces the same top toolbar slot with edit, duplicate,
+  copy, cut, delete, alignment and clear; `⌘A`, arrows, `⌘D`, clipboard keys,
+  Backspace/Delete, Enter and Escape operate on the set. Multi-block delete and
+  duplicate are single transactions with one-step undo.
 - Dragging the grip of a block that belongs to a multi-selection moves the
   selected top-level blocks together, preserving their document order. The
   move is one Loro command, so a single undo restores every moved block.

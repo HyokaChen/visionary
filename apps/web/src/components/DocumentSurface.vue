@@ -414,22 +414,12 @@ async function copyContextBlockLink() {
 }
 
 const selectionStyle = computed(() => {
-  const selection = state.selection;
-  if (!selection) return {};
   const width = state.selectionKind === "blocks" ? 456 : 432;
-  const left = Math.max(
-    12,
-    Math.min(selection.x + selection.width / 2 - width / 2, window.innerWidth - width - 12),
-  );
-  const above = selection.y - 44;
-  const below = Math.min(window.innerHeight - 52, selection.y + selection.height + 4);
-  const top =
-    state.selectionKind === "blocks"
-      ? below
-      : above >= 76
-        ? above
-        : below;
-  return { left: `${left}px`, top: `${top}px` };
+  return {
+    left: "50%",
+    marginLeft: `-${width / 2}px`,
+    top: "16px",
+  };
 });
 
 const blockOptions = [
@@ -448,7 +438,12 @@ const blockOptions = [
 <template>
   <div class="document-surface">
     <div ref="host" class="pixi-host" />
-    <div class="floating-toolbar" role="toolbar" aria-label="Document formatting">
+    <div
+      v-if="!state.selection || state.contextMenu"
+      class="floating-toolbar"
+      role="toolbar"
+      aria-label="Document formatting"
+    >
       <div class="toolbar-group">
         <label class="select-shell">
           <Type :size="14" :stroke-width="1.8" aria-hidden="true" />
@@ -504,6 +499,8 @@ const blockOptions = [
         v-if="state.selection && state.selectionKind !== 'blocks' && !state.contextMenu"
         key="selection-toolbar"
         class="selection-toolbar"
+        role="toolbar"
+        aria-label="Text selection formatting"
         :style="selectionStyle"
         :initial="{ opacity: 0, y: 6, scale: 0.96 }"
         :animate="{ opacity: 1, y: 0, scale: 1 }"
@@ -576,6 +573,8 @@ const blockOptions = [
         v-if="state.selection && state.selectionKind === 'blocks' && !state.contextMenu"
         key="block-selection-toolbar"
         class="selection-toolbar block-toolbar"
+        role="toolbar"
+        aria-label="Block selection actions"
         :style="selectionStyle"
         :initial="{ opacity: 0, y: 6, scale: 0.96 }"
         :animate="{ opacity: 1, y: 0, scale: 1 }"
@@ -977,6 +976,9 @@ button:disabled {
   border-radius: 999px;
   background: var(--color-surface-glow);
   box-shadow: 0 8px 24px rgb(10 29 8 / 8%);
+  max-width: calc(100% - 48px);
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .selection-toolbar .icon-button {
   width: 28px;

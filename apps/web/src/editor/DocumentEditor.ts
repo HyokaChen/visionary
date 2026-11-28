@@ -371,9 +371,9 @@ export class DocumentEditor implements TextInputHost {
     this.emitState();
   }
 
-  private executeBatch(commands: DocumentCommand[]): void {
-    if (commands.length === 0) return;
-    executeCommand(this.doc, { kind: "batch", commands });
+  private executeBatch(commands: DocumentCommand[]) {
+    if (commands.length === 0) return null;
+    return executeCommand(this.doc, { kind: "batch", commands });
   }
 
   setBlockType(type: TextFlowType | "todo"): void {
@@ -770,13 +770,10 @@ export class DocumentEditor implements TextInputHost {
         .filter((item) => item.order < firstOrder && !selectedSet.has(item.block.id))
         .at(-1) ??
       null;
-    for (const item of [...selected].sort((a, b) => b.order - a.order)) {
-      try {
-        executeCommand(this.doc, { kind: "deleteFlowBlock", blockId: item.block.id });
-      } catch (error) {
-        if (!(error instanceof BlockCommandError)) throw error;
-      }
-    }
+    const commands: DocumentCommand[] = [...selected]
+      .sort((a, b) => b.order - a.order)
+      .map((item) => ({ kind: "deleteFlowBlock", blockId: item.block.id }));
+    this.executeBatch(commands);
     this.selectedIds = [];
     this.blockSelectionAnchor = null;
     this.active = null;
@@ -794,18 +791,12 @@ export class DocumentEditor implements TextInputHost {
   duplicateBlockSelection(): void {
     const selected = this.topLevelSelectedBlocks();
     if (selected.length === 0) return;
-    const created: string[] = [];
-    for (const item of selected) {
-      try {
-        const result = executeCommand(this.doc, {
-          kind: "duplicateFlowBlock",
-          blockId: item.block.id,
-        });
-        created.push(...(result.newBlockIds ?? []));
-      } catch (error) {
-        if (!(error instanceof BlockCommandError)) throw error;
-      }
-    }
+    const commands: DocumentCommand[] = selected.map((item) => ({
+      kind: "duplicateFlowBlock",
+      blockId: item.block.id,
+    }));
+    const result = this.executeBatch(commands);
+    const created = result?.newBlockIds ?? [];
     if (created.length === 0) return;
     this.selectedIds = created;
     this.blockSelectionAnchor = created[0] ?? null;

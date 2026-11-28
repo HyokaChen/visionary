@@ -263,6 +263,35 @@ describe("flow commands", () => {
     expect(second.props.align).toBe("left");
   });
 
+  it("batches duplicate and delete block structure with one undo step each", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("second") });
+    const duplicateUndo = new UndoManager(doc, {});
+    const duplicated = executeCommand(doc, {
+      kind: "batch",
+      commands: [
+        { kind: "duplicateFlowBlock", blockId: "block-default" },
+        { kind: "duplicateFlowBlock", blockId: "second" },
+      ],
+    });
+    expect(duplicated.newBlockIds).toHaveLength(2);
+    expect(materializeSnapshot(doc, documentId, "document").blocks).toHaveLength(4);
+    duplicateUndo.undo();
+    expect(materializeSnapshot(doc, documentId, "document").blocks).toHaveLength(2);
+
+    const deleteUndo = new UndoManager(doc, {});
+    executeCommand(doc, {
+      kind: "batch",
+      commands: [
+        { kind: "deleteFlowBlock", blockId: "block-default" },
+        { kind: "deleteFlowBlock", blockId: "second" },
+      ],
+    });
+    expect(materializeSnapshot(doc, documentId, "document").blocks).toHaveLength(1);
+    deleteUndo.undo();
+    expect(materializeSnapshot(doc, documentId, "document").blocks).toHaveLength(2);
+  });
+
   it("splits a text block and merges it back without losing marks", () => {
     const doc = documentSeed();
     executeCommand(doc, {
