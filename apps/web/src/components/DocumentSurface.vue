@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import {
   AlignCenter,
@@ -53,6 +53,8 @@ const props = defineProps<{
 const emit = defineEmits<{ "document-state": [DocumentUiState] }>();
 
 const host = useTemplateRef<HTMLDivElement>("host");
+const contextMenuRef = useTemplateRef<HTMLDivElement>("contextMenuRef");
+let contextReturnFocus: HTMLElement | null = null;
 const state = reactive<DocumentUiState>({
   title: "Untitled",
   blockType: "none",
@@ -306,9 +308,93 @@ const contextBlockId = computed(
 );
 
 function closeContextMenu() {
+  const previous = contextReturnFocus;
+  contextReturnFocus = null;
   contextConvertOpen.value = false;
   editor?.closeContextMenu();
+  if (previous && previous !== document.body && document.contains(previous)) {
+    void nextTick(() => previous.focus({ preventScroll: true }));
+  }
 }
+
+function contextMenuItems(root = contextMenuRef.value): HTMLButtonElement[] {
+  if (!root) return [];
+  return Array.from(root.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")).filter(
+    (item) => item.offsetParent !== null,
+  );
+}
+
+function focusContextMenuItem(index: number): void {
+  const items = contextMenuItems();
+  if (items.length === 0) return;
+  const clamped = Math.max(0, Math.min(index, items.length - 1));
+  items[clamped]?.focus({ preventScroll: true });
+}
+
+async function handleContextMenuKeydown(event: KeyboardEvent): Promise<void> {
+  const root = contextMenuRef.value;
+  if (!root) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    closeContextMenu();
+    return;
+  }
+  const items = contextMenuItems(root);
+  const active = document.activeElement;
+  const submenu = root.querySelector<HTMLElement>(".context-convert");
+  if (
+    event.key === "ArrowRight" &&
+    active instanceof HTMLElement &&
+    active.hasAttribute("data-context-turn-into") &&
+    !contextConvertOpen.value
+  ) {
+    event.preventDefault();
+    contextConvertOpen.value = true;
+    await nextTick();
+    root.querySelector<HTMLButtonElement>(".context-convert button")?.focus({ preventScroll: true });
+    return;
+  }
+  if (
+    event.key === "ArrowLeft" &&
+    contextConvertOpen.value &&
+    active instanceof HTMLElement &&
+    (active.hasAttribute("data-context-turn-into") || (submenu?.contains(active) ?? false))
+  ) {
+    event.preventDefault();
+    contextConvertOpen.value = false;
+    await nextTick();
+    root.querySelector<HTMLElement>("[data-context-turn-into]")?.focus({ preventScroll: true });
+    return;
+  }
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    const current = active instanceof HTMLElement ? items.indexOf(active as HTMLButtonElement) : -1;
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const next = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
+    items[next]?.focus({ preventScroll: true });
+    return;
+  }
+  if (event.key === "Home" || event.key === "End") {
+    event.preventDefault();
+    const index = event.key === "Home" ? 0 : items.length - 1;
+    items[index]?.focus({ preventScroll: true });
+  }
+}
+
+watch(
+  () => state.contextMenu,
+  async (menu) => {
+    if (!menu) return;
+    contextReturnFocus =
+      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+        ? document.activeElement
+        : null;
+    contextConvertOpen.value = false;
+    await nextTick();
+    if (state.contextMenu) focusContextMenuItem(0);
+  },
+);
 
 function contextCommand(action: () => void) {
   closeContextMenu();
@@ -585,8 +671,14 @@ const blockOptions = [
         :animate="{ opacity: 1, y: 0, scale: 1 }"
         :exit="{ opacity: 0, y: 3, scale: 0.99 }"
         :transition="springSnappy"
-        @mousedown.prevent
       >
+        <div
+          ref="contextMenuRef"
+          class="context-menu-inner"
+          role="menu"
+          tabindex="-1"
+          @keydown="handleContextMenuKeydown"
+        >
         <p class="context-title">
           {{ state.contextMenu.kind === "blocks" ? "BLOCK" : state.contextMenu.kind === "title" ? "PAGE TITLE" : "TEXT" }}
         </p>
@@ -641,7 +733,7 @@ const blockOptions = [
             </button>
           </div>
           <hr />
-          <button v-if="contextBlockId" type="button" @click.stop="contextConvertOpen = !contextConvertOpen">
+          <button v-if="contextBlockId" type="button" data-context-turn-into @click.stop="contextConvertOpen = !contextConvertOpen">
             <Type :size="14" :stroke-width="1.8" />
             Turn into
             <span class="context-hint">{{ contextConvertOpen ? "−" : "+" }}</span>
@@ -719,6 +811,7 @@ const blockOptions = [
             Select all blocks
           </button>
         </template>
+        </div>
       </motion.div>
     </AnimatePresence>
     <div v-if="state.contextMenu" class="context-backdrop" @click="closeContextMenu" />
@@ -1023,6 +1116,11 @@ button:disabled {
 }
 .context-menu button:hover,
 .context-menu button.active {
+  background: var(--color-bone);
+}
+.context-menu button:focus-visible {
+  outline: 1px solid var(--color-forest-ink);
+  outline-offset: -2px;
   background: var(--color-bone);
 }
 .context-menu button.danger {

@@ -85,6 +85,38 @@ describe("flow commands", () => {
     ]);
   });
 
+  it("moves multiple blocks in one ordered transaction and one undo step", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("alpha") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("beta") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("gamma") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("delta") });
+    const undo = new UndoManager(doc, {});
+    executeCommand(doc, {
+      kind: "moveFlowBlocks",
+      blockIds: ["alpha", "gamma"],
+      parentId: null,
+      afterId: "delta",
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks.map((block) => block.id)).toEqual([
+      "block-default",
+      "beta",
+      "delta",
+      "alpha",
+      "gamma",
+    ]);
+    undo.undo();
+    snapshot = materializeSnapshot(doc, documentId, "document");
+    expect(snapshot.blocks.map((block) => block.id)).toEqual([
+      "block-default",
+      "alpha",
+      "beta",
+      "gamma",
+      "delta",
+    ]);
+  });
+
   it("splits a text block and merges it back without losing marks", () => {
     const doc = documentSeed();
     executeCommand(doc, {

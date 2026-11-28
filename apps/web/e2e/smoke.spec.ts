@@ -59,6 +59,27 @@ test("slash menu inserts a heading through keyboard navigation", async ({ page, 
   await expect(page.locator(".floating-toolbar select")).toHaveValue("heading1");
 });
 
+test("context menu focuses its first item and navigates with the keyboard", async ({ page, request }) => {
+  const created = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "document", title: "Context smoke" },
+  });
+  expect(created.status()).toBe(201);
+  const body = (await created.json()) as { id: string };
+  await page.goto(`/d/${body.id}`);
+  const canvas = page.locator("canvas");
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("Canvas has no box");
+  await page.mouse.click(box.x + 300, box.y + 150);
+  await page.keyboard.type("Context menu");
+  await page.mouse.click(box.x + 300, box.y + 150, { button: "right" });
+  await expect(page.locator(".context-menu")).toBeVisible();
+  await expect(page.locator(":focus")).toContainText("Edit block");
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator(":focus")).toContainText("Duplicate");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".context-menu")).toHaveCount(0);
+});
+
 test("database views and presentation stage stay canvas-rendered", async ({ page, request }) => {
   const database = await request.post("http://127.0.0.1:5100/api/documents", {
     data: { kind: "database", title: "View smoke" },

@@ -91,6 +91,13 @@ export interface MoveFlowBlockCommand {
   afterId?: string | null;
 }
 
+export interface MoveFlowBlocksCommand {
+  kind: "moveFlowBlocks";
+  blockIds: string[];
+  parentId?: string | null;
+  afterId?: string | null;
+}
+
 export interface DeleteFlowBlockCommand {
   kind: "deleteFlowBlock";
   blockId: string;
@@ -278,6 +285,7 @@ export type DocumentCommand =
   | InsertFlowBlockCommand
   | UpdateFlowBlockCommand
   | MoveFlowBlockCommand
+  | MoveFlowBlocksCommand
   | DeleteFlowBlockCommand
   | DuplicateFlowBlockCommand
   | SplitFlowBlockCommand
@@ -345,6 +353,8 @@ function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
       return updateFlowBlock(doc, kind, command);
     case "moveFlowBlock":
       return moveFlowBlock(doc, kind, command);
+    case "moveFlowBlocks":
+      return moveFlowBlocks(doc, kind, command);
     case "deleteFlowBlock":
       return deleteFlowBlock(doc, kind, command);
     case "duplicateFlowBlock":
@@ -532,6 +542,58 @@ function moveFlowBlock(
   let index = insertionIndex(tree, command.parentId, command.afterId);
   if ((oldParentId ?? undefined) === (parent?.id ?? undefined) && oldIndex < index) index -= 1;
   tree.move(node.id, parent?.id, index);
+  return {};
+}
+
+function moveFlowBlocks(
+  doc: LoroDoc,
+  kind: DocumentKind,
+  command: MoveFlowBlocksCommand,
+): CommandResult {
+  if (kind !== "document") invalidCommand("Flow blocks are only valid in documents");
+  if (command.blockIds.length === 0) return {};
+  if (new Set(command.blockIds).size !== command.blockIds.length) {
+    invalidCommand("moveFlowBlocks received duplicate block ids");
+  }
+  const tree = flowTree(doc);
+  const nodes = command.blockIds.map((id) => requireFlowNode(tree, id));
+  const parent = flowParentNode(tree, command.parentId);
+  for (const node of nodes) {
+    if (parent && isAncestor(node, parent)) invalidCommand("A block cannot move into its own descendant");
+    for (const other of nodes) {
+      if (node !== other && isAncestor(node, other)) {
+        invalidCommand("A multi-block move cannot include nested blocks");
+      }
+    }
+  }
+  if (command.afterId) {
+    requireFlowNode(tree, command.afterId);
+    if (command.blockIds.includes(command.afterId)) {
+      invalidCommand("A multi-block move cannot use a selected block as its anchor");
+    }
+  }
+  // Simulate the destination sibling list so each move uses the index after
+  // the moving node has been removed. Moving in source order keeps the
+  // selected blocks in their original order and one command owns the undo step.
+  const parentNode = flowParentNode(tree, command.parentId);
+  const destination = (parentNode ? (parentNode.children() ?? []) : tree.roots()).map((node) =>
+    String(node.data.get("id")),
+  );
+  if (command.afterId && !destination.includes(command.afterId)) {
+    invalidCommand("afterId must be a sibling under the requested parent");
+  }
+  for (let i = 0; i < command.blockIds.length; i += 1) {
+    const blockId = command.blockIds[i];
+    const existing = destination.indexOf(blockId);
+    if (existing >= 0) destination.splice(existing, 1);
+    const anchor = command.afterId ? destination.indexOf(command.afterId) : -1;
+    const placed = command.blockIds
+      .slice(0, i)
+      .filter((previous) => destination.includes(previous)).length;
+    const index = command.afterId ? anchor + 1 + placed : placed;
+    tree.move(nodes[i].id, parentNode?.id, index);
+    destination.splice(index, 0, blockId);
+  }
   return {};
 }
 

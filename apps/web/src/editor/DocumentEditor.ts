@@ -264,9 +264,11 @@ export class DocumentEditor implements TextInputHost {
   private readonly content = new Container();
   private readonly hoverLayer = new Container();
   private readonly overlay = new Graphics();
+  private readonly compositionLayer = new Container();
   private readonly blockViews = new Map<string, Container>();
   private titleView: Container | null = null;
   private titleDirty = true;
+  private compositionText: string | null = null;
   private slash: SlashMenuState | null = null;
   private blockMenu: BlockMenuState | null = null;
   private contextMenu: ContextMenuState | null = null;
@@ -308,7 +310,7 @@ export class DocumentEditor implements TextInputHost {
     });
     this.input.attach(this);
     stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.content, this.hoverLayer, this.overlay);
+    this.root.addChild(this.background, this.content, this.hoverLayer, this.overlay, this.compositionLayer);
     this.bindPointer();
     this.bindBlockSelectionKeyboard();
     this.unsubscribeResize = this.stage.onResize(() => {
@@ -1099,6 +1101,10 @@ export class DocumentEditor implements TextInputHost {
   }
 
   replaceRange(start: number, end: number, text: string): void {
+    if (this.docRange) {
+      this.replaceDocRangeWithText(text);
+      return;
+    }
     const active = this.active;
     if (!active) return;
     if (active.kind === "title") {
@@ -1172,6 +1178,10 @@ export class DocumentEditor implements TextInputHost {
   }
 
   deleteBackward(): void {
+    if (this.docRange) {
+      this.deleteDocRange();
+      return;
+    }
     const active = this.active;
     if (!active) return;
     if (active.anchor !== active.focus) {
@@ -1217,6 +1227,10 @@ export class DocumentEditor implements TextInputHost {
   }
 
   deleteForward(): void {
+    if (this.docRange) {
+      this.deleteDocRange();
+      return;
+    }
     const active = this.active;
     if (!active) return;
     if (active.anchor !== active.focus) {
@@ -1243,6 +1257,51 @@ export class DocumentEditor implements TextInputHost {
   }
 
   handleKey(event: KeyboardEvent): boolean {
+    if (this.docRange && !event.isComposing) {
+      if (event.key === "Escape") {
+        this.clearDocRange();
+        return true;
+      }
+      if (event.key === "Backspace" || event.key === "Delete") {
+        this.deleteDocRange();
+        return true;
+      }
+      if (event.key === "Enter") {
+        this.deleteDocRange();
+        this.splitActiveBlock();
+        return true;
+      }
+      if (event.key.startsWith("Arrow") || event.key === "Home" || event.key === "End") {
+        if (!event.shiftKey) {
+          this.collapseDocRangeToFocus();
+          return true;
+        }
+        const direction =
+          event.key === "ArrowLeft"
+            ? "left"
+            : event.key === "ArrowRight"
+              ? "right"
+              : event.key === "ArrowUp"
+                ? "up"
+                : event.key === "ArrowDown"
+                  ? "down"
+                  : event.key === "Home"
+                    ? "home"
+                    : "end";
+        this.extendDocRange(direction);
+        return true;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a") {
+        this.clearDocRange();
+        this.selectAllBlocks();
+        return true;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+        if (event.shiftKey) this.redo();
+        else this.undo();
+        return true;
+      }
+    }
     const active = this.active;
     if (!active) return false;
     if (this.slash) {
@@ -1415,6 +1474,10 @@ export class DocumentEditor implements TextInputHost {
   }
 
   focusChanged(focused: boolean): void {
+    if (focused) {
+      if (this.docRange) this.editing = true;
+      return;
+    }
     if (!focused) {
       this.editing = false;
       this.closeSlash();
@@ -1432,10 +1495,39 @@ export class DocumentEditor implements TextInputHost {
   }
 
   compositionPreview(text: string | null): void {
-    const composing = text !== null;
-    if (composing === this.composing) return;
-    this.composing = composing;
+    this.compositionText = text;
+    this.composing = text !== null;
+    this.renderCompositionPreview();
     this.emitState();
+    this.stage.render();
+  }
+
+  private renderCompositionPreview(): void {
+    this.compositionLayer.removeChildren().forEach((child) => child.destroy({ children: true }));
+    if (!this.compositionText || !this.docRange) return;
+    const focus = this.findBlock(this.docRange.focusBlockId);
+    if (!focus?.layout || !focus.style) return;
+    const offset = Math.min(this.docRange.focusOffset, textOf(focus.block).length);
+    const caret = focus.layout.caretRect(offset);
+    const blockY = this.index.getY(focus.block.id);
+    if (blockY === undefined) return;
+    const label = createText({
+      text: this.compositionText,
+      style: {
+        fontFamily:
+          focus.style.fontFamily === "mono"
+            ? "Fragment Mono"
+            : focus.style.fontFamily === "serif"
+              ? "Newsreader"
+              : "Inter",
+        fontSize: focus.style.fontSize,
+        fontWeight: focus.style.fontWeight,
+        fill: 0x0a1d08,
+      },
+    });
+    label.x = focus.textX + caret.x;
+    label.y = this.contentTop + blockY - this.scrollY + focus.textY + caret.y;
+    this.compositionLayer.addChild(label);
   }
 
 
@@ -1752,19 +1844,46 @@ export class DocumentEditor implements TextInputHost {
 
   private setDocRange(range: CrossBlockRange | null): void {
     this.docRange = range;
+    this.compositionText = null;
+    this.composing = false;
     this.active = null;
     this.selectedIds = [];
     this.blockSelectionAnchor = null;
-    this.editing = false;
-    this.input.blur();
+    this.editing = range !== null;
+    if (!range) this.input.blur();
     this.render();
+    if (range) this.focusDocRangeInput();
     this.emitState();
     this.stage.render();
+  }
+
+  private focusDocRangeInput(): void {
+    if (!this.docRange) return;
+    const focus = this.findBlock(this.docRange.focusBlockId);
+    if (!focus?.layout) return;
+    const offset = Math.min(this.docRange.focusOffset, textOf(focus.block).length);
+    const caret = focus.layout.caretRect(offset);
+    const canvasRect = this.stage.app.canvas.getBoundingClientRect();
+    const blockY = this.index.getY(focus.block.id);
+    if (blockY === undefined) return;
+    this.editing = true;
+    this.input.focus(
+      {
+        x: canvasRect.left + focus.textX + caret.x,
+        y: canvasRect.top + this.contentTop + blockY - this.scrollY + focus.textY + caret.y,
+        height: caret.height,
+      },
+      { start: 0, end: 0 },
+    );
   }
 
   private clearDocRange(): void {
     if (!this.docRange) return;
     this.docRange = null;
+    this.compositionText = null;
+    this.composing = false;
+    this.editing = false;
+    this.input.blur();
     this.render();
     this.emitState();
   }
@@ -2646,19 +2765,17 @@ export class DocumentEditor implements TextInputHost {
         const index = siblings.findIndex((item) => item.block.id === targetBlock.block.id);
         afterId = index > 0 ? siblings[index - 1].block.id : null;
       }
+      if (afterId && drag.ids.includes(afterId)) return;
       const moving = drag.ids.length > 1
         ? this.blocks.filter((item) => drag.ids.includes(item.block.id)).map((item) => item.block.id)
         : [drag.id];
-      let cursor = afterId;
-      for (const blockId of moving) {
-        executeCommand(this.doc, {
-          kind: "moveFlowBlock",
-          blockId,
-          parentId,
-          afterId: cursor,
-        });
-        cursor = blockId;
-      }
+      executeCommand(this.doc, {
+        kind: "moveFlowBlocks",
+        blockIds: moving,
+        parentId,
+        afterId,
+      });
+      this.selectedIds = moving;
     } catch (error) {
       if (!(error instanceof BlockCommandError)) console.error("Block drag failed", error);
     } finally {
@@ -3075,6 +3192,7 @@ export class DocumentEditor implements TextInputHost {
     this.drawScrollbar();
     this.renderHoverControls();
     this.renderOverlay();
+    this.renderCompositionPreview();
     this.renderDropIndicator();
     this.stage.render();
   }

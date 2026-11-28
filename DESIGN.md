@@ -370,10 +370,16 @@ sans titles.
   duplicate, copy, cut, delete, alignment and clear; `⌘A`, arrows, `⌘D`,
   clipboard keys, Backspace/Delete, Enter and Escape operate on the set.
 - Dragging the grip of a block that belongs to a multi-selection moves the
-  selected top-level blocks together, preserving their document order.
+  selected top-level blocks together, preserving their document order. The
+  move is one Loro command, so a single undo restores every moved block.
 - Right-click preserves a selection when the pointer is inside it, otherwise
   selects the hit block. The context menu offers block edit/duplicate/copy/cut/
   delete/align/turn-into/select-all or text copy/cut/paste/delete/format/link.
+  Opening it focuses the first item; arrows/Home/End navigate, Right opens
+  Turn into, Left closes it, and Escape returns focus to the prior surface.
+- Cross-block text ranges can receive IME composition directly. The composing
+  string is drawn at the focus caret, then commits into the range on
+  compositionend; the status strip reports composition while it is in flight.
 - Block-level backgrounds, the marquee, cross-block text rectangles, and the
   selection outline are Pixi overlays; text-range selections keep the inline
   green wash and caret.
