@@ -9,6 +9,7 @@ import {
   ArrowUp,
   Bold,
   Check,
+  ClipboardPaste,
   Code,
   Copy,
   CopyPlus,
@@ -63,6 +64,7 @@ const state = reactive<DocumentUiState>({
   slash: null,
   selection: null,
   blockMenu: null,
+  contextMenu: null,
   selectionKind: "none",
   selectedBlockIds: [],
   selectedCharacters: 0,
@@ -104,9 +106,17 @@ onMounted(async () => {
       );
     },
   );
+  window.addEventListener("keydown", closeContextOnEscape);
 });
 
+function closeContextOnEscape(event: KeyboardEvent) {
+  if (event.key !== "Escape" || !state.contextMenu) return;
+  event.preventDefault();
+  closeContextMenu();
+}
+
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", closeContextOnEscape);
   if (noticeTimer) window.clearTimeout(noticeTimer);
   editor?.destroy();
   stage?.destroy();
@@ -134,6 +144,7 @@ function hoverSlash(index: number) {
 }
 
 const paletteOpen = ref(false);
+const contextConvertOpen = ref(false);
 const textColors = [
   { value: "#0a1d08", label: "Forest ink" },
   { value: "#6b7860", label: "Sage gray" },
@@ -193,6 +204,15 @@ async function cutSelectionAction() {
   }
   await editor?.cutSelection();
   notify("Cut selection");
+}
+
+async function pasteSelectionAction() {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) editor?.pasteText(text);
+  } catch {
+    notify("Clipboard read unavailable");
+  }
 }
 
 function duplicateSelectionAction() {
@@ -265,6 +285,31 @@ const blockMenuStyle = computed(() => {
     top: `${Math.max(12, Math.min(menu.y, window.innerHeight - 180))}px`,
   };
 });
+
+const contextMenuStyle = computed(() => {
+  const menu = state.contextMenu;
+  if (!menu) return {};
+  const width = 244;
+  const height = state.selectionKind === "blocks" ? 430 : 330;
+  return {
+    left: `${Math.max(12, Math.min(menu.x, window.innerWidth - width - 12))}px`,
+    top: `${Math.max(12, Math.min(menu.y, window.innerHeight - height - 12))}px`,
+  };
+});
+
+const contextBlockId = computed(
+  () => state.activeBlockId ?? state.selectedBlockIds[state.selectedBlockIds.length - 1] ?? null,
+);
+
+function closeContextMenu() {
+  contextConvertOpen.value = false;
+  editor?.closeContextMenu();
+}
+
+function contextCommand(action: () => void) {
+  closeContextMenu();
+  action();
+}
 
 const selectionStyle = computed(() => {
   const selection = state.selection;
@@ -354,7 +399,7 @@ const blockOptions = [
     </div>
     <AnimatePresence>
       <motion.div
-        v-if="state.selection && state.selectionKind !== 'blocks'"
+        v-if="state.selection && state.selectionKind !== 'blocks' && !state.contextMenu"
         key="selection-toolbar"
         class="selection-toolbar"
         :style="selectionStyle"
@@ -426,7 +471,7 @@ const blockOptions = [
     </AnimatePresence>
     <AnimatePresence>
       <motion.div
-        v-if="state.selection && state.selectionKind === 'blocks'"
+        v-if="state.selection && state.selectionKind === 'blocks' && !state.contextMenu"
         key="block-selection-toolbar"
         class="selection-toolbar block-toolbar"
         :style="selectionStyle"
@@ -514,6 +559,123 @@ const blockOptions = [
         </button>
       </motion.div>
     </AnimatePresence>
+    <AnimatePresence>
+      <motion.div
+        v-if="state.contextMenu"
+        key="context-menu"
+        class="context-menu"
+        :style="contextMenuStyle"
+        :initial="{ opacity: 0, y: 4, scale: 0.98 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: 3, scale: 0.99 }"
+        :transition="springSnappy"
+        @mousedown.prevent
+      >
+        <p class="context-title">
+          {{ state.contextMenu.kind === "blocks" ? "BLOCK" : state.contextMenu.kind === "title" ? "PAGE TITLE" : "TEXT" }}
+        </p>
+        <template v-if="state.contextMenu.kind === 'blocks'">
+          <button type="button" @click="contextCommand(editBlockSelectionAction)">
+            <Pencil :size="14" :stroke-width="1.8" />
+            Edit block
+          </button>
+          <button type="button" @click="contextCommand(duplicateSelectionAction)">
+            <CopyPlus :size="14" :stroke-width="1.8" />
+            Duplicate
+          </button>
+          <button type="button" @click="contextCommand(copySelectionAction)">
+            <Copy :size="14" :stroke-width="1.8" />
+            Copy
+          </button>
+          <button type="button" @click="contextCommand(cutSelectionAction)">
+            <Scissors :size="14" :stroke-width="1.8" />
+            Cut
+          </button>
+          <button type="button" class="danger" @click="contextCommand(deleteSelectionAction)">
+            <Trash2 :size="14" :stroke-width="1.8" />
+            Delete
+          </button>
+          <hr />
+          <div class="context-align">
+            <button type="button" aria-label="Align left" title="Align left" @click="contextCommand(() => alignSelection('left'))">
+              <AlignLeft :size="14" :stroke-width="1.8" />
+            </button>
+            <button type="button" aria-label="Align center" title="Align center" @click="contextCommand(() => alignSelection('center'))">
+              <AlignCenter :size="14" :stroke-width="1.8" />
+            </button>
+            <button type="button" aria-label="Align right" title="Align right" @click="contextCommand(() => alignSelection('right'))">
+              <AlignRight :size="14" :stroke-width="1.8" />
+            </button>
+            <button type="button" class="context-select-all" @click="contextCommand(() => editor?.selectAllBlocks())">
+              Select all
+            </button>
+          </div>
+          <hr />
+          <button v-if="contextBlockId" type="button" @click.stop="contextConvertOpen = !contextConvertOpen">
+            <Type :size="14" :stroke-width="1.8" />
+            Turn into
+            <span class="context-hint">{{ contextConvertOpen ? "−" : "+" }}</span>
+          </button>
+          <div v-if="contextConvertOpen" class="context-convert">
+            <button
+              v-for="option in turnInto"
+              :key="option.type"
+              type="button"
+              @click="contextCommand(() => contextBlockId && editor?.convertBlock(contextBlockId, option.type))"
+            >
+              <component :is="option.icon" :size="13" :stroke-width="1.8" aria-hidden="true" />
+              {{ option.label }}
+            </button>
+          </div>
+        </template>
+        <template v-else>
+          <button type="button" @click="contextCommand(copySelectionAction)">
+            <Copy :size="14" :stroke-width="1.8" />
+            Copy
+          </button>
+          <button type="button" @click="contextCommand(cutSelectionAction)">
+            <Scissors :size="14" :stroke-width="1.8" />
+            Cut
+          </button>
+          <button type="button" @click="contextCommand(pasteSelectionAction)">
+            <ClipboardPaste :size="14" :stroke-width="1.8" />
+            Paste
+          </button>
+          <button type="button" class="danger" @click="contextCommand(deleteSelectionAction)">
+            <Trash2 :size="14" :stroke-width="1.8" />
+            Delete
+          </button>
+          <template v-if="state.contextMenu.kind === 'text'">
+            <hr />
+            <div class="context-format">
+              <button type="button" :class="{ active: state.marks.bold }" aria-label="Bold" title="Bold" @click="contextCommand(() => editor?.toggleMark('bold'))">
+                <Bold :size="14" :stroke-width="1.8" />
+              </button>
+              <button type="button" :class="{ active: state.marks.italic }" aria-label="Italic" title="Italic" @click="contextCommand(() => editor?.toggleMark('italic'))">
+                <Italic :size="14" :stroke-width="1.8" />
+              </button>
+              <button type="button" :class="{ active: state.marks.underline }" aria-label="Underline" title="Underline" @click="contextCommand(() => editor?.toggleMark('underline'))">
+                <Underline :size="14" :stroke-width="1.8" />
+              </button>
+              <button type="button" :class="{ active: state.marks.strike }" aria-label="Strikethrough" title="Strikethrough" @click="contextCommand(() => editor?.toggleMark('strike'))">
+                <Strikethrough :size="14" :stroke-width="1.8" />
+              </button>
+              <button type="button" :class="{ active: state.marks.code }" aria-label="Inline code" title="Inline code" @click="contextCommand(() => editor?.toggleMark('code'))">
+                <Code :size="14" :stroke-width="1.8" />
+              </button>
+              <button type="button" aria-label="Add link" title="Add link" @click="contextCommand(addLink)">
+                <Link2 :size="14" :stroke-width="1.8" />
+              </button>
+            </div>
+          </template>
+          <button type="button" @click="contextCommand(() => editor?.selectAllBlocks())">
+            <MousePointer2 :size="14" :stroke-width="1.8" />
+            Select all blocks
+          </button>
+        </template>
+      </motion.div>
+    </AnimatePresence>
+    <div v-if="state.contextMenu" class="context-backdrop" @click="closeContextMenu" />
     <AnimatePresence>
       <motion.div
         v-if="state.slash"
@@ -776,6 +938,93 @@ button:disabled {
 }
 .block-menu button.danger {
   color: var(--color-crimson-specimen);
+}
+.context-menu {
+  position: absolute;
+  z-index: 12;
+  width: 244px;
+  max-height: min(480px, calc(100vh - 24px));
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-glow);
+  box-shadow: 0 14px 40px rgb(10 29 8 / 16%);
+}
+.context-title {
+  margin: 0;
+  padding: 5px 8px 7px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  color: var(--color-sage-mist);
+}
+.context-menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 29px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+}
+.context-menu button:hover,
+.context-menu button.active {
+  background: var(--color-bone);
+}
+.context-menu button.danger {
+  color: var(--color-crimson-specimen);
+}
+.context-menu hr {
+  margin: 5px 4px;
+  border: 0;
+  border-top: 1px solid var(--color-mist);
+}
+.context-hint {
+  margin-left: auto;
+  color: var(--color-sage-mist);
+}
+.context-align,
+.context-format {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.context-align button,
+.context-format button {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+.context-select-all {
+  margin-left: auto;
+  width: auto !important;
+  padding: 0 7px !important;
+  font-family: var(--font-mono);
+  font-size: 9px !important;
+  text-transform: uppercase;
+}
+.context-convert {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 3px 0 2px 16px;
+}
+.context-convert button {
+  height: 27px;
+  font-size: 11px;
+}
+.context-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 11;
 }
 .slash-menu {
   position: absolute;
