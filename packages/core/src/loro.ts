@@ -2,9 +2,11 @@ import type {
   CanvasBlock,
   CanvasGroupBlock,
   CanvasImageBlock,
+  CanvasMediaBlock,
   CanvasShapeBlock,
   CanvasTextBlock,
   CellValue,
+  ConditionalColorRule,
   DatabaseBlock,
   DatabaseData,
   DocumentKind,
@@ -369,6 +371,28 @@ export function writeViewMap(map: LoroMap, view: View): void {
     }
     if (view.config.rowHeight !== undefined) map.set("rowHeight", view.config.rowHeight);
     else map.delete("rowHeight");
+    if (view.config.groupByFieldId !== undefined) map.set("groupByFieldId", view.config.groupByFieldId);
+    else map.delete("groupByFieldId");
+    if (view.config.groupByFieldIds !== undefined) {
+      map.set("groupByFieldIds", view.config.groupByFieldIds);
+    } else {
+      map.delete("groupByFieldIds");
+    }
+    if (view.config.columnColors !== undefined) {
+      map.set("columnColors", view.config.columnColors);
+    } else {
+      map.delete("columnColors");
+    }
+    if (view.config.collapsedGroupIds !== undefined) {
+      map.set("collapsedGroupIds", view.config.collapsedGroupIds);
+    } else {
+      map.delete("collapsedGroupIds");
+    }
+    if (view.config.conditionalColors !== undefined) {
+      map.set("conditionalColors", view.config.conditionalColors);
+    } else {
+      map.delete("conditionalColors");
+    }
   } else if (view.type === "gallery") {
     map.set("coverFieldId", view.config.coverFieldId);
   } else if (view.type === "form") {
@@ -474,6 +498,11 @@ export function readViewMap(map: LoroMap): View {
       }
     }
     const rowHeightValue = map.get("rowHeight");
+    const groupByFieldId = map.get("groupByFieldId");
+    const groupByFieldIds = map.get("groupByFieldIds");
+    const columnColors = map.get("columnColors");
+    const collapsedGroupIds = map.get("collapsedGroupIds");
+    const conditionalColors = map.get("conditionalColors");
     return {
       id,
       name,
@@ -484,6 +513,19 @@ export function readViewMap(map: LoroMap): View {
         ...(rowHeightValue === undefined || rowHeightValue === null
           ? {}
           : { rowHeight: Number(rowHeightValue) }),
+        ...(groupByFieldId === undefined ? {} : { groupByFieldId: groupByFieldId as string | null }),
+        ...(Array.isArray(groupByFieldIds)
+          ? { groupByFieldIds: groupByFieldIds as string[] }
+          : {}),
+        ...(columnColors && typeof columnColors === "object" && !Array.isArray(columnColors)
+          ? { columnColors: columnColors as Record<string, string> }
+          : {}),
+        ...(Array.isArray(collapsedGroupIds)
+          ? { collapsedGroupIds: collapsedGroupIds as string[] }
+          : {}),
+        ...(Array.isArray(conditionalColors)
+          ? { conditionalColors: conditionalColors as ConditionalColorRule[] }
+          : {}),
       },
     };
   }
@@ -569,6 +611,8 @@ export function writePageMap(map: LoroMap, page: Page): void {
   map.set("type", "page");
   map.set("v", 1);
   map.set("background", page.props.background);
+  if (page.props.notes !== undefined) map.set("notes", page.props.notes);
+  else map.delete("notes");
   const blocks = map.ensureMergeableMovableList("blocks");
   clearMovableList(blocks);
   for (const child of page.children) {
@@ -609,6 +653,15 @@ export function writeCanvasBlockMap(map: LoroMap, block: CanvasBlock): void {
   } else if (block.type === "image") {
     props.set("src", block.props.src);
     props.set("fit", block.props.fit);
+  } else if (block.type === "media") {
+    props.set("src", block.props.src);
+    props.set("mediaKind", block.props.mediaKind);
+    props.set("fit", block.props.fit);
+    props.set("loop", block.props.loop);
+    props.set("autoplay", block.props.autoplay);
+    props.set("muted", block.props.muted);
+    props.set("controls", block.props.controls);
+    props.set("poster", block.props.poster ?? "");
   } else {
     props.set("naturalWidth", block.props.naturalWidth);
     props.set("naturalHeight", block.props.naturalHeight);
@@ -702,6 +755,27 @@ export function readCanvasMap(map: LoroMap): CanvasBlock {
     } satisfies CanvasImageBlock;
   }
 
+  if (type === "media") {
+    return {
+      id,
+      type: "media",
+      v: 1,
+      transform,
+      style,
+      props: {
+        src: String(props?.get("src") ?? ""),
+        mediaKind: props?.get("mediaKind") === "audio" ? "audio" : "video",
+        fit: props?.get("fit") === "cover" ? "cover" : "contain",
+        loop: props?.get("loop") === true,
+        autoplay: props?.get("autoplay") === true,
+        muted: props?.get("muted") !== false,
+        controls: props?.get("controls") !== false,
+        poster: String(props?.get("poster") ?? ""),
+      },
+      children: [],
+    } satisfies CanvasMediaBlock;
+  }
+
   const children = map.get("children") as LoroMovableList | undefined;
   return {
     id,
@@ -719,11 +793,15 @@ export function readCanvasMap(map: LoroMap): CanvasBlock {
 
 export function readSlideMap(map: LoroMap): Page {
   const blocks = map.get("blocks") as LoroMovableList;
+  const notes = map.get("notes");
   return {
     id: String(map.get("id")),
     type: "page",
     v: 1,
-    props: { background: String(map.get("background")) },
+    props: {
+      background: String(map.get("background")),
+      ...(typeof notes === "string" ? { notes } : {}),
+    },
     children: (blocks?.toArray() as LoroMap[]).map(readCanvasMap),
   };
 }

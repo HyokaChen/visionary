@@ -99,7 +99,8 @@ public sealed class SeedImportTests
         Path.Combine(
             ServerPaths.FindServerProjectDirectory(AppContext.BaseDirectory),
             "Seeds",
-            $"{kind}.loro");
+            $"{kind}.loro"
+        );
 }
 
 public sealed class DocumentServiceTests
@@ -109,13 +110,21 @@ public sealed class DocumentServiceTests
     {
         await using var database = new TemporaryDatabase();
         var factory = new TestDbContextFactory(await database.CreateOptionsAsync());
-        var seeds = new SeedCatalog(new ServerOptions(database.DatabasePath, database.SeedDirectory));
+        var seeds = new SeedCatalog(
+            new ServerOptions(database.DatabasePath, database.SeedDirectory)
+        );
         var store = new DocumentStore(factory);
         var times = new ManualTimeProvider(
             DateTimeOffset.Parse("2026-11-01T10:00:00Z"),
             DateTimeOffset.Parse("2026-11-01T10:01:00Z"),
-            DateTimeOffset.Parse("2026-11-01T10:02:00Z"));
-        var service = new DocumentService(store, seeds, times, NullLogger<DocumentService>.Instance);
+            DateTimeOffset.Parse("2026-11-01T10:02:00Z")
+        );
+        var service = new DocumentService(
+            store,
+            seeds,
+            times,
+            NullLogger<DocumentService>.Instance
+        );
 
         var document = await service.CreateAsync("document", "My document", CancellationToken.None);
         var data = await service.CreateAsync("database", "My database", CancellationToken.None);
@@ -128,7 +137,8 @@ public sealed class DocumentServiceTests
         var list = await store.ListAsync(CancellationToken.None);
         Assert.Equal(
             new[] { presentation.Id, data.Id, document.Id },
-            list.Select(item => item.Id).ToArray());
+            list.Select(item => item.Id).ToArray()
+        );
 
         foreach (var item in new[] { document, data, presentation })
         {
@@ -149,20 +159,26 @@ public sealed class DocumentServiceTests
     {
         await using var database = new TemporaryDatabase();
         var factory = new TestDbContextFactory(await database.CreateOptionsAsync());
-        var seeds = new SeedCatalog(new ServerOptions(database.DatabasePath, database.SeedDirectory));
+        var seeds = new SeedCatalog(
+            new ServerOptions(database.DatabasePath, database.SeedDirectory)
+        );
         var store = new DocumentStore(factory);
         var times = new ManualTimeProvider(
             DateTimeOffset.Parse("2026-11-01T08:00:00Z"),
-            DateTimeOffset.Parse("2026-11-01T09:00:00Z"));
-        var service = new DocumentService(store, seeds, times, NullLogger<DocumentService>.Instance);
+            DateTimeOffset.Parse("2026-11-01T09:00:00Z")
+        );
+        var service = new DocumentService(
+            store,
+            seeds,
+            times,
+            NullLogger<DocumentService>.Instance
+        );
 
         var older = await service.CreateAsync("document", "Older", CancellationToken.None);
         var newer = await service.CreateAsync("document", "Newer", CancellationToken.None);
 
         var list = await store.ListAsync(CancellationToken.None);
-        Assert.Equal(
-            new[] { newer.Id, older.Id },
-            list.Select(item => item.Id).ToArray());
+        Assert.Equal(new[] { newer.Id, older.Id }, list.Select(item => item.Id).ToArray());
     }
 
     [Fact]
@@ -170,22 +186,33 @@ public sealed class DocumentServiceTests
     {
         await using var database = new TemporaryDatabase();
         var factory = new TestDbContextFactory(await database.CreateOptionsAsync());
-        var seeds = new SeedCatalog(new ServerOptions(database.DatabasePath, database.SeedDirectory));
+        var seeds = new SeedCatalog(
+            new ServerOptions(database.DatabasePath, database.SeedDirectory)
+        );
         var store = new DocumentStore(factory);
         var service = new DocumentService(
             store,
             seeds,
             TimeProvider.System,
-            NullLogger<DocumentService>.Instance);
-        var created = await service.CreateAsync("presentation", "Concurrent", CancellationToken.None);
+            NullLogger<DocumentService>.Instance
+        );
+        var created = await service.CreateAsync(
+            "presentation",
+            "Concurrent",
+            CancellationToken.None
+        );
 
         await using var registry = new DocumentRoomRegistry(
             store,
             TimeProvider.System,
-            NullLoggerFactory.Instance);
+            NullLoggerFactory.Instance
+        );
 
         var rooms = await Task.WhenAll(
-            Enumerable.Range(0, 24).Select(_ => registry.GetAsync(created.Id, CancellationToken.None)));
+            Enumerable
+                .Range(0, 24)
+                .Select(_ => registry.GetAsync(created.Id, CancellationToken.None))
+        );
 
         Assert.All(rooms, room => Assert.Same(rooms[0], room));
         Assert.Equal(created.Id, rooms[0].DocumentId);
@@ -197,8 +224,9 @@ internal sealed class TestDbContextFactory(DbContextOptions<VisionaryDbContext> 
 {
     public VisionaryDbContext CreateDbContext() => new(options);
 
-    public Task<VisionaryDbContext> CreateDbContextAsync(CancellationToken cancellationToken = default) =>
-        Task.FromResult(CreateDbContext());
+    public Task<VisionaryDbContext> CreateDbContextAsync(
+        CancellationToken cancellationToken = default
+    ) => Task.FromResult(CreateDbContext());
 }
 
 internal sealed class ManualTimeProvider(params DateTimeOffset[] values) : TimeProvider
@@ -217,13 +245,13 @@ internal sealed class TemporaryDatabase : IAsyncDisposable
     private readonly string _root = Path.Combine(
         Path.GetTempPath(),
         "visionary-server-tests",
-        Guid.NewGuid().ToString("N"));
+        Guid.NewGuid().ToString("N")
+    );
 
     public string DatabasePath => Path.Combine(_root, "visionary.db");
 
-    public string SeedDirectory => Path.Combine(
-        ServerPaths.FindServerProjectDirectory(AppContext.BaseDirectory),
-        "Seeds");
+    public string SeedDirectory =>
+        Path.Combine(ServerPaths.FindServerProjectDirectory(AppContext.BaseDirectory), "Seeds");
 
     public async Task<DbContextOptions<VisionaryDbContext>> CreateOptionsAsync()
     {
@@ -243,9 +271,7 @@ internal sealed class TemporaryDatabase : IAsyncDisposable
         {
             Directory.Delete(_root, recursive: true);
         }
-        catch (IOException)
-        {
-        }
+        catch (IOException) { }
 
         return ValueTask.CompletedTask;
     }

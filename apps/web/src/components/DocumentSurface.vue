@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch, type Component } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import {
   AlignCenter,
@@ -9,6 +9,7 @@ import {
   ArrowUp,
   Bold,
   Check,
+  ChevronDown,
   ClipboardPaste,
   Code,
   Copy,
@@ -31,6 +32,7 @@ import {
   Plus,
   Quote,
   Redo2,
+  RemoveFormatting,
   Scissors,
   Strikethrough,
   Table2,
@@ -47,7 +49,26 @@ import { createPixiStage, type PixiStage } from "@/editor/pixi";
 import {
   DocumentEditor,
   type DocumentUiState,
+  type SlashOptionId,
 } from "@/editor/DocumentEditor";
+import PromptDialog from "./PromptDialog.vue";
+import {
+  BLOCK_HANDLE_COMMANDS,
+  BLOCK_MORE_COMMANDS,
+  BLOCK_TOOLBAR_COMMANDS,
+  SLASH_COMMAND_IDS,
+  TEXT_COLOR_OPTIONS,
+  TEXT_MORE_COMMANDS,
+  TEXT_ALIGN_COMMANDS,
+  TEXT_TOOLBAR_COMMANDS,
+  TURN_INTO_OPTIONS,
+  canTurnIntoSelection,
+  createDocumentRegistry,
+  documentCommand,
+  type DocumentCommandContext,
+  type TurnIntoOption,
+} from "@/interaction/documentCommands";
+import { normalizeLinkUrl } from "@/interaction/documentLink";
 
 const props = defineProps<{
   doc: LoroDoc;
@@ -57,8 +78,12 @@ const props = defineProps<{
 const emit = defineEmits<{ "document-state": [DocumentUiState] }>();
 
 const host = useTemplateRef<HTMLDivElement>("host");
+const typeMenuRef = useTemplateRef<HTMLDivElement>("typeMenuRef");
+const toolbarPopoverRef = useTemplateRef<HTMLDivElement>("toolbarPopoverRef");
+const blockMenuRef = useTemplateRef<HTMLDivElement>("blockMenuRef");
+const colorPaletteRef = useTemplateRef<HTMLDivElement>("colorPaletteRef");
 const contextMenuRef = useTemplateRef<HTMLDivElement>("contextMenuRef");
-let contextReturnFocus: HTMLElement | null = null;
+
 const state = reactive<DocumentUiState>({
   title: "Untitled",
   blockType: "none",
@@ -85,19 +110,27 @@ const state = reactive<DocumentUiState>({
   align: "left",
   indent: 0,
   composing: false,
+  editing: false,
   activeBlockOrder: null,
   blockRange: null,
   selectionDirection: "none",
   scrollPercent: 0,
 });
-watch(
-  () => state.selectionKind,
-  (kind) => {
-    if (kind === "blocks") paletteOpen.value = false;
-  },
-);
+
 let stage: PixiStage | null = null;
 let editor: DocumentEditor | null = null;
+const registry = createDocumentRegistry();
+
+const paletteOpen = ref(false);
+const typeMenuOpen = ref(false);
+const toolbarMenu = ref<"text" | "block" | "insert" | "document" | null>(null);
+const contextConvertOpen = ref(false);
+const linkOpen = ref(false);
+const linkValue = ref("");
+const linkAnchor = ref<{ x: number; y: number } | undefined>(undefined);
+let focusGeneration = 0;
+let noticeTimer: number | null = null;
+const notice = ref<string | null>(null);
 
 onMounted(async () => {
   if (!host.value) return;
@@ -115,26 +148,15 @@ onMounted(async () => {
         blockId ? { kind: "flow", blockId } : { kind: "title" },
       );
     },
+    () => openLinkDialog(),
   );
-  window.addEventListener("keydown", closeContextOnEscape);
+  window.addEventListener("keydown", handleGlobalKeydown);
+  window.addEventListener("pointerdown", handleGlobalPointerDown, true);
 });
 
-function closeContextOnEscape(event: KeyboardEvent) {
-  if (event.key !== "Escape") return;
-  if (state.contextMenu) {
-    event.preventDefault();
-    closeContextMenu();
-    return;
-  }
-  if (toolbarMenu.value || paletteOpen.value) {
-    event.preventDefault();
-    toolbarMenu.value = null;
-    paletteOpen.value = false;
-  }
-}
-
 onBeforeUnmount(() => {
-  window.removeEventListener("keydown", closeContextOnEscape);
+  window.removeEventListener("keydown", handleGlobalKeydown);
+  window.removeEventListener("pointerdown", handleGlobalPointerDown, true);
   if (noticeTimer) window.clearTimeout(noticeTimer);
   editor?.destroy();
   stage?.destroy();
@@ -142,135 +164,126 @@ onBeforeUnmount(() => {
   stage = null;
 });
 
-function applyType(event: Event) {
-  const value = (event.target as HTMLSelectElement).value;
-  editor?.convertActiveTo(value);
-  editor?.refocus();
+watch(
+  () => state.selectionKind,
+  (kind) => {
+    if (kind === "none") {
+      typeMenuOpen.value = false;
+      toolbarMenu.value = null;
+      paletteOpen.value = false;
+    }
+    if (kind === "blocks" && toolbarMenu.value === "text") toolbarMenu.value = null;
+    if (kind === "text" && toolbarMenu.value === "block") toolbarMenu.value = null;
+    if (kind !== "text") paletteOpen.value = false;
+  },
+);
+
+watch(typeMenuOpen, async (open) => {
+  if (!open) return;
+  await nextTick();
+  if (state.contextMenu || state.blockMenu || state.slash) return;
+  focusFirst(typeMenuRef.value);
+});
+
+watch(toolbarMenu, async (menu) => {
+  if (!menu) return;
+  await nextTick();
+  focusFirst(toolbarPopoverRef.value);
+});
+
+watch(paletteOpen, async (open) => {
+  if (!open) return;
+  await nextTick();
+  focusFirst(colorPaletteRef.value);
+});
+
+watch(
+  () => state.contextMenu,
+  async (menu) => {
+    if (!menu) return;
+    cancelScheduledFocus();
+    typeMenuOpen.value = false;
+    toolbarMenu.value = null;
+    paletteOpen.value = false;
+    contextConvertOpen.value = false;
+    await nextTick();
+    if (state.contextMenu) focusContextMenuItem(0);
+  },
+);
+
+watch(
+  () => state.blockMenu,
+  async (menu) => {
+    if (!menu) return;
+    cancelScheduledFocus();
+    typeMenuOpen.value = false;
+    toolbarMenu.value = null;
+    paletteOpen.value = false;
+    contextConvertOpen.value = false;
+    await nextTick();
+    if (state.blockMenu) focusFirst(blockMenuRef.value);
+  },
+);
+
+watch(
+  () => state.slash,
+  (menu) => {
+    if (!menu) return;
+    typeMenuOpen.value = false;
+    toolbarMenu.value = null;
+    paletteOpen.value = false;
+  },
+);
+
+const turnIntoIcons: Record<string, Component> = {
+  paragraph: Type,
+  heading1: Heading1,
+  heading2: Heading2,
+  heading3: Heading3,
+  bulleted: List,
+  numbered: ListOrdered,
+  todo: ListChecks,
+  quote: Quote,
+  code: Code,
+};
+
+const commandIcons: Record<string, Component> = {
+  "document.text.mark.bold": Bold,
+  "document.text.mark.italic": Italic,
+  "document.text.mark.underline": Underline,
+  "document.text.mark.strike": Strikethrough,
+  "document.text.mark.code": Code,
+  "document.text.link": Link2,
+  "document.text.clearFormatting": RemoveFormatting,
+  "document.text.align.left": AlignLeft,
+  "document.text.align.center": AlignCenter,
+  "document.text.align.right": AlignRight,
+  "document.clipboard.copy": Copy,
+  "document.clipboard.cut": Scissors,
+  "document.clipboard.paste": ClipboardPaste,
+  "document.selection.delete": Trash2,
+  "document.block.duplicate": CopyPlus,
+  "document.block.edit": Pencil,
+  "document.block.indent": IndentIncrease,
+  "document.block.outdent": IndentDecrease,
+  "document.block.moveUp": ArrowUp,
+  "document.block.moveDown": ArrowDown,
+  "document.block.copyLink": Link2,
+  "document.block.clearSelection": X,
+  "document.selection.selectAll": MousePointer2,
+  "document.selection.selectTitle": Type,
+};
+
+function commandIcon(id: string): Component {
+  return commandIcons[id] ?? Type;
 }
 
-function command(action: () => void) {
-  action();
-  editor?.refocus();
+function turnIntoIcon(type: TurnIntoOption["type"]): Component {
+  return turnIntoIcons[type] ?? Type;
 }
 
-function chooseSlash(index: number) {
-  editor?.chooseSlash(index);
-}
-
-function hoverSlash(index: number) {
-  editor?.setSlashIndex(index);
-}
-
-const paletteOpen = ref(false);
-const toolbarMenu = ref<"insert" | "idle" | "text" | "block" | null>(null);
-const contextConvertOpen = ref(false);
-const textColors = [
-  { value: "#0a1d08", label: "Forest ink" },
-  { value: "#6b7860", label: "Sage gray" },
-  { value: "#2b6b5e", label: "Deep teal" },
-  { value: "#4a6d47", label: "Sage leaf" },
-  { value: "#991e4b", label: "Crimson" },
-  { value: "#80581c", label: "Amber" },
-  { value: "#c27c93", label: "Rose clay" },
-];
-
-function applyTextColor(color: string) {
-  editor?.setTextColor(color);
-  paletteOpen.value = false;
-}
-
-function toggleToolbarMenu(menu: "insert" | "idle" | "text" | "block") {
-  paletteOpen.value = false;
-  toolbarMenu.value = toolbarMenu.value === menu ? null : menu;
-}
-
-function toolbarAction(action: () => void) {
-  toolbarMenu.value = null;
-  paletteOpen.value = false;
-  action();
-}
-
-function addLink() {
-  const url = window.prompt("Link URL (leave empty to remove)", "https://");
-  if (url === null) return;
-  editor?.setLink(url.trim() || null);
-}
-
-const notice = ref<string | null>(null);
-let noticeTimer: number | null = null;
-
-function plural(count: number, singular: string) {
-  return count === 1 ? singular : `${singular}s`;
-}
-
-function notify(message: string) {
-  notice.value = message;
-  if (noticeTimer) window.clearTimeout(noticeTimer);
-  noticeTimer = window.setTimeout(() => {
-    notice.value = null;
-    noticeTimer = null;
-  }, 1700);
-}
-
-async function copySelectionAction() {
-  const text = await editor?.copySelection();
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-    notify("Copied selection");
-  } catch {
-    notify("Clipboard unavailable");
-  }
-}
-
-async function cutSelectionAction() {
-  const text = await editor?.copySelection();
-  if (!text) return;
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    notify("Clipboard unavailable");
-    return;
-  }
-  await editor?.cutSelection();
-  notify("Cut selection");
-}
-
-async function pasteSelectionAction() {
-  try {
-    const text = await navigator.clipboard.readText();
-    if (text) editor?.pasteText(text);
-  } catch {
-    notify("Clipboard read unavailable");
-  }
-}
-
-function duplicateSelectionAction() {
-  editor?.duplicateBlockSelection();
-  notify("Duplicated selection");
-}
-
-function deleteSelectionAction() {
-  if (state.selectionKind === "blocks") editor?.deleteBlockSelection();
-  else editor?.deleteTextSelection();
-  notify("Deleted selection");
-}
-
-function editBlockSelectionAction() {
-  editor?.editBlockSelection();
-}
-
-function clearBlockSelectionAction() {
-  editor?.clearBlockSelection();
-}
-
-function alignSelection(align: "left" | "center" | "right") {
-  editor?.setSelectionAlign(align);
-}
-
-
-function slashIcon(id: string) {
-  const icons: Record<string, typeof Type> = {
+function slashIcon(id: SlashOptionId): Component {
+  const icons: Record<string, Component> = {
     paragraph: Type,
     heading1: Heading1,
     heading2: Heading2,
@@ -286,24 +299,491 @@ function slashIcon(id: string) {
   return icons[id] ?? Type;
 }
 
-const turnInto = [
-  { type: "paragraph", label: "Text", icon: Type },
-  { type: "heading1", label: "Heading 1", icon: Heading1 },
-  { type: "heading2", label: "Heading 2", icon: Heading2 },
-  { type: "heading3", label: "Heading 3", icon: Heading3 },
-  { type: "bulleted", label: "Bulleted list", icon: List },
-  { type: "numbered", label: "Numbered list", icon: ListOrdered },
-  { type: "todo", label: "To-do", icon: ListChecks },
-  { type: "quote", label: "Quote", icon: Quote },
-  { type: "code", label: "Code", icon: Code },
-] as const;
+const currentBlockOption = computed(
+  () => TURN_INTO_OPTIONS.find((option) => option.type === state.blockType) ?? null,
+);
+const ALIGN_OPTIONS = ["left", "center", "right"] as const;
+const blockTypeLabel = computed(() => currentBlockOption.value?.label ?? "Mixed");
+const canTurnInto = computed(() => canTurnIntoSelection(state));
+
+const contextBlockId = computed(
+  () => state.activeBlockId ?? state.selectedBlockIds[state.selectedBlockIds.length - 1] ?? null,
+);
+
+interface MenuItem {
+  id: string;
+  title: string;
+  icon: Component;
+  disabled: boolean;
+  reason: string | null;
+}
+
+function resolveTarget(mode: "selection" | "single-block", explicit: string | null): string | null {
+  if (explicit !== null) return explicit;
+  if (mode === "single-block") return state.blockMenu?.blockId ?? state.activeBlockId ?? null;
+  return contextBlockId.value ?? state.activeBlockId ?? state.selectedBlockIds[state.selectedBlockIds.length - 1] ?? null;
+}
+
+function buildCommandContext(
+  mode: "selection" | "single-block",
+  blockId: string | null,
+): DocumentCommandContext | null {
+  if (!editor) return null;
+  return {
+    editor,
+    state,
+    targetBlockId: resolveTarget(mode, blockId),
+    targetMode: mode,
+    notify,
+    openLinkDialog,
+    copyBlockLink,
+  };
+}
+
+function commandEnabled(
+  id: string,
+  mode: "selection" | "single-block" = "selection",
+  blockId: string | null = null,
+): boolean {
+  const definition = documentCommand(id);
+  const context = buildCommandContext(mode, blockId);
+  if (!definition || !context) return false;
+  if (definition.when && !definition.when(context)) return false;
+  return !definition.enabledReason?.(context);
+}
+
+function commandReason(
+  id: string,
+  mode: "selection" | "single-block" = "selection",
+  blockId: string | null = null,
+): string | null {
+  const definition = documentCommand(id);
+  const context = buildCommandContext(mode, blockId);
+  if (!definition || !context) return "Unavailable";
+  const reason = definition.enabledReason?.(context);
+  if (reason) return reason;
+  if (definition.when && !definition.when(context)) return "Unavailable for this selection";
+  return null;
+}
+
+function commandTitle(id: string): string {
+  return documentCommand(id)?.title ?? id;
+}
+
+function commandHint(id: string): string {
+  const command = documentCommand(id);
+  if (!command) return id;
+  return command.shortcut ? `${command.title} (${command.shortcut})` : command.title;
+}
+
+function menuItems(
+  ids: readonly string[],
+  mode: "selection" | "single-block" = "selection",
+  blockId: string | null = null,
+): MenuItem[] {
+  const items: MenuItem[] = [];
+  for (const id of ids) {
+    const definition = documentCommand(id);
+    if (!definition) continue;
+    items.push({
+      id,
+      title: definition.title,
+      icon: commandIcon(id),
+      disabled: !commandEnabled(id, mode, blockId),
+      reason: commandReason(id, mode, blockId),
+    });
+  }
+  return items;
+}
+
+const textMoreItems = computed(() => menuItems(TEXT_MORE_COMMANDS));
+const blockMoreItems = computed(() => menuItems(BLOCK_MORE_COMMANDS));
+const blockHandleItems = computed(() =>
+  menuItems(BLOCK_HANDLE_COMMANDS, "single-block", state.blockMenu?.blockId ?? null),
+);
+
+const documentMoreItems = computed(() => menuItems([
+  "document.selection.selectAll",
+  "document.selection.selectTitle",
+]));
+
+const QUICK_BLOCK_TYPES = ["bulleted", "numbered", "todo"] as const;
+const QUICK_BLOCK_LABELS: Record<(typeof QUICK_BLOCK_TYPES)[number], string> = {
+  bulleted: "Bulleted list",
+  numbered: "Numbered list",
+  todo: "To-do list",
+};
+const richMoreMenu = computed(() => state.selectionKind === "text" ? "text" : "document");
+const richMoreItems = computed(() => state.selectionKind === "text" ? textMoreItems.value : documentMoreItems.value);
+
+function isCommandActive(id: string): boolean {
+  if (id === "document.text.mark.bold") return Boolean(state.marks.bold);
+  if (id === "document.text.mark.italic") return Boolean(state.marks.italic);
+  if (id === "document.text.mark.underline") return Boolean(state.marks.underline);
+  if (id === "document.text.mark.strike") return Boolean(state.marks.strike);
+  if (id === "document.text.mark.code") return Boolean(state.marks.code);
+  if (id === "document.text.link") return Boolean(state.marks.link);
+  if (id.startsWith("document.text.align.")) return state.align === id.slice("document.text.align.".length);
+  return false;
+}
+
+function isToggleCommand(id: string): boolean {
+  return id.startsWith("document.text.mark.") || id === "document.text.link" || id.startsWith("document.text.align.");
+}
+
+function plural(count: number, singular: string): string {
+  return count === 1 ? singular : `${singular}s`;
+}
+
+function notify(message: string): void {
+  notice.value = message;
+  if (noticeTimer) window.clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => {
+    notice.value = null;
+    noticeTimer = null;
+  }, 1700);
+}
+
+function resolveElement(value: unknown): HTMLElement | null {
+  if (value instanceof HTMLElement) return value;
+  if (value && typeof value === "object" && "$el" in value) {
+    const element = (value as { $el?: unknown }).$el;
+    return element instanceof HTMLElement ? element : null;
+  }
+  return null;
+}
+
+function focusFirst(root: unknown): void {
+  resolveElement(root)
+    ?.querySelector<HTMLElement>("button:not(:disabled)")
+    ?.focus({ preventScroll: true });
+}
+
+function restoreEditorFocus(): void {
+  if (linkOpen.value || !editor) return;
+  if (editor.hasTextSelection() || editor.activeText) editor.refocus();
+  else editor.focusSurface();
+}
+
+function cancelScheduledFocus(): void {
+  focusGeneration += 1;
+}
+
+function scheduleEditorFocus(): void {
+  const generation = ++focusGeneration;
+  void nextTick(() => {
+    if (generation === focusGeneration && !linkOpen.value) restoreEditorFocus();
+  });
+}
+
+async function runCommand(
+  id: string,
+  mode: "selection" | "single-block" = "selection",
+  blockId: string | null = null,
+): Promise<boolean> {
+  if (!editor) return false;
+  const context = buildCommandContext(mode, blockId);
+  if (!context) return false;
+  let ok = false;
+  try {
+    ok = await registry.run(id, context);
+  } catch {
+    notify("Action failed");
+    restoreEditorFocus();
+    return false;
+  }
+  if (!ok) return false;
+  if (id === "document.text.link") return true;
+  await nextTick();
+  restoreEditorFocus();
+  return true;
+}
+
+function closeAllOverlays(restoreFocus = false): void {
+  typeMenuOpen.value = false;
+  toolbarMenu.value = null;
+  paletteOpen.value = false;
+  contextConvertOpen.value = false;
+  if (editor) {
+    editor.closeContextMenu();
+    editor.closeBlockMenu();
+    editor.closeSlash();
+  }
+  if (restoreFocus) scheduleEditorFocus();
+}
+
+function toggleTypeMenu(): void {
+  if (!canTurnInto.value) return;
+  if (typeMenuOpen.value) {
+    closeTypeMenu();
+    return;
+  }
+  closeAllOverlays(false);
+  cancelScheduledFocus();
+  typeMenuOpen.value = true;
+}
+
+function closeTypeMenu(restoreFocus = true): void {
+  if (!typeMenuOpen.value) return;
+  typeMenuOpen.value = false;
+  if (restoreFocus) scheduleEditorFocus();
+}
+
+function chooseBlockType(type: TurnIntoOption["type"]): void {
+  closeTypeMenu(false);
+  void runCommand(`document.block.turnInto.${type}`);
+}
+
+function toggleToolbarMenu(menu: "text" | "block" | "insert" | "document"): void {
+  if (toolbarMenu.value === menu) {
+    closeToolbarMenu();
+    return;
+  }
+  closeAllOverlays(false);
+  cancelScheduledFocus();
+  toolbarMenu.value = menu;
+}
+
+function closeToolbarMenu(restoreFocus = true): void {
+  if (!toolbarMenu.value && !paletteOpen.value) return;
+  toolbarMenu.value = null;
+  paletteOpen.value = false;
+  if (restoreFocus) scheduleEditorFocus();
+}
+
+function runToolbarCommand(id: string): void {
+  toolbarMenu.value = null;
+  paletteOpen.value = false;
+  void runCommand(id);
+}
+
+function toolbarLabel(): string {
+  if (toolbarMenu.value === "insert") return "Insert block";
+  if (toolbarMenu.value === "document") return "Document actions";
+  return toolbarMenu.value === "text" ? "Text actions" : "Block actions";
+}
+
+function insertBlock(type: TurnIntoOption["type"] | "divider" | "database"): void {
+  toolbarMenu.value = null;
+  editor?.insertBlock(type);
+  void nextTick(() => restoreEditorFocus());
+}
+
+function togglePalette(): void {
+  typeMenuOpen.value = false;
+  toolbarMenu.value = null;
+  cancelScheduledFocus();
+  paletteOpen.value = !paletteOpen.value;
+}
+
+function applyTextColor(commandId: string): void {
+  paletteOpen.value = false;
+  void runCommand(commandId);
+}
+
+function closeContextMenu(restoreFocus = true): void {
+  contextConvertOpen.value = false;
+  editor?.closeContextMenu();
+  if (restoreFocus) scheduleEditorFocus();
+}
+
+function contextMenuItems(root = contextMenuRef.value): HTMLButtonElement[] {
+  if (!root) return [];
+  return Array.from(root.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+}
+
+function focusContextMenuItem(index: number): void {
+  const items = contextMenuItems();
+  if (items.length === 0) return;
+  const clamped = Math.max(0, Math.min(index, items.length - 1));
+  items[clamped]?.focus({ preventScroll: true });
+}
+
+async function handleContextMenuKeydown(event: KeyboardEvent): Promise<void> {
+  if (event.isComposing) return;
+  const root = contextMenuRef.value;
+  if (!root) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    if (contextConvertOpen.value) {
+      contextConvertOpen.value = false;
+      await nextTick();
+      root.querySelector<HTMLElement>("[data-context-turn-into]")?.focus({ preventScroll: true });
+      return;
+    }
+    closeContextMenu();
+    return;
+  }
+  if (event.key === "Tab") {
+    closeContextMenu(false);
+    scheduleEditorFocus();
+    return;
+  }
+  const active = document.activeElement;
+  const submenu = root.querySelector<HTMLElement>(".context-convert");
+  if (
+    event.key === "ArrowRight" &&
+    active instanceof HTMLElement &&
+    active.hasAttribute("data-context-turn-into") &&
+    !contextConvertOpen.value
+  ) {
+    event.preventDefault();
+    contextConvertOpen.value = true;
+    await nextTick();
+    root.querySelector<HTMLButtonElement>(".context-convert button:not(:disabled)")?.focus({ preventScroll: true });
+    return;
+  }
+  if (
+    event.key === "ArrowLeft" &&
+    contextConvertOpen.value &&
+    active instanceof HTMLElement &&
+    (active.hasAttribute("data-context-turn-into") || (submenu?.contains(active) ?? false))
+  ) {
+    event.preventDefault();
+    contextConvertOpen.value = false;
+    await nextTick();
+    root.querySelector<HTMLElement>("[data-context-turn-into]")?.focus({ preventScroll: true });
+  }
+}
+
+function contextCommand(id: string): void {
+  const target = contextBlockId.value;
+  closeContextMenu(false);
+  void runCommand(id, "selection", target);
+}
+
+function runBlockMenuCommand(id: string): void {
+  const blockId = state.blockMenu?.blockId ?? null;
+  editor?.closeBlockMenu();
+  void runCommand(id, "single-block", blockId);
+}
+
+function closeBlockMenuAndRestore(): void {
+  editor?.closeBlockMenu();
+  scheduleEditorFocus();
+}
+
+async function copyBlockLink(blockId: string): Promise<void> {
+  const url = new URL(window.location.href);
+  url.hash = blockId;
+  try {
+    await navigator.clipboard.writeText(url.toString());
+    notify("Block link copied");
+  } catch {
+    notify("Clipboard unavailable");
+  }
+}
+
+function chooseSlashOption(id: SlashOptionId): void {
+  void runCommand(SLASH_COMMAND_IDS[id]);
+}
+
+function hoverSlash(index: number): void {
+  editor?.setSlashIndex(index);
+}
+
+function openLinkDialog(): void {
+  if (!editor || !editor.hasTextSelection()) {
+    notify("Select text to add a link");
+    return;
+  }
+  editor.commitCompositionAndInput();
+  closeAllOverlays(false);
+  const box = state.selection;
+  const rect = host.value?.getBoundingClientRect();
+  linkAnchor.value =
+    box && rect
+      ? { x: rect.left + box.x, y: rect.top + box.y + box.height + 8 }
+      : undefined;
+  linkValue.value = state.marks.link ?? "https://";
+  focusGeneration += 1;
+  linkOpen.value = true;
+}
+
+async function applyLink(raw: string): Promise<void> {
+  const result = normalizeLinkUrl(raw);
+  if (!result.valid) {
+    notify(result.reason);
+    await nextTick();
+    linkValue.value = raw;
+    linkOpen.value = true;
+    return;
+  }
+  if (!editor?.hasTextSelection()) {
+    notify("Selection changed");
+    scheduleEditorFocus();
+    return;
+  }
+  try {
+    editor.setLink(result.url);
+  } catch {
+    notify("Link could not be applied");
+  }
+  scheduleEditorFocus();
+}
+
+function cancelLink(): void {
+  linkValue.value = "";
+  scheduleEditorFocus();
+}
+
+function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || event.isComposing) return;
+  if (linkOpen.value || document.querySelector("dialog[open]")) return;
+  if (state.contextMenu) {
+    event.preventDefault();
+    if (contextConvertOpen.value) {
+      contextConvertOpen.value = false;
+      void nextTick(() =>
+        contextMenuRef.value?.querySelector<HTMLElement>("[data-context-turn-into]")?.focus({ preventScroll: true }),
+      );
+      return;
+    }
+    closeContextMenu();
+    return;
+  }
+  if (typeMenuOpen.value) {
+    event.preventDefault();
+    closeTypeMenu();
+    return;
+  }
+  if (toolbarMenu.value) {
+    event.preventDefault();
+    closeToolbarMenu();
+    return;
+  }
+  if (paletteOpen.value) {
+    event.preventDefault();
+    paletteOpen.value = false;
+    scheduleEditorFocus();
+    return;
+  }
+  if (state.blockMenu) {
+    event.preventDefault();
+    editor?.closeBlockMenu();
+    scheduleEditorFocus();
+    return;
+  }
+  if (state.slash) {
+    event.preventDefault();
+    editor?.closeSlash();
+  }
+}
+
+function handleGlobalPointerDown(event: PointerEvent): void {
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  if (paletteOpen.value && !target.closest(".color-control")) paletteOpen.value = false;
+  if (state.blockMenu && !target.closest(".block-menu")) editor?.closeBlockMenu();
+}
 
 const slashStyle = computed(() => {
   const menu = state.slash;
   if (!menu) return {};
   return {
     left: `${Math.max(12, Math.min(menu.x, window.innerWidth - 340))}px`,
-    top: `${Math.min(menu.y, window.innerHeight - 380)}px`,
+    top: `${Math.max(12, Math.min(menu.y, window.innerHeight - 380))}px`,
   };
 });
 
@@ -320,247 +800,221 @@ const contextMenuStyle = computed(() => {
   const menu = state.contextMenu;
   if (!menu) return {};
   const width = 244;
-  const height = state.selectionKind === "blocks" ? 430 : 330;
+  const height = state.selectionKind === "blocks" ? 470 : 360;
+  const available = Math.max(220, window.innerHeight - 24);
   return {
     left: `${Math.max(12, Math.min(menu.x, window.innerWidth - width - 12))}px`,
-    top: `${Math.max(12, Math.min(menu.y, window.innerHeight - height - 12))}px`,
+    top: `${Math.max(12, Math.min(menu.y, window.innerHeight - Math.min(height, available)))}px`,
   };
 });
-
-const contextBlockId = computed(
-  () => state.activeBlockId ?? state.selectedBlockIds[state.selectedBlockIds.length - 1] ?? null,
-);
-
-function closeContextMenu() {
-  const previous = contextReturnFocus;
-  contextReturnFocus = null;
-  contextConvertOpen.value = false;
-  editor?.closeContextMenu();
-  if (previous && previous !== document.body && document.contains(previous)) {
-    void nextTick(() => previous.focus({ preventScroll: true }));
-  }
-}
-
-function contextMenuItems(root = contextMenuRef.value): HTMLButtonElement[] {
-  if (!root) return [];
-  return Array.from(root.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")).filter(
-    (item) => item.offsetParent !== null,
-  );
-}
-
-function focusContextMenuItem(index: number): void {
-  const items = contextMenuItems();
-  if (items.length === 0) return;
-  const clamped = Math.max(0, Math.min(index, items.length - 1));
-  items[clamped]?.focus({ preventScroll: true });
-}
-
-async function handleContextMenuKeydown(event: KeyboardEvent): Promise<void> {
-  const root = contextMenuRef.value;
-  if (!root) return;
-  if (event.key === "Escape") {
-    event.preventDefault();
-    event.stopPropagation();
-    closeContextMenu();
-    return;
-  }
-  const items = contextMenuItems(root);
-  const active = document.activeElement;
-  const submenu = root.querySelector<HTMLElement>(".context-convert");
-  if (
-    event.key === "ArrowRight" &&
-    active instanceof HTMLElement &&
-    active.hasAttribute("data-context-turn-into") &&
-    !contextConvertOpen.value
-  ) {
-    event.preventDefault();
-    contextConvertOpen.value = true;
-    await nextTick();
-    root.querySelector<HTMLButtonElement>(".context-convert button")?.focus({ preventScroll: true });
-    return;
-  }
-  if (
-    event.key === "ArrowLeft" &&
-    contextConvertOpen.value &&
-    active instanceof HTMLElement &&
-    (active.hasAttribute("data-context-turn-into") || (submenu?.contains(active) ?? false))
-  ) {
-    event.preventDefault();
-    contextConvertOpen.value = false;
-    await nextTick();
-    root.querySelector<HTMLElement>("[data-context-turn-into]")?.focus({ preventScroll: true });
-    return;
-  }
-  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-    event.preventDefault();
-    const current = active instanceof HTMLElement ? items.indexOf(active as HTMLButtonElement) : -1;
-    const delta = event.key === "ArrowDown" ? 1 : -1;
-    const next = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
-    items[next]?.focus({ preventScroll: true });
-    return;
-  }
-  if (event.key === "Home" || event.key === "End") {
-    event.preventDefault();
-    const index = event.key === "Home" ? 0 : items.length - 1;
-    items[index]?.focus({ preventScroll: true });
-  }
-}
-
-watch(
-  () => state.contextMenu,
-  async (menu) => {
-    if (!menu) return;
-    contextReturnFocus =
-      document.activeElement instanceof HTMLElement && document.activeElement !== document.body
-        ? document.activeElement
-        : null;
-    contextConvertOpen.value = false;
-    await nextTick();
-    if (state.contextMenu) focusContextMenuItem(0);
-  },
-);
-
-function contextCommand(action: () => void) {
-  closeContextMenu();
-  action();
-}
-
-async function copyContextBlockLink() {
-  if (!contextBlockId.value) return;
-  const url = new URL(window.location.href);
-  url.hash = contextBlockId.value;
-  try {
-    await navigator.clipboard.writeText(url.toString());
-    notify("Block link copied");
-  } catch {
-    notify("Clipboard unavailable");
-  }
-}
 
 const selectionStyle = computed(() => ({
   left: "50%",
   top: "16px",
 }));
-
-const blockOptions = [
-  ["paragraph", "Paragraph"],
-  ["heading1", "Heading 1"],
-  ["heading2", "Heading 2"],
-  ["heading3", "Heading 3"],
-  ["bulleted", "Bulleted list"],
-  ["numbered", "Numbered list"],
-  ["todo", "To-do"],
-  ["quote", "Quote"],
-  ["code", "Code"],
-] as const;
 </script>
 
 <template>
   <div class="document-surface">
     <div ref="host" class="pixi-host" />
-    <div
-      v-if="!state.selection || state.contextMenu"
-      class="floating-toolbar"
-      role="toolbar"
-      aria-label="Document formatting"
-    >
-      <div class="toolbar-group">
-        <label class="select-shell">
-          <Type :size="14" :stroke-width="1.8" aria-hidden="true" />
-          <select
-            :value="state.blockType === 'none' || state.blockType === 'title' ? 'paragraph' : state.blockType"
-            aria-label="Block type"
-            @change="applyType"
-            @mousedown.stop
-          >
-            <option v-for="[value, label] in blockOptions" :key="value" :value="value">{{ label }}</option>
-          </select>
-        </label>
-        <button type="button" class="icon-button" aria-label="Insert block" title="Insert block" @mousedown.prevent @click.stop="toggleToolbarMenu('insert')">
-          <Plus :size="16" :stroke-width="1.8" />
-        </button>
-      </div>
-      <span class="divider" />
-      <div class="toolbar-group">
-        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @mousedown.prevent @click="command(() => editor?.undo())">
-          <Undo2 :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @mousedown.prevent @click="command(() => editor?.redo())">
-          <Redo2 :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="More document actions" title="More" @mousedown.prevent @click.stop="toggleToolbarMenu('idle')">
-          <MoreHorizontal :size="16" :stroke-width="1.8" />
-        </button>
-      </div>
-    </div>
+
     <AnimatePresence>
       <motion.div
-        v-if="state.selection && state.selectionKind !== 'blocks' && !state.contextMenu"
-        key="selection-toolbar"
-        class="selection-toolbar"
+        v-if="state.selectionKind !== 'blocks' && !state.contextMenu && !linkOpen"
+        key="rich-toolbar"
+        v-toolbar
+        class="selection-toolbar rich-toolbar"
         role="toolbar"
-        aria-label="Text selection formatting"
-        :style="selectionStyle"
+        aria-label="Rich text actions"
         :initial="{ opacity: 0, y: 6, scale: 0.96 }"
         :animate="{ opacity: 1, y: 0, scale: 1 }"
         :exit="{ opacity: 0, y: 4, scale: 0.97 }"
         :transition="springSnappy"
-        @mousedown.prevent
       >
-        <button type="button" class="icon-button" :class="{ active: state.marks.bold }" aria-label="Bold" title="Bold" @click="command(() => editor?.toggleMark('bold'))">
-          <Bold :size="15" :stroke-width="1.8" />
+        <button
+          type="button"
+          class="block-type-button"
+          :data-block-type="state.blockType"
+          :disabled="!canTurnInto"
+          :aria-expanded="typeMenuOpen"
+          aria-haspopup="menu"
+          :aria-label="`Turn into ${blockTypeLabel}`"
+          :title="canTurnInto ? 'Turn into' : 'Click a block to change its type'"
+          @click.stop="toggleTypeMenu"
+        >
+          <component :is="currentBlockOption ? turnIntoIcons[currentBlockOption.type] : Type" :size="15" :stroke-width="1.8" aria-hidden="true" />
+          <span>{{ state.blockType === "none" ? "Text" : blockTypeLabel }}</span>
+          <ChevronDown :size="12" :stroke-width="1.8" aria-hidden="true" />
         </button>
-        <button type="button" class="icon-button" :class="{ active: state.marks.italic }" aria-label="Italic" title="Italic" @click="command(() => editor?.toggleMark('italic'))">
-          <Italic :size="15" :stroke-width="1.8" />
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="Insert block"
+          title="Insert block"
+          aria-haspopup="menu"
+          :aria-expanded="toolbarMenu === 'insert'"
+          @click.stop="toggleToolbarMenu('insert')"
+        >
+          <Plus :size="16" :stroke-width="1.8" aria-hidden="true" />
         </button>
-        <button type="button" class="icon-button" :class="{ active: state.marks.underline }" aria-label="Underline" title="Underline" @click="command(() => editor?.toggleMark('underline'))">
-          <Underline :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" :class="{ active: state.marks.strike }" aria-label="Strikethrough" title="Strikethrough" @click="command(() => editor?.toggleMark('strike'))">
-          <Strikethrough :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" :class="{ active: state.marks.code }" aria-label="Inline code" title="Inline code" @click="command(() => editor?.toggleMark('code'))">
-          <Code :size="15" :stroke-width="1.8" />
-        </button>
-        <span class="mini-divider" />
-        <button type="button" class="icon-button" :class="{ active: state.marks.link }" aria-label="Add link" title="Add link" @click="addLink">
-          <Link2 :size="15" :stroke-width="1.8" />
-        </button>
-        <div class="color-control">
-          <button type="button" class="icon-button" :class="{ active: paletteOpen || state.marks.color }" aria-label="Text color" title="Text color" @click="paletteOpen = !paletteOpen">
-            <Palette :size="15" :stroke-width="1.8" />
+        <span class="mini-divider" role="separator" aria-orientation="vertical" />
+        <div class="toolbar-group" role="group" aria-label="Text formatting">
+          <button
+            v-for="id in TEXT_TOOLBAR_COMMANDS"
+            :key="`rich-${id}`"
+            type="button"
+            class="icon-button"
+            :data-command-id="id"
+            :class="{ active: isCommandActive(id) }"
+            :disabled="!commandEnabled(id)"
+            :aria-pressed="isToggleCommand(id) ? isCommandActive(id) : undefined"
+            :aria-label="commandTitle(id)"
+            :title="commandHint(id)"
+            @click="runCommand(id)"
+          >
+            <component :is="commandIcon(id)" :size="15" :stroke-width="1.8" aria-hidden="true" />
           </button>
-          <div v-if="paletteOpen" class="color-palette" role="group" aria-label="Text colors">
+        </div>
+
+        <div class="color-control">
+          <button
+            type="button"
+            class="icon-button"
+            :class="{ active: paletteOpen || state.marks.color }"
+            :disabled="state.selectionKind !== 'text' || state.selectedCharacters === 0"
+            :aria-expanded="paletteOpen"
+            aria-haspopup="menu"
+            aria-label="Text color"
+            title="Text color"
+            @click.stop="togglePalette"
+          >
+            <Palette :size="15" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+          <div v-if="paletteOpen" ref="colorPaletteRef" v-menu class="color-palette" role="menu" aria-label="Text colors">
             <button
-              v-for="color in textColors"
-              :key="color.value"
+              v-for="color in TEXT_COLOR_OPTIONS"
+              :key="color.commandId"
               type="button"
               class="swatch"
+              :data-command-id="color.commandId"
               :style="{ background: color.value }"
               :aria-label="color.label"
               :title="color.label"
-              @click="applyTextColor(color.value)"
+              @click="applyTextColor(color.commandId)"
             >
               <Check v-if="state.marks.color === color.value" :size="11" :stroke-width="2.4" />
             </button>
           </div>
         </div>
-        <span class="mini-divider" />
-        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="command(() => editor?.undo())">
-          <Undo2 :size="15" :stroke-width="1.8" />
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="Clear formatting"
+          title="Clear formatting"
+          :disabled="!commandEnabled('document.text.clearFormatting')"
+          @click="runCommand('document.text.clearFormatting')"
+        >
+          <RemoveFormatting :size="15" :stroke-width="1.8" aria-hidden="true" />
         </button>
-        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="command(() => editor?.redo())">
-          <Redo2 :size="15" :stroke-width="1.8" />
+        <span class="mini-divider" role="separator" aria-orientation="vertical" />
+        <div class="toolbar-group" role="group" aria-label="Alignment">
+          <button
+            v-for="id in TEXT_ALIGN_COMMANDS"
+            :key="id"
+            type="button"
+            class="icon-button"
+            :data-command-id="id"
+            :class="{ active: isCommandActive(id) }"
+            :disabled="!commandEnabled(id)"
+            :aria-pressed="isCommandActive(id)"
+            :aria-label="commandTitle(id)"
+            :title="commandHint(id)"
+            @click="runCommand(id)"
+          >
+            <component :is="commandIcon(id)" :size="15" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+        </div>
+        <span class="mini-divider" role="separator" aria-orientation="vertical" />
+        <div class="toolbar-group" role="group" aria-label="Block lists">
+          <button
+            v-for="type in QUICK_BLOCK_TYPES"
+            :key="type"
+            type="button"
+            class="icon-button"
+            :data-command-id="`document.block.turnInto.${type}`"
+            :class="{ active: state.blockType === type }"
+            :disabled="!commandEnabled(`document.block.turnInto.${type}`)"
+            :aria-pressed="state.blockType === type"
+            :aria-label="QUICK_BLOCK_LABELS[type]"
+            :title="QUICK_BLOCK_LABELS[type]"
+            @click="runCommand(`document.block.turnInto.${type}`)"
+          >
+            <component :is="turnIntoIcons[type]" :size="15" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+        </div>
+        <span class="mini-divider" role="separator" aria-orientation="vertical" />
+        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="editor?.undo()">
+          <Undo2 :size="15" :stroke-width="1.8" aria-hidden="true" />
         </button>
-        <button type="button" class="icon-button" aria-label="More selection actions" title="More" @click.stop="toggleToolbarMenu('text')">
-          <MoreHorizontal :size="16" :stroke-width="1.8" />
+        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="editor?.redo()">
+          <Redo2 :size="15" :stroke-width="1.8" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="More rich text actions"
+          aria-haspopup="menu"
+          :aria-expanded="toolbarMenu === richMoreMenu"
+          title="More"
+          @click.stop="toggleToolbarMenu(richMoreMenu)"
+        >
+          <MoreHorizontal :size="16" :stroke-width="1.8" aria-hidden="true" />
         </button>
       </motion.div>
     </AnimatePresence>
+
+    <div v-if="state.contextMenu" class="context-backdrop" @click="closeContextMenu()" />
+
+    <div v-if="typeMenuOpen" class="toolbar-menu-backdrop" @click="closeTypeMenu()" />
     <AnimatePresence>
       <motion.div
-        v-if="state.selection && state.selectionKind === 'blocks' && !state.contextMenu"
+        v-if="typeMenuOpen"
+        ref="typeMenuRef"
+        key="type-menu"
+        v-menu
+        class="type-menu"
+        role="menu"
+        aria-label="Turn into"
+        :initial="{ opacity: 0, y: -5, scale: 0.98 }"
+        :animate="{ opacity: 1, y: 0, scale: 1 }"
+        :exit="{ opacity: 0, y: -3, scale: 0.98 }"
+        :transition="springSnappy"
+        @keydown.tab="closeTypeMenu()"
+      >
+        <p class="popover-label">TURN INTO</p>
+        <button
+          v-for="option in TURN_INTO_OPTIONS"
+          :key="option.type"
+          type="button"
+          class="type-menu-option"
+          :data-command-id="`document.block.turnInto.${option.type}`"
+          :disabled="!commandEnabled(`document.block.turnInto.${option.type}`)"
+          :class="{ active: state.blockType === option.type }"
+          @click="chooseBlockType(option.type)"
+        >
+          <component :is="turnIntoIcon(option.type)" :size="15" :stroke-width="1.8" aria-hidden="true" />
+          <span>{{ option.label }}</span>
+          <kbd>{{ option.shortcut }}</kbd>
+        </button>
+      </motion.div>
+    </AnimatePresence>
+
+
+    <AnimatePresence>
+      <motion.div
+        v-if="state.selectionKind === 'blocks' && !state.contextMenu && !linkOpen"
         key="block-selection-toolbar"
+        v-toolbar
         class="selection-toolbar block-toolbar"
         role="toolbar"
         aria-label="Block selection actions"
@@ -569,142 +1023,181 @@ const blockOptions = [
         :animate="{ opacity: 1, y: 0, scale: 1 }"
         :exit="{ opacity: 0, y: 4, scale: 0.97 }"
         :transition="springSnappy"
-        @mousedown.prevent
       >
         <span class="selection-count">
           <MousePointer2 :size="13" :stroke-width="1.8" />
           {{ state.selectedBlockIds.length }} {{ plural(state.selectedBlockIds.length, "block") }}
         </span>
         <span class="mini-divider" />
-        <label class="select-shell">
-          <select :value="state.blockType === 'none' ? 'paragraph' : state.blockType" aria-label="Turn selected blocks into" @change="applyType" @mousedown.stop>
-            <option v-for="[value, label] in blockOptions" :key="value" :value="value">{{ label }}</option>
-          </select>
-        </label>
-        <button type="button" class="icon-button" aria-label="Indent blocks" title="Indent blocks (Tab)" @click="editor?.changeBlockSelectionIndent(false)">
-          <IndentIncrease :size="15" :stroke-width="1.8" />
+        <button
+          type="button"
+          class="block-type-button"
+          :data-block-type="state.blockType"
+          :disabled="!canTurnInto"
+          :aria-expanded="typeMenuOpen"
+          aria-haspopup="menu"
+          :aria-label="`Turn selected blocks into ${blockTypeLabel}`"
+          :title="canTurnInto ? 'Turn selected blocks into' : 'This selection cannot be converted'"
+          @click.stop="toggleTypeMenu"
+        >
+          <component :is="currentBlockOption ? turnIntoIcons[currentBlockOption.type] : Type" :size="15" :stroke-width="1.8" aria-hidden="true" />
+          <span>{{ blockTypeLabel }}</span>
+          <ChevronDown :size="12" :stroke-width="1.8" aria-hidden="true" />
         </button>
-        <button type="button" class="icon-button" aria-label="Outdent blocks" title="Outdent blocks (⇧Tab)" @click="editor?.changeBlockSelectionIndent(true)">
-          <IndentDecrease :size="15" :stroke-width="1.8" />
+        <button
+          v-for="id in BLOCK_TOOLBAR_COMMANDS"
+          :key="id"
+          type="button"
+          class="icon-button"
+          :data-command-id="id"
+          :disabled="!commandEnabled(id)"
+          :aria-label="commandTitle(id)"
+          :title="commandHint(id)"
+          @click="runCommand(id)"
+        >
+          <component :is="commandIcon(id)" :size="15" :stroke-width="1.8" aria-hidden="true" />
         </button>
-        <span class="mini-divider" />
-        <button type="button" class="icon-button" aria-label="Duplicate blocks" title="Duplicate blocks" @click="duplicateSelectionAction">
-          <CopyPlus :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Delete blocks" title="Delete blocks" @click="deleteSelectionAction">
-          <Trash2 :size="15" :stroke-width="1.8" />
-        </button>
-        <span class="mini-divider" />
-        <button type="button" class="icon-button" aria-label="Undo" title="Undo (⌘Z)" :disabled="!state.canUndo" @click="command(() => editor?.undo())">
-          <Undo2 :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="Redo" title="Redo (⌘⇧Z)" :disabled="!state.canRedo" @click="command(() => editor?.redo())">
-          <Redo2 :size="15" :stroke-width="1.8" />
-        </button>
-        <button type="button" class="icon-button" aria-label="More block actions" title="More" @click.stop="toggleToolbarMenu('block')">
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="More block actions"
+          aria-haspopup="menu"
+          :aria-expanded="toolbarMenu === 'block'"
+          title="More"
+          @click.stop="toggleToolbarMenu('block')"
+        >
           <MoreHorizontal :size="16" :stroke-width="1.8" />
         </button>
-        <button type="button" class="icon-button" aria-label="Clear block selection" title="Clear selection" @click="clearBlockSelectionAction">
+        <button
+          type="button"
+          class="icon-button"
+          data-command-id="document.block.clearSelection"
+          aria-label="Clear block selection"
+          title="Clear selection"
+          @click="runCommand('document.block.clearSelection')"
+        >
           <X :size="15" :stroke-width="1.8" />
         </button>
       </motion.div>
     </AnimatePresence>
 
-    <div v-if="toolbarMenu" class="toolbar-menu-backdrop" @click="toolbarMenu = null" />
+    <div v-if="toolbarMenu" class="toolbar-menu-backdrop" @click="closeToolbarMenu()" />
     <AnimatePresence>
       <motion.div
         v-if="toolbarMenu"
+        ref="toolbarPopoverRef"
         :key="toolbarMenu"
+        v-menu
         class="toolbar-popover"
+        role="menu"
+        :aria-label="toolbarLabel()"
         :initial="{ opacity: 0, y: -5, scale: 0.98 }"
         :animate="{ opacity: 1, y: 0, scale: 1 }"
         :exit="{ opacity: 0, y: -3, scale: 0.98 }"
         :transition="springSnappy"
-        role="menu"
+        @keydown.tab="closeToolbarMenu()"
       >
         <template v-if="toolbarMenu === 'insert'">
-          <p class="popover-label">INSERT BELOW</p>
-          <button v-for="option in turnInto" :key="option.type" type="button" @click="toolbarAction(() => editor?.insertBlock(option.type))">
-            <component :is="option.icon" :size="14" :stroke-width="1.8" />
+          <p class="popover-label">INSERT BLOCK</p>
+          <button
+            v-for="option in TURN_INTO_OPTIONS"
+            :key="`insert-${option.type}`"
+            type="button"
+            @click="insertBlock(option.type)"
+          >
+            <component :is="turnIntoIcon(option.type)" :size="14" :stroke-width="1.8" aria-hidden="true" />
             {{ option.label }}
           </button>
-          <button type="button" @click="toolbarAction(() => editor?.insertBlock('divider'))"><Minus :size="14" :stroke-width="1.8" /> Divider</button>
-          <button type="button" @click="toolbarAction(() => editor?.insertBlock('database'))"><Table2 :size="14" :stroke-width="1.8" /> Database</button>
+          <hr />
+          <button type="button" @click="insertBlock('divider')">
+            <Minus :size="14" :stroke-width="1.8" aria-hidden="true" />
+            Divider
+          </button>
+          <button type="button" @click="insertBlock('database')">
+            <Table2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+            Database
+          </button>
         </template>
-        <template v-else-if="toolbarMenu === 'idle'">
+        <template v-else-if="toolbarMenu === 'document'">
           <p class="popover-label">DOCUMENT</p>
-          <button type="button" @click="toolbarAction(() => editor?.selectAllBlocks())"><MousePointer2 :size="14" :stroke-width="1.8" /> Select all blocks</button>
-          <button type="button" @click="toolbarAction(copyContextBlockLink)"><Link2 :size="14" :stroke-width="1.8" /> Copy link to block</button>
-        </template>
-        <template v-else-if="toolbarMenu === 'text'">
-          <p class="popover-label">SELECTION</p>
-          <div class="popover-icon-row">
-            <button type="button" aria-label="Align left" title="Align left" @click="toolbarAction(() => alignSelection('left'))"><AlignLeft :size="15" :stroke-width="1.8" /></button>
-            <button type="button" aria-label="Align center" title="Align center" @click="toolbarAction(() => alignSelection('center'))"><AlignCenter :size="15" :stroke-width="1.8" /></button>
-            <button type="button" aria-label="Align right" title="Align right" @click="toolbarAction(() => alignSelection('right'))"><AlignRight :size="15" :stroke-width="1.8" /></button>
-          </div>
-          <button type="button" @click="toolbarAction(copySelectionAction)"><Copy :size="14" :stroke-width="1.8" /> Copy</button>
-          <button type="button" @click="toolbarAction(cutSelectionAction)"><Scissors :size="14" :stroke-width="1.8" /> Cut</button>
-          <button type="button" @click="toolbarAction(() => editor?.selectAllBlocks())"><MousePointer2 :size="14" :stroke-width="1.8" /> Select all blocks</button>
-          <button type="button" class="danger" @click="toolbarAction(deleteSelectionAction)"><Trash2 :size="14" :stroke-width="1.8" /> Delete selection</button>
+          <button
+            v-for="item in documentMoreItems"
+            :key="item.id"
+            type="button"
+            :data-command-id="item.id"
+            :disabled="item.disabled"
+            :title="item.reason ?? item.title"
+            @click="runToolbarCommand(item.id)"
+          >
+            <component :is="item.icon" :size="14" :stroke-width="1.8" aria-hidden="true" />
+            {{ item.title }}
+          </button>
         </template>
         <template v-else>
-          <p class="popover-label">BLOCKS</p>
-          <button type="button" @click="toolbarAction(editBlockSelectionAction)"><Pencil :size="14" :stroke-width="1.8" /> Edit block</button>
-          <button type="button" @click="toolbarAction(copySelectionAction)"><Copy :size="14" :stroke-width="1.8" /> Copy</button>
-          <button type="button" @click="toolbarAction(cutSelectionAction)"><Scissors :size="14" :stroke-width="1.8" /> Cut</button>
-          <button type="button" @click="toolbarAction(copyContextBlockLink)"><Link2 :size="14" :stroke-width="1.8" /> Copy link to block</button>
-          <div class="popover-icon-row">
-            <button type="button" aria-label="Align left" title="Align left" @click="toolbarAction(() => alignSelection('left'))"><AlignLeft :size="15" :stroke-width="1.8" /></button>
-            <button type="button" aria-label="Align center" title="Align center" @click="toolbarAction(() => alignSelection('center'))"><AlignCenter :size="15" :stroke-width="1.8" /></button>
-            <button type="button" aria-label="Align right" title="Align right" @click="toolbarAction(() => alignSelection('right'))"><AlignRight :size="15" :stroke-width="1.8" /></button>
-          </div>
-          <button type="button" @click="toolbarAction(() => editor?.selectAllBlocks())"><MousePointer2 :size="14" :stroke-width="1.8" /> Select all blocks</button>
+          <p class="popover-label">{{ toolbarMenu === "text" ? "SELECTION" : "BLOCKS" }}</p>
+          <button
+            v-for="item in toolbarMenu === 'text' ? textMoreItems : blockMoreItems"
+            :key="item.id"
+            type="button"
+            :data-command-id="item.id"
+            :class="{ danger: item.id === 'document.selection.delete' }"
+            :disabled="item.disabled"
+            :title="item.reason ?? item.title"
+            @click="runToolbarCommand(item.id)"
+          >
+            <component :is="item.icon" :size="14" :stroke-width="1.8" aria-hidden="true" />
+            {{ item.title }}
+          </button>
         </template>
       </motion.div>
     </AnimatePresence>
+
     <AnimatePresence>
       <motion.div
         v-if="state.blockMenu"
+        ref="blockMenuRef"
         key="block-menu"
+        v-menu
         class="block-menu"
+        role="menu"
+        aria-label="Block actions"
         :style="blockMenuStyle"
         :initial="{ opacity: 0, y: -4, scale: 0.98 }"
         :animate="{ opacity: 1, y: 0, scale: 1 }"
         :exit="{ opacity: 0, y: -3, scale: 0.99 }"
         :transition="springSnappy"
-        @mousedown.prevent
+        @keydown.tab="closeBlockMenuAndRestore()"
       >
         <p class="block-menu-title">TURN INTO</p>
         <button
-          v-for="option in turnInto"
+          v-for="option in TURN_INTO_OPTIONS"
           :key="option.type"
           type="button"
-          @click="editor?.convertBlock(state.blockMenu.blockId, option.type)"
+          :data-command-id="`document.block.turnInto.${option.type}`"
+          :disabled="!commandEnabled(`document.block.turnInto.${option.type}`, 'single-block', state.blockMenu?.blockId ?? null)"
+          @click="runBlockMenuCommand(`document.block.turnInto.${option.type}`)"
         >
-          <component :is="option.icon" :size="14" :stroke-width="1.8" aria-hidden="true" />
+          <component :is="turnIntoIcon(option.type)" :size="14" :stroke-width="1.8" aria-hidden="true" />
           {{ option.label }}
         </button>
         <hr />
         <p class="block-menu-title">ACTIONS</p>
-        <button type="button" @click="editor?.duplicateBlock(state.blockMenu.blockId)">
-          <Copy :size="14" :stroke-width="1.8" aria-hidden="true" />
-          Duplicate
-        </button>
-        <button type="button" @click="editor?.moveBlock(state.blockMenu.blockId, -1)">
-          <ArrowUp :size="14" :stroke-width="1.8" aria-hidden="true" />
-          Move up
-        </button>
-        <button type="button" @click="editor?.moveBlock(state.blockMenu.blockId, 1)">
-          <ArrowDown :size="14" :stroke-width="1.8" aria-hidden="true" />
-          Move down
-        </button>
-        <button type="button" class="danger" @click="editor?.deleteBlock(state.blockMenu.blockId)">
-          <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
-          Delete
+        <button
+          v-for="item in blockHandleItems"
+          :key="item.id"
+          type="button"
+          :data-command-id="item.id"
+          :class="{ danger: item.id === 'document.selection.delete' }"
+          :disabled="item.disabled"
+          :title="item.reason ?? item.title"
+          @click="runBlockMenuCommand(item.id)"
+        >
+          <component :is="item.icon" :size="14" :stroke-width="1.8" aria-hidden="true" />
+          {{ item.title }}
         </button>
       </motion.div>
     </AnimatePresence>
+
     <AnimatePresence>
       <motion.div
         v-if="state.contextMenu"
@@ -718,152 +1211,244 @@ const blockOptions = [
       >
         <div
           ref="contextMenuRef"
+          v-menu
           class="context-menu-inner"
           role="menu"
+          aria-label="Context actions"
           tabindex="-1"
           @keydown="handleContextMenuKeydown"
         >
-        <p class="context-title">
-          {{ state.contextMenu.kind === "blocks" ? "BLOCK" : state.contextMenu.kind === "title" ? "PAGE TITLE" : "TEXT" }}
-        </p>
-        <template v-if="state.contextMenu.kind === 'blocks'">
-          <button type="button" @click="contextCommand(editBlockSelectionAction)">
-            <Pencil :size="14" :stroke-width="1.8" />
-            Edit block
-          </button>
-          <button type="button" @click="contextCommand(duplicateSelectionAction)">
-            <CopyPlus :size="14" :stroke-width="1.8" />
-            Duplicate
-          </button>
-          <button type="button" @click="contextCommand(copySelectionAction)">
-            <Copy :size="14" :stroke-width="1.8" />
-            Copy
-          </button>
-          <button type="button" @click="contextCommand(cutSelectionAction)">
-            <Scissors :size="14" :stroke-width="1.8" />
-            Cut
-          </button>
-          <button type="button" class="danger" @click="contextCommand(deleteSelectionAction)">
-            <Trash2 :size="14" :stroke-width="1.8" />
-            Delete
-          </button>
-          <template v-if="contextBlockId && state.selectedBlockIds.length <= 1">
-            <button type="button" @click="contextCommand(() => contextBlockId && editor?.moveBlock(contextBlockId, -1))">
-              <ArrowUp :size="14" :stroke-width="1.8" />
-              Move up
-            </button>
-            <button type="button" @click="contextCommand(() => contextBlockId && editor?.moveBlock(contextBlockId, 1))">
-              <ArrowDown :size="14" :stroke-width="1.8" />
-              Move down
-            </button>
-            <button type="button" @click="contextCommand(copyContextBlockLink)">
-              <Link2 :size="14" :stroke-width="1.8" />
-              Copy link
-            </button>
-          </template>
-          <hr />
-          <div class="context-align">
-            <button type="button" aria-label="Align left" title="Align left" @click="contextCommand(() => alignSelection('left'))">
-              <AlignLeft :size="14" :stroke-width="1.8" />
-            </button>
-            <button type="button" aria-label="Align center" title="Align center" @click="contextCommand(() => alignSelection('center'))">
-              <AlignCenter :size="14" :stroke-width="1.8" />
-            </button>
-            <button type="button" aria-label="Align right" title="Align right" @click="contextCommand(() => alignSelection('right'))">
-              <AlignRight :size="14" :stroke-width="1.8" />
-            </button>
-            <button type="button" class="context-select-all" @click="contextCommand(() => editor?.selectAllBlocks())">
-              Select all
-            </button>
-          </div>
-          <hr />
-          <button v-if="contextBlockId" type="button" data-context-turn-into @click.stop="contextConvertOpen = !contextConvertOpen">
-            <Type :size="14" :stroke-width="1.8" />
-            Turn into
-            <span class="context-hint">{{ contextConvertOpen ? "−" : "+" }}</span>
-          </button>
-          <div v-if="contextConvertOpen" class="context-convert">
+          <p class="context-title">
+            {{ state.contextMenu.kind === "blocks" ? "BLOCK" : state.contextMenu.kind === "title" ? "PAGE TITLE" : "TEXT" }}
+          </p>
+          <template v-if="state.contextMenu.kind === 'blocks'">
             <button
-              v-for="option in turnInto"
-              :key="option.type"
               type="button"
-              @click="contextCommand(() => editor?.setBlockType(option.type))"
+              data-command-id="document.block.edit"
+              :disabled="!commandEnabled('document.block.edit')"
+              @click="contextCommand('document.block.edit')"
             >
-              <component :is="option.icon" :size="13" :stroke-width="1.8" aria-hidden="true" />
-              {{ option.label }}
+              <Pencil :size="14" :stroke-width="1.8" />
+              Edit block
             </button>
-          </div>
-        </template>
-        <template v-else>
-          <button type="button" @click="contextCommand(copySelectionAction)">
-            <Copy :size="14" :stroke-width="1.8" />
-            Copy
-          </button>
-          <button type="button" @click="contextCommand(cutSelectionAction)">
-            <Scissors :size="14" :stroke-width="1.8" />
-            Cut
-          </button>
-          <button type="button" @click="contextCommand(pasteSelectionAction)">
-            <ClipboardPaste :size="14" :stroke-width="1.8" />
-            Paste
-          </button>
-          <button type="button" class="danger" @click="contextCommand(deleteSelectionAction)">
-            <Trash2 :size="14" :stroke-width="1.8" />
-            Delete
-          </button>
-          <template v-if="state.contextMenu.kind === 'text'">
-            <hr />
-            <div class="context-format">
-              <button type="button" :class="{ active: state.marks.bold }" aria-label="Bold" title="Bold" @click="contextCommand(() => editor?.toggleMark('bold'))">
-                <Bold :size="14" :stroke-width="1.8" />
+            <button
+              type="button"
+              data-command-id="document.block.duplicate"
+              :disabled="!commandEnabled('document.block.duplicate')"
+              @click="contextCommand('document.block.duplicate')"
+            >
+              <CopyPlus :size="14" :stroke-width="1.8" />
+              Duplicate
+            </button>
+            <button
+              type="button"
+              data-command-id="document.clipboard.copy"
+              :disabled="!commandEnabled('document.clipboard.copy')"
+              @click="contextCommand('document.clipboard.copy')"
+            >
+              <Copy :size="14" :stroke-width="1.8" />
+              Copy
+            </button>
+            <button
+              type="button"
+              data-command-id="document.clipboard.cut"
+              :disabled="!commandEnabled('document.clipboard.cut')"
+              @click="contextCommand('document.clipboard.cut')"
+            >
+              <Scissors :size="14" :stroke-width="1.8" />
+              Cut
+            </button>
+            <button
+              type="button"
+              class="danger"
+              data-command-id="document.selection.delete"
+              :disabled="!commandEnabled('document.selection.delete')"
+              @click="contextCommand('document.selection.delete')"
+            >
+              <Trash2 :size="14" :stroke-width="1.8" />
+              Delete
+            </button>
+            <template v-if="contextBlockId && state.selectedBlockIds.length <= 1">
+              <button
+                type="button"
+                data-command-id="document.block.moveUp"
+                @click="contextCommand('document.block.moveUp')"
+              >
+                <ArrowUp :size="14" :stroke-width="1.8" />
+                Move up
               </button>
-              <button type="button" :class="{ active: state.marks.italic }" aria-label="Italic" title="Italic" @click="contextCommand(() => editor?.toggleMark('italic'))">
-                <Italic :size="14" :stroke-width="1.8" />
+              <button
+                type="button"
+                data-command-id="document.block.moveDown"
+                @click="contextCommand('document.block.moveDown')"
+              >
+                <ArrowDown :size="14" :stroke-width="1.8" />
+                Move down
               </button>
-              <button type="button" :class="{ active: state.marks.underline }" aria-label="Underline" title="Underline" @click="contextCommand(() => editor?.toggleMark('underline'))">
-                <Underline :size="14" :stroke-width="1.8" />
-              </button>
-              <button type="button" :class="{ active: state.marks.strike }" aria-label="Strikethrough" title="Strikethrough" @click="contextCommand(() => editor?.toggleMark('strike'))">
-                <Strikethrough :size="14" :stroke-width="1.8" />
-              </button>
-              <button type="button" :class="{ active: state.marks.code }" aria-label="Inline code" title="Inline code" @click="contextCommand(() => editor?.toggleMark('code'))">
-                <Code :size="14" :stroke-width="1.8" />
-              </button>
-              <button type="button" aria-label="Add link" title="Add link" @click="contextCommand(addLink)">
+              <button
+                type="button"
+                data-command-id="document.block.copyLink"
+                @click="contextCommand('document.block.copyLink')"
+              >
                 <Link2 :size="14" :stroke-width="1.8" />
+                Copy link
+              </button>
+            </template>
+            <hr />
+            <div class="context-align">
+              <button
+                v-for="align in ALIGN_OPTIONS"
+                :key="align"
+                type="button"
+                :data-command-id="`document.text.align.${align}`"
+                :aria-label="`Align ${align}`"
+                :title="`Align ${align}`"
+                :disabled="!commandEnabled(`document.text.align.${align}`)"
+                @click="contextCommand(`document.text.align.${align}`)"
+              >
+                <component
+                  :is="align === 'left' ? AlignLeft : align === 'center' ? AlignCenter : AlignRight"
+                  :size="14"
+                  :stroke-width="1.8"
+                />
+              </button>
+              <button
+                type="button"
+                class="context-select-all"
+                data-command-id="document.selection.selectAll"
+                :disabled="!commandEnabled('document.selection.selectAll')"
+                @click="contextCommand('document.selection.selectAll')"
+              >
+                <MousePointer2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+                Select all
               </button>
             </div>
-            <div class="context-colors" role="group" aria-label="Text colors">
+            <hr />
+            <button
+              v-if="contextBlockId"
+              type="button"
+              data-context-turn-into
+              :disabled="!canTurnInto"
+              @click.stop="contextConvertOpen = !contextConvertOpen"
+            >
+              <Type :size="14" :stroke-width="1.8" />
+              Turn into
+              <span class="context-hint">{{ contextConvertOpen ? "−" : "+" }}</span>
+            </button>
+            <div v-if="contextConvertOpen" class="context-convert">
               <button
-                v-for="color in textColors"
-                :key="color.value"
+                v-for="option in TURN_INTO_OPTIONS"
+                :key="option.type"
                 type="button"
-                class="context-swatch"
-                :style="{ background: color.value }"
-                :aria-label="color.label"
-                :title="color.label"
-                @click="contextCommand(() => editor?.setTextColor(color.value))"
-              />
+                :data-command-id="`document.block.turnInto.${option.type}`"
+                :disabled="!commandEnabled(`document.block.turnInto.${option.type}`)"
+                @click="contextCommand(`document.block.turnInto.${option.type}`)"
+              >
+                <component :is="turnIntoIcon(option.type)" :size="13" :stroke-width="1.8" aria-hidden="true" />
+                {{ option.label }}
+              </button>
             </div>
           </template>
-          <button v-if="state.contextMenu.kind === 'title'" type="button" @click="contextCommand(() => editor?.selectTitleAll())">
-            <Type :size="14" :stroke-width="1.8" />
-            Select title
-          </button>
-          <button type="button" @click="contextCommand(() => editor?.selectAllBlocks())">
-            <MousePointer2 :size="14" :stroke-width="1.8" />
-            Select all blocks
-          </button>
-        </template>
+          <template v-else>
+            <button
+              type="button"
+              data-command-id="document.clipboard.copy"
+              :disabled="!commandEnabled('document.clipboard.copy')"
+              @click="contextCommand('document.clipboard.copy')"
+            >
+              <Copy :size="14" :stroke-width="1.8" />
+              Copy
+            </button>
+            <button
+              type="button"
+              data-command-id="document.clipboard.cut"
+              :disabled="!commandEnabled('document.clipboard.cut')"
+              @click="contextCommand('document.clipboard.cut')"
+            >
+              <Scissors :size="14" :stroke-width="1.8" />
+              Cut
+            </button>
+            <button
+              type="button"
+              data-command-id="document.clipboard.paste"
+              :disabled="!commandEnabled('document.clipboard.paste')"
+              @click="contextCommand('document.clipboard.paste')"
+            >
+              <ClipboardPaste :size="14" :stroke-width="1.8" />
+              Paste
+            </button>
+            <button
+              type="button"
+              class="danger"
+              data-command-id="document.selection.delete"
+              :disabled="!commandEnabled('document.selection.delete')"
+              @click="contextCommand('document.selection.delete')"
+            >
+              <Trash2 :size="14" :stroke-width="1.8" />
+              Delete
+            </button>
+            <template v-if="state.contextMenu.kind === 'text'">
+              <hr />
+              <div class="context-format">
+                <button
+                  v-for="id in TEXT_TOOLBAR_COMMANDS"
+                  :key="id"
+                  type="button"
+                  :data-command-id="id"
+                  :class="{ active: isCommandActive(id) }"
+                  :disabled="!commandEnabled(id)"
+                  :aria-label="commandTitle(id)"
+                  :title="commandHint(id)"
+                  @click="contextCommand(id)"
+                >
+                  <component :is="commandIcon(id)" :size="14" :stroke-width="1.8" />
+                </button>
+              </div>
+              <div class="context-colors" role="group" aria-label="Text colors">
+                <button
+                  v-for="color in TEXT_COLOR_OPTIONS"
+                  :key="color.commandId"
+                  type="button"
+                  class="context-swatch"
+                  :data-command-id="color.commandId"
+                  :style="{ background: color.value }"
+                  :aria-label="color.label"
+                  :title="color.label"
+                  :disabled="!commandEnabled(color.commandId)"
+                  @click="contextCommand(color.commandId)"
+                />
+              </div>
+            </template>
+            <button
+              v-if="state.contextMenu.kind === 'title'"
+              type="button"
+              data-command-id="document.selection.selectTitle"
+              @click="contextCommand('document.selection.selectTitle')"
+            >
+              <Type :size="14" :stroke-width="1.8" />
+              Select title
+            </button>
+            <button
+              type="button"
+              data-command-id="document.selection.selectAll"
+              :disabled="!commandEnabled('document.selection.selectAll')"
+              @click="contextCommand('document.selection.selectAll')"
+            >
+              <MousePointer2 :size="14" :stroke-width="1.8" />
+              Select all blocks
+            </button>
+          </template>
         </div>
       </motion.div>
     </AnimatePresence>
-    <div v-if="state.contextMenu" class="context-backdrop" @click="closeContextMenu" />
+
     <AnimatePresence>
       <motion.div
         v-if="state.slash"
         key="slash-menu"
         class="slash-menu"
+        role="menu"
+        aria-label="Slash commands"
         :style="slashStyle"
         :initial="{ opacity: 0, y: 6, scale: 0.97 }"
         :animate="{ opacity: 1, y: 0, scale: 1 }"
@@ -880,9 +1465,10 @@ const blockOptions = [
           :key="option.id"
           type="button"
           class="slash-option"
+          :data-command-id="SLASH_COMMAND_IDS[option.id]"
           :class="{ active: state.slash.selectedIndex === index }"
           @mouseenter="hoverSlash(index)"
-          @click="chooseSlash(index)"
+          @click="chooseSlashOption(option.id)"
         >
           <span class="slash-icon"><component :is="slashIcon(option.id)" :size="14" :stroke-width="1.8" aria-hidden="true" /></span>
           <span class="slash-copy">
@@ -893,6 +1479,20 @@ const blockOptions = [
         </button>
       </motion.div>
     </AnimatePresence>
+
+    <PromptDialog
+      v-model:open="linkOpen"
+      v-model:value="linkValue"
+      title="Edit link"
+      label="Link URL"
+      description="Leave empty to remove the link."
+      placeholder="https://"
+      confirm-label="Apply"
+      :anchor="linkAnchor"
+      @confirm="applyLink"
+      @cancel="cancelLink"
+    />
+
     <div v-if="notice" class="surface-notice" role="status">{{ notice }}</div>
   </div>
 </template>
@@ -908,28 +1508,9 @@ const blockOptions = [
   position: absolute;
   inset: 0;
 }
-.floating-toolbar {
-  position: absolute;
-  top: 16px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 10px;
-  border: 1px solid var(--color-mist);
-  border-radius: var(--radius-lg);
-  background: var(--color-bone);
-  z-index: 3;
-  max-width: calc(100% - 48px);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.toolbar-group {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
+.pixi-host :deep(canvas:focus-visible) {
+  outline: 2px solid var(--color-sage-leaf);
+  outline-offset: -2px;
 }
 .toolbar-menu-backdrop {
   position: absolute;
@@ -963,8 +1544,65 @@ const blockOptions = [
 .toolbar-popover button:hover {
   background: var(--color-bone);
 }
+.toolbar-popover button[disabled] {
+  opacity: 0.35;
+}
 .toolbar-popover button.danger {
   color: var(--color-crimson-specimen);
+}
+.block-type-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 132px;
+  padding: 0 7px 0 8px;
+  color: var(--color-sage-gray);
+}
+.block-type-button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.block-type-button svg:last-child {
+  color: var(--color-sage-mist);
+}
+.block-type-button[disabled] {
+  opacity: 0.45;
+}
+.type-menu {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  z-index: 15;
+  width: 264px;
+  padding: 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-glow);
+  transform: translateX(-50%);
+  box-shadow: 0 16px 40px rgb(10 29 8 / 10%);
+}
+.type-menu-option {
+  display: grid !important;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px !important;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px !important;
+  text-align: left;
+}
+.type-menu-option:hover {
+  background: var(--color-bone);
+}
+.type-menu-option.active {
+  background: var(--color-eucalyptus);
+  color: var(--color-forest-ink);
+}
+.type-menu-option kbd {
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 400;
 }
 .popover-label {
   margin: 4px 8px 6px;
@@ -973,34 +1611,12 @@ const blockOptions = [
   font-size: 9px;
   letter-spacing: 0.06em;
 }
-.popover-icon-row {
-  display: flex;
-  gap: 2px;
-  padding: 4px 6px;
-}
-.popover-icon-row button {
-  width: 30px;
-  justify-content: center;
-}
-.select-shell {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding-left: 7px;
-  color: var(--color-sage-gray);
-}
 .icon-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 28px;
   padding: 0;
-}
-.divider {
-  width: 1px;
-  height: 20px;
-  background: var(--color-mist);
-  flex: none;
 }
 button,
 select {
@@ -1031,24 +1647,6 @@ button:disabled {
   opacity: 0.35;
   cursor: default;
 }
-.select-shell select {
-  height: 28px;
-  padding: 0 24px 0 4px;
-  appearance: none;
-  border: 1px solid transparent;
-  border-radius: 999px;
-  background-color: transparent;
-  background-image: linear-gradient(45deg, transparent 50%, var(--color-sage-gray) 50%),
-    linear-gradient(135deg, var(--color-sage-gray) 50%, transparent 50%);
-  background-position:
-    calc(100% - 13px) 12px,
-    calc(100% - 9px) 12px;
-  background-size: 4px 4px, 4px 4px;
-  background-repeat: no-repeat;
-}
-.select-shell select:hover {
-  background-color: var(--color-eucalyptus);
-}
 .selection-toolbar {
   position: absolute;
   z-index: 5;
@@ -1065,6 +1663,24 @@ button:disabled {
 .selection-toolbar .icon-button {
   width: 28px;
   padding: 0;
+}
+
+.selection-toolbar button:disabled {
+  opacity: 0.5;
+}
+
+.rich-toolbar {
+  top: 16px;
+  left: 50%;
+  max-width: calc(100% - 32px);
+}
+.rich-toolbar .toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.rich-toolbar > .block-type-button {
+  color: var(--color-olive-press);
 }
 .block-toolbar {
   gap: 1px;
@@ -1102,6 +1718,7 @@ button:disabled {
   border-radius: var(--radius-lg);
   background: var(--color-surface-glow);
   box-shadow: 0 8px 24px rgb(10 29 8 / 10%);
+  z-index: 16;
 }
 .color-palette .swatch {
   display: grid;
@@ -1174,6 +1791,9 @@ button:disabled {
   background: var(--color-surface-glow);
   box-shadow: 0 14px 40px rgb(10 29 8 / 16%);
 }
+.context-menu-inner {
+  outline: none;
+}
 .context-title {
   margin: 0;
   padding: 5px 8px 7px;
@@ -1209,6 +1829,9 @@ button:disabled {
 }
 .context-menu button.danger {
   color: var(--color-crimson-specimen);
+}
+.context-menu button[disabled] {
+  opacity: 0.35;
 }
 .context-menu hr {
   margin: 5px 4px;
@@ -1251,6 +1874,9 @@ button:disabled {
   margin-left: auto;
   width: auto !important;
   padding: 0 7px !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-family: var(--font-mono);
   font-size: 9px !important;
   text-transform: uppercase;

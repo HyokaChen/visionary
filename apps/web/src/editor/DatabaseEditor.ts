@@ -1,27 +1,35 @@
 import { Assets, Container, Graphics, Sprite, Text, Texture } from "pixi.js";
 import { createText } from "./pixiText.js";
-import { LoroDoc, type LoroEventBatch, type LoroMap } from "loro-crdt";
+import { LoroDoc, UndoManager, type LoroEventBatch, type LoroMap } from "loro-crdt";
 import type {
   Attachment,
   CellValue,
+  ConditionalColorRule,
   DatabaseBlock,
   DatabaseData,
   Field,
   FilterGroup,
+  GridGroup,
+  GridView,
+  ProjectedRow,
   Row,
   SortSpec,
   View,
+  ViewConfigPatch,
   ViewType,
 } from "@visionary/core";
 import {
   buildCalendarDays,
   buildGantt,
+  buildGridGroups,
   buildKanbanGroups,
   cellText,
   cellToTsv,
   dateFieldOf,
   decodeTsv,
   encodeTsv,
+  gridGroupCount,
+  matchingConditionalColor,
   parseTsvCell,
   executeCommand,
   formatDate,
@@ -29,6 +37,7 @@ import {
   newBlockId,
   readDatabaseMap,
   projectRows,
+  resolveGroupFieldIds,
 } from "@visionary/core";
 import {
   TextInputController,
@@ -36,8 +45,19 @@ import {
   type BlockTextStyle,
   type TextInputHost,
 } from "@visionary/pixi-editor";
+import { isEditableTarget } from "@/interaction/keyboard";
 import type { PixiStage } from "./pixi.js";
 import { screenToLocal } from "./pixi.js";
+import {
+  applyPatchToDraft,
+  createViewDraft,
+  diffViewDraft,
+  draftKeyLabel,
+  reconcileViewDraft,
+  resetViewDraft,
+  setDraftFieldWidth,
+  type ViewConfigDraft,
+} from "./viewDraft.js";
 
 export type DatabaseUiState = {
   databaseName: string;
@@ -47,15 +67,36 @@ export type DatabaseUiState = {
   fields: Field[];
   rowCount: number;
   rowHeight: number;
-  searchText: string;
+  quickQuery: string;
+  projectedRowCount: number;
+  canSaveQuery: boolean;
   filters: FilterGroup;
   sorts: SortSpec[];
+  groupByFieldIds: string[];
+  conditionalColors: ConditionalColorRule[];
+  columnColors: Record<string, string>;
   visibleFieldIds: string[];
+  formFieldIds: string[];
   requiredFieldIds: string[];
+  coverFieldId: string | null;
+  startFieldId: string | null;
+  endFieldId: string | null;
+  progressFieldId: string | null;
+  kanbanGroupByFieldId: string | null;
+  calendarDateFieldId: string | null;
   month: string;
   selectedRowId: string | null;
   selectedRowCells: Record<string, CellValue>;
   selectedFieldId: string | null;
+  selectedCellCount: number;
+  selectedRowCount: number;
+  recordOpen: boolean;
+  draftDirtyCount: number;
+  draftConflictCount: number;
+  draftConflictLabels: string[];
+  draftViewIds: string[];
+  canUndo: boolean;
+  canRedo: boolean;
   canDeleteView: boolean;
   canDeleteField: boolean;
   notice: string | null;
@@ -93,7 +134,33 @@ export type CellMenuRequest =
       value: string | null;
       x: number;
       y: number;
+    }
+  | {
+      kind: "attachment";
+      rowId: string;
+      fieldId: string;
+      value: Attachment[];
+      x: number;
+      y: number;
     };
+
+export interface FieldMenuRequest {
+  fieldId: string;
+  x: number;
+  y: number;
+}
+
+export interface RowMenuRequest {
+  rowId: string;
+  x: number;
+  y: number;
+}
+
+interface RecordFocusSnapshot {
+  selectedRowId: string | null;
+  selectedCell: { rowId: string; fieldId: string } | null;
+  selectionAnchor: { rowId: string; fieldId: string } | null;
+}
 
 interface ActiveCell {
   rowId: string;
@@ -111,9 +178,29 @@ interface LayoutState {
   contentTop: number;
 }
 
+type GridDisplayItem =
+  | {
+      kind: "group";
+      key: string;
+      label: string;
+      color: string | null;
+      count: number;
+      level: number;
+      offset: number;
+      height: number;
+    }
+  | {
+      kind: "row";
+      row: ProjectedRow;
+      rowIndex: number;
+      offset: number;
+      height: number;
+    };
+
 const CELL_FONT = '"Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif';
 const MONO_FONT = '"JetBrains Mono", "SFMono-Regular", monospace';
 const DEFAULT_GRID_ROW = 36;
+const GROUP_HEADER_HEIGHT = 36;
 const HEADER_HEIGHT = 40;
 const ROW_NUMBER_WIDTH = 48;
 const TABLE_TOP = 104;
@@ -195,8 +282,10 @@ export class DatabaseEditor implements TextInputHost {
   private readonly documentId: string;
   private readonly onState: (state: DatabaseUiState) => void;
   private readonly onCellMenu: (request: CellMenuRequest) => void;
+  private readonly onFieldMenu: (request: FieldMenuRequest) => void;
   private readonly onPresence: (state: { databaseId: string; viewId: string; rowId?: string; fieldId?: string }) => void;
   private readonly input = new TextInputController();
+  private readonly undoManager: UndoManager;
   private readonly measure = createCanvasMeasure();
   private readonly root = new Container();
   private readonly background = new Graphics();
@@ -213,6 +302,30 @@ export class DatabaseEditor implements TextInputHost {
   private month = formatDate(new Date()).slice(0, 7);
   private unsubscribe: (() => void) | null = null;
   private cleanups: (() => void)[] = [];
+  private drafts = new Map<string, ViewConfigDraft>();
+  private quickQueries = new Map<string, string>();
+  private projectionCache: ProjectedRow[] | null = null;
+  private queryTimer: number | null = null;
+  private lastProjectionCount = 0;
+  private collapsedGroupsByView = new Map<string, Set<string>>();
+  private recordOpen = false;
+  private recordReturnFocus: RecordFocusSnapshot | null = null;
+  private renderedRecordHandles: {
+    rowId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }[] = [];
+  private renderedRowHeaders: {
+    rowId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }[] = [];
+  private onRowMenu: ((request: RowMenuRequest) => void) | null = null;
+  private onSearchFocus: (() => void) | null = null;
   private layout: LayoutState = {
     panelX: 24,
     panelY: TABLE_TOP,
@@ -222,6 +335,7 @@ export class DatabaseEditor implements TextInputHost {
   };
   private fieldsById = new Map<string, Field>();
   private renderedRows: { row: Row; y: number; height: number }[] = [];
+  private renderedGroups: { key: string; y: number; height: number }[] = [];
   private renderedCells: {
     rowId: string;
     fieldId: string;
@@ -261,6 +375,7 @@ export class DatabaseEditor implements TextInputHost {
     documentId: string,
     onState: (state: DatabaseUiState) => void,
     onCellMenu: (request: CellMenuRequest) => void,
+    onFieldMenu: (request: FieldMenuRequest) => void,
     onPresence: (state: { databaseId: string; viewId: string; rowId?: string; fieldId?: string }) => void,
   ) {
     this.stage = stage;
@@ -268,7 +383,15 @@ export class DatabaseEditor implements TextInputHost {
     this.documentId = documentId;
     this.onState = onState;
     this.onCellMenu = onCellMenu;
+    this.onFieldMenu = onFieldMenu;
     this.onPresence = onPresence;
+    this.undoManager = new UndoManager(doc, {
+      mergeInterval: 600,
+      maxUndoSteps: 200,
+    });
+    stage.app.canvas.tabIndex = 0;
+    stage.app.canvas.setAttribute("role", "application");
+    stage.app.canvas.setAttribute("aria-label", "Database canvas");
     this.input.attach(this);
     stage.app.stage.addChild(this.root);
     this.root.addChild(this.background, this.content, this.overlay);
@@ -278,8 +401,17 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
+  setRowMenuHandler(handler: (request: RowMenuRequest) => void): void {
+    this.onRowMenu = handler;
+  }
+
+  setSearchFocusHandler(handler: () => void): void {
+    this.onSearchFocus = handler;
+  }
+
   destroy(): void {
     this.destroyed = true;
+    if (this.queryTimer !== null) window.clearTimeout(this.queryTimer);
     this.unsubscribe?.();
     for (const cleanup of this.cleanups) cleanup();
     this.input.destroy();
@@ -302,13 +434,19 @@ export class DatabaseEditor implements TextInputHost {
 
   setActiveView(viewId: string): void {
     if (!this.snapshot) return;
-    if (!this.snapshot.props.views.some((view) => view.id === viewId)) return;
+    const next = this.snapshot.props.views.find((view) => view.id === viewId);
+    if (!next) return;
     this.activeViewId = viewId;
+    if (next.type === "form") {
+      this.recordOpen = false;
+      this.recordReturnFocus = null;
+    }
     this.activeCell = null;
     this.selectedCell = null;
     this.selectionAnchor = null;
     this.input.blur();
     this.gridScrollY = 0;
+    this.projectionCache = null;
     this.refresh();
   }
 
@@ -325,9 +463,15 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   renameView(name: string): void {
-    const view = this.activeView();
-    if (!view || name.trim().length === 0) return;
-    this.updateActiveView({ ...view, name: name.trim() });
+    const view = this.savedView();
+    if (!view || name.trim().length === 0 || !this.snapshot) return;
+    executeCommand(this.doc, {
+      kind: "renameView",
+      databaseId: this.snapshot.props.id,
+      viewId: view.id,
+      name: name.trim(),
+    });
+    this.refresh();
   }
 
   duplicateActiveView(): void {
@@ -354,8 +498,11 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   deleteActiveView(): void {
-    const view = this.activeView();
+    const view = this.savedView();
     if (!view) return;
+    this.drafts.delete(view.id);
+    this.quickQueries.delete(view.id);
+    this.collapsedGroupsByView.delete(view.id);
     executeCommand(this.doc, {
       kind: "deleteView",
       databaseId: this.snapshot?.props.id ?? "main",
@@ -397,10 +544,7 @@ export class DatabaseEditor implements TextInputHost {
     const ids = new Set(view.config.requiredFieldIds);
     if (required) ids.add(fieldId);
     else ids.delete(fieldId);
-    this.updateActiveView({
-      ...view,
-      config: { ...view.config, requiredFieldIds: [...ids] },
-    } as View);
+    this.setDraft({ requiredFieldIds: [...ids] });
   }
 
   toggleFieldVisibility(fieldId: string): void {
@@ -409,42 +553,613 @@ export class DatabaseEditor implements TextInputHost {
     const ids = view.config.visibleFieldIds.includes(fieldId)
       ? view.config.visibleFieldIds.filter((id) => id !== fieldId)
       : [...view.config.visibleFieldIds, fieldId];
-    this.updateActiveView({
-      ...view,
-      config: { ...view.config, visibleFieldIds: ids },
-    } as View);
+    this.setDraft({ visibleFieldIds: ids });
   }
 
-  setSearchText(text: string): void {
+  toggleFormField(fieldId: string): void {
     const view = this.activeView();
-    if (!view) return;
-    this.updateActiveView({
-      ...view,
-      config: { ...view.config, searchText: text },
-    } as View);
+    if (!view || view.type !== "form") return;
+    const formFieldIds = view.config.formFieldIds.includes(fieldId)
+      ? view.config.formFieldIds.filter((id) => id !== fieldId)
+      : [...view.config.formFieldIds, fieldId];
+    const requiredFieldIds = view.config.requiredFieldIds.filter((id) =>
+      formFieldIds.includes(id),
+    );
+    this.setDraft({ formFieldIds, requiredFieldIds });
+  }
+
+  hideField(fieldId: string): void {
+    const view = this.activeView();
+    if (!view || !view.config.visibleFieldIds.includes(fieldId)) return;
+    const visibleFieldIds = view.config.visibleFieldIds.filter((id) => id !== fieldId);
+    if (this.drafts.has(view.id)) {
+      this.setDraft({ visibleFieldIds });
+      return;
+    }
+    this.patchViewConfig({ visibleFieldIds });
+  }
+
+  saveSearchQuery(): boolean {
+    const view = this.savedView();
+    if (!view || view.type !== "search") return false;
+    const query = this.quickQuery().trim();
+    if (query === view.config.searchText) return false;
+    return this.patchViewConfig({ searchText: query });
   }
 
   setRowHeight(value: number): void {
     const view = this.activeView();
     if (!view || view.type !== "grid") return;
     const rowHeight = Math.max(28, Math.min(96, Math.round(value)));
-    this.rowHeight = rowHeight;
-    this.updateActiveView({
-      ...view,
-      config: { ...view.config, rowHeight },
-    } as View);
+    this.setDraft({ rowHeight });
   }
 
   setFilters(filters: FilterGroup): void {
-    const view = this.activeView();
-    if (!view) return;
-    this.updateActiveView({ ...view, config: { ...view.config, filters } } as View);
+    this.setDraft({ filters });
   }
 
   setSorts(sorts: SortSpec[]): void {
+    this.setDraft({ sorts: sorts.slice(0, 3) });
+  }
+
+  sortField(fieldId: string, direction: "asc" | "desc"): void {
     const view = this.activeView();
     if (!view) return;
-    this.updateActiveView({ ...view, config: { ...view.config, sorts } } as View);
+    const next = view.config.sorts.filter((sort) => sort.fieldId !== fieldId);
+    if (next.length >= 3) next.shift();
+    next.push({ fieldId, direction });
+    if (this.drafts.has(view.id)) this.setDraft({ sorts: next });
+    else this.patchViewConfig({ sorts: next });
+  }
+
+  setGridGroupBy(fieldId: string | null): void {
+    this.setGridGroupByFields(fieldId ? [fieldId] : []);
+  }
+
+  setGridGroupByFields(fields: string[]): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    const next = [...new Set(fields)].slice(0, 3);
+    for (const fieldId of next) {
+      const field = this.fieldsById.get(fieldId);
+      if (!field || field.type !== "singleSelect") return;
+    }
+    this.collapsedGroupsByView.set(view.id, new Set());
+    this.setDraft({
+      groupByFieldIds: next,
+      groupByFieldId: null,
+    });
+  }
+
+  toggleGridGroup(key: string): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid" || resolveGroupFieldIds(view).length === 0) return;
+    const collapsed = this.collapsedGroups(view);
+    if (collapsed.has(key)) collapsed.delete(key);
+    else collapsed.add(key);
+    this.collapsedGroupsByView.set(view.id, collapsed);
+    this.computeLayout();
+    this.render();
+    this.emitState();
+  }
+
+  addConditionalColor(rule: ConditionalColorRule): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    this.setDraft({ conditionalColors: [...(view.config.conditionalColors ?? []), rule] });
+  }
+
+  removeConditionalColor(ruleId: string): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    this.setDraft({
+      conditionalColors: (view.config.conditionalColors ?? []).filter((rule) => rule.id !== ruleId),
+    });
+  }
+
+  clearConditionalColors(): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    this.setDraft({ conditionalColors: [] });
+  }
+
+  setColumnColor(fieldId: string, color: string): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    if (!this.fieldsById.has(fieldId) || !/^#[0-9a-f]{6}$/i.test(color)) return;
+    this.setDraft({
+      columnColors: { ...(view.config.columnColors ?? {}), [fieldId]: color },
+    });
+  }
+
+  removeColumnColor(fieldId: string): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    const colors = { ...(view.config.columnColors ?? {}) };
+    delete colors[fieldId];
+    this.setDraft({ columnColors: colors });
+  }
+
+  clearColumnColors(): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    this.setDraft({ columnColors: {} });
+  }
+
+  private savedView(): View | null {
+    if (!this.snapshot) return null;
+    return (
+      this.snapshot.props.views.find((item) => item.id === this.activeViewId) ??
+      this.snapshot.props.views[0] ??
+      null
+    );
+  }
+
+  private activeView(): View | null {
+    const saved = this.savedView();
+    if (!saved) return null;
+    const draft = this.drafts.get(saved.id);
+    if (!draft) return saved;
+    return {
+      ...saved,
+      config: structuredClone(draft.draft) as unknown as View["config"],
+    } as View;
+  }
+
+  beginDraft(): ViewConfigDraft | null {
+    const view = this.savedView();
+    if (!view) return null;
+    let draft = this.drafts.get(view.id);
+    if (!draft) {
+      draft = createViewDraft(view);
+      this.drafts.set(view.id, draft);
+    }
+    return draft;
+  }
+
+  setDraft(patch: ViewConfigPatch): void {
+    const draft = this.beginDraft();
+    if (!draft) return;
+    applyPatchToDraft(draft, patch);
+    this.projectionCache = null;
+    this.refresh();
+  }
+
+  private patchViewConfig(patch: ViewConfigPatch): boolean {
+    const view = this.savedView();
+    if (!view || !this.snapshot) return false;
+    try {
+      executeCommand(
+        this.doc,
+        {
+          kind: "updateViewConfig",
+          databaseId: this.snapshot.props.id,
+          viewId: view.id,
+          patch,
+        },
+        "view-config",
+      );
+      this.notice = null;
+      this.refresh();
+      return true;
+    } catch (error) {
+      this.notice = error instanceof Error ? error.message : String(error);
+      this.emitState();
+      return false;
+    }
+  }
+
+  applyDraft(force = false): boolean {
+    const view = this.savedView();
+    const draft = view ? this.drafts.get(view.id) : null;
+    if (!view || !draft || !this.snapshot) return false;
+    if (draft.conflicts.size > 0 && !force) {
+      this.notice = "Saved view changed; reload it or apply anyway";
+      this.emitState();
+      return false;
+    }
+    const patch = diffViewDraft(draft);
+    if (Object.keys(patch).length === 0) {
+      this.drafts.delete(view.id);
+      this.refresh();
+      return true;
+    }
+    this.drafts.delete(view.id);
+    try {
+      executeCommand(
+        this.doc,
+        {
+          kind: "updateViewConfig",
+          databaseId: this.snapshot.props.id,
+          viewId: view.id,
+          patch,
+        },
+        "view-config",
+      );
+      this.notice = null;
+      this.refresh();
+      return true;
+    } catch (error) {
+      this.drafts.set(view.id, draft);
+      this.notice = error instanceof Error ? error.message : String(error);
+      this.refresh();
+      return false;
+    }
+  }
+
+  resetDraftToSaved(): void {
+    const view = this.savedView();
+    if (!view) return;
+    const draft = this.drafts.get(view.id);
+    if (!draft) return;
+    resetViewDraft(draft, view.config);
+    this.projectionCache = null;
+    this.refresh();
+  }
+
+  reloadSavedDraft(): void {
+    this.resetDraftToSaved();
+  }
+
+  discardDraft(): void {
+    const view = this.savedView();
+    if (!view) return;
+    this.drafts.delete(view.id);
+    this.projectionCache = null;
+    this.refresh();
+  }
+
+  private reconcileDrafts(views: View[], fields: Field[]): void {
+    for (const [viewId, draft] of this.drafts) {
+      const latest = views.find((view) => view.id === viewId);
+      if (!latest || latest.type !== draft.viewType) {
+        this.drafts.delete(viewId);
+        continue;
+      }
+      reconcileViewDraft(draft, latest.config, fields);
+      if (draft.dirtyKeys.size === 0 && draft.conflicts.size === 0) {
+        this.drafts.delete(viewId);
+      }
+    }
+  }
+
+  private quickQuery(): string {
+    const view = this.activeView();
+    if (!view) return "";
+    const query = this.quickQueries.get(view.id);
+    if (query !== undefined) return query;
+    return view.type === "search" ? view.config.searchText : "";
+  }
+
+  setQuickQuery(value: string): void {
+    const view = this.activeView();
+    if (!view) return;
+    this.quickQueries.set(view.id, value);
+    this.emitState();
+    if (this.queryTimer !== null) window.clearTimeout(this.queryTimer);
+    this.queryTimer = window.setTimeout(() => {
+      this.queryTimer = null;
+      this.projectionCache = null;
+      this.computeLayout();
+      this.render();
+      this.emitState();
+    }, 175);
+  }
+
+  clearQuickQuery(): void {
+    const view = this.activeView();
+    if (!view) return;
+    this.quickQueries.set(view.id, "");
+    if (this.queryTimer !== null) {
+      window.clearTimeout(this.queryTimer);
+      this.queryTimer = null;
+    }
+    this.projectionCache = null;
+    this.computeLayout();
+    this.render();
+    this.emitState();
+  }
+
+  undo(): void {
+    try {
+      this.undoManager.undo();
+      this.projectionCache = null;
+      this.refresh();
+    } catch (error) {
+      this.notice = error instanceof Error ? error.message : String(error);
+      this.emitState();
+    }
+  }
+
+  redo(): void {
+    try {
+      this.undoManager.redo();
+      this.projectionCache = null;
+      this.refresh();
+    } catch (error) {
+      this.notice = error instanceof Error ? error.message : String(error);
+      this.emitState();
+    }
+  }
+
+  canUndo(): boolean {
+    return this.undoManager.canUndo();
+  }
+
+  canRedo(): boolean {
+    return this.undoManager.canRedo();
+  }
+
+  private handleUndoShortcut(event: KeyboardEvent): boolean {
+    const mod = event.metaKey || event.ctrlKey;
+    if (!mod || event.isComposing) return false;
+    const key = event.key.toLowerCase();
+    const localFormDraft = this.activeFormField || (this.activeView()?.type === "form" && Object.keys(this.formCells).length > 0);
+    if (localFormDraft && (key === "z" || key === "y")) return false;
+    if (key === "z") {
+      event.preventDefault();
+      if (event.shiftKey) this.redo();
+      else this.undo();
+      return true;
+    }
+    if (key === "y") {
+      event.preventDefault();
+      this.redo();
+      return true;
+    }
+    return false;
+  }
+
+  openRecordPeek(rowId: string | null = this.selectedRowId): void {
+    if (!this.snapshot || !rowId) return;
+    if (this.activeView()?.type === "form") return;
+    if (!this.snapshot.props.rows.some((row) => row.id === rowId)) return;
+    this.input.commitComposition();
+    this.input.blur();
+    this.recordReturnFocus = {
+      selectedRowId: this.selectedRowId,
+      selectedCell: this.selectedCell ? { ...this.selectedCell } : null,
+      selectionAnchor: this.selectionAnchor ? { ...this.selectionAnchor } : null,
+    };
+    this.recordOpen = true;
+    this.selectedRowId = rowId;
+    const view = this.activeView();
+    const fields = (view?.config.visibleFieldIds ?? [])
+      .map((id) => this.fieldsById.get(id))
+      .filter((field): field is Field => Boolean(field));
+    const first = fields[0] ?? this.snapshot.props.fields[0];
+    if (!this.selectedCell || this.selectedCell.rowId !== rowId) {
+      this.selectedCell = first ? { rowId, fieldId: first.id } : null;
+      this.selectionAnchor = this.selectedCell ? { ...this.selectedCell } : null;
+    }
+    this.activeCell = null;
+    if (view) {
+      this.onPresence({ databaseId: this.snapshot.props.id, viewId: view.id, rowId });
+    }
+    this.render();
+    this.emitState();
+  }
+
+  closeRecordPeek(): void {
+    if (!this.recordOpen) return;
+    this.recordOpen = false;
+    const restore = this.recordReturnFocus;
+    this.recordReturnFocus = null;
+    if (restore && this.snapshot) {
+      const rowExists = (id: string | null) =>
+        Boolean(id && this.snapshot?.props.rows.some((row) => row.id === id));
+      if (rowExists(restore.selectedRowId)) this.selectedRowId = restore.selectedRowId;
+      if (
+        restore.selectedCell &&
+        rowExists(restore.selectedCell.rowId) &&
+        this.fieldsById.has(restore.selectedCell.fieldId)
+      ) {
+        this.selectedCell = { ...restore.selectedCell };
+        this.selectionAnchor = restore.selectionAnchor
+          ? { ...restore.selectionAnchor }
+          : { ...restore.selectedCell };
+      }
+    }
+    if (!this.selectedCell) {
+      const first = this.firstVisibleCell();
+      if (first) {
+        this.selectedCell = first;
+        this.selectionAnchor = { ...first };
+        this.selectedRowId = first.rowId;
+      }
+    }
+    this.activeCell = null;
+    this.refresh();
+    this.refocus();
+  }
+
+  private firstVisibleCell(): { rowId: string; fieldId: string } | null {
+    const view = this.activeView();
+    const row = this.projectionRows()[0]?.row;
+    const field = (view?.config.visibleFieldIds ?? [])
+      .map((id) => this.fieldsById.get(id))
+      .find((item): item is Field => Boolean(item));
+    return row && field ? { rowId: row.id, fieldId: field.id } : null;
+  }
+
+  insertRowRelative(rowId: string, position: "above" | "below"): void {
+    if (!this.snapshot) return;
+    const rows = this.snapshot.props.rows;
+    const index = rows.findIndex((row) => row.id === rowId);
+    if (index < 0) return;
+    const afterId = position === "below" ? rowId : index === 0 ? null : rows[index - 1].id;
+    const row: Row = { id: newBlockId(), createdAt: Date.now(), cells: {} };
+    executeCommand(this.doc, {
+      kind: "insertRow",
+      databaseId: this.snapshot.props.id,
+      row,
+      afterId,
+    });
+    this.selectedRowId = row.id;
+    this.selectedCell = null;
+    this.selectionAnchor = null;
+    this.activeCell = null;
+    this.refresh();
+  }
+
+  duplicateRow(rowId: string): void {
+    if (!this.snapshot) return;
+    const source = this.snapshot.props.rows.find((row) => row.id === rowId);
+    if (!source) return;
+    this.insertClonedRows([source]);
+  }
+
+  duplicateSelectedRows(): void {
+    const rows = this.selectedRowsForActions();
+    if (rows.length > 0) this.insertClonedRows(rows);
+  }
+
+  private insertClonedRows(rows: Row[]): void {
+    if (!this.snapshot || rows.length === 0) return;
+    const clones = rows.map((source) => ({
+      id: newBlockId(),
+      createdAt: Date.now(),
+      cells: structuredClone(source.cells),
+    }));
+    executeCommand(this.doc, {
+      kind: "batch",
+      commands: clones.map((row, index) => ({
+        kind: "insertRow" as const,
+        databaseId: this.snapshot!.props.id,
+        row,
+        afterId: rows[index].id,
+      })),
+    });
+    this.selectedRowId = clones[0].id;
+    this.selectedCell = null;
+    this.selectionAnchor = null;
+    this.activeCell = null;
+    this.refresh();
+  }
+
+  deleteRowById(rowId: string): void {
+    if (!this.snapshot) return;
+    const rows = this.snapshot.props.rows;
+    const index = rows.findIndex((row) => row.id === rowId);
+    const nextRow = index >= 0 ? rows[index + 1] ?? rows[index - 1] ?? null : null;
+    executeCommand(this.doc, {
+      kind: "deleteRow",
+      databaseId: this.snapshot.props.id,
+      rowId,
+    });
+    if (this.selectedRowId === rowId) {
+      this.selectedRowId = nextRow?.id ?? null;
+      this.selectedCell = null;
+      this.selectionAnchor = null;
+      this.activeCell = null;
+    }
+    this.refresh();
+  }
+
+  deleteSelectedRows(): void {
+    const rows = this.selectedRowsForActions();
+    if (!this.snapshot || rows.length === 0) return;
+    executeCommand(this.doc, {
+      kind: "batch",
+      commands: rows.map((row) => ({
+        kind: "deleteRow" as const,
+        databaseId: this.snapshot!.props.id,
+        rowId: row.id,
+      })),
+    });
+    this.selectedRowId = null;
+    this.selectedCell = null;
+    this.selectionAnchor = null;
+    this.activeCell = null;
+    this.refresh();
+  }
+
+  private selectedRowsForActions(): Row[] {
+    if (!this.snapshot) return [];
+    const range = this.gridSelectionRange();
+    if (range) return range.rows;
+    const row = this.snapshot.props.rows.find((item) => item.id === this.selectedRowId);
+    return row ? [row] : [];
+  }
+
+  clearSelectedCells(): void {
+    this.clearGridSelection();
+  }
+
+  clearSelection(): void {
+    this.activeCell = null;
+    this.selectedCell = null;
+    this.selectionAnchor = null;
+    this.input.blur();
+    this.render();
+    this.emitState();
+  }
+
+  addAttachment(rowId: string, fieldId: string, url: string): boolean {
+    const field = this.fieldsById.get(fieldId);
+    if (!field || field.type !== "attachment" || !this.snapshot) return false;
+    if (!/^https?:\/\/\S+$/i.test(url.trim())) return false;
+    const existing = this.snapshot.props.rows.find((row) => row.id === rowId)?.cells[fieldId];
+    const attachment: Attachment = {
+      id: newBlockId(),
+      name: url.split("/").pop() || "File",
+      url: url.trim(),
+      mimeType: "application/octet-stream",
+      size: 0,
+    };
+    const next = Array.isArray(existing) ? [...(existing as Attachment[]), attachment] : [attachment];
+    this.setCellValue(rowId, fieldId, next);
+    return true;
+  }
+
+  removeAttachment(rowId: string, fieldId: string, attachmentId: string): void {
+    if (!this.snapshot) return;
+    const existing = this.snapshot.props.rows.find((row) => row.id === rowId)?.cells[fieldId];
+    if (!Array.isArray(existing)) return;
+    const next = (existing as Attachment[]).filter((item) => item.id !== attachmentId);
+    this.setCellValue(rowId, fieldId, next.length > 0 ? next : []);
+  }
+
+  saveField(field: Field): void {
+    if (!this.snapshot) return;
+    executeCommand(this.doc, {
+      kind: "updateField",
+      databaseId: this.snapshot.props.id,
+      field,
+    });
+    this.refresh();
+  }
+
+  removeSelectOption(fieldId: string, optionId: string): void {
+    const field = this.fieldsById.get(fieldId);
+    if (!field || (field.type !== "singleSelect" && field.type !== "multiSelect") || !this.snapshot) return;
+    const options = field.config.options.filter((option) => option.id !== optionId);
+    const updates: { rowId: string; fieldId: string; value: unknown }[] = [];
+    for (const row of this.snapshot.props.rows) {
+      const value = row.cells[fieldId];
+      if (field.type === "singleSelect" && value === optionId) {
+        updates.push({ rowId: row.id, fieldId, value: null });
+      } else if (field.type === "multiSelect" && Array.isArray(value)) {
+        const selected = value as string[];
+        if (!selected.includes(optionId)) continue;
+        const next = selected.filter((id) => id !== optionId);
+        updates.push({ rowId: row.id, fieldId, value: next.length > 0 ? next : null });
+      }
+    }
+    executeCommand(this.doc, {
+      kind: "batch",
+      commands: [
+        {
+          kind: "updateField",
+          databaseId: this.snapshot.props.id,
+          field: { ...field, config: { options } } as Field,
+        },
+        ...(updates.length > 0
+          ? [{ kind: "updateCells" as const, databaseId: this.snapshot.props.id, updates }]
+          : []),
+      ],
+    });
+    this.refresh();
   }
 
   addRow(cells: Record<string, CellValue> = {}): void {
@@ -465,6 +1180,14 @@ export class DatabaseEditor implements TextInputHost {
       this.activeCell = { rowId: row.id, fieldId: firstField.id, anchor: 0, focus: 0, editing: true };
     }
     this.refresh();
+  }
+
+  duplicateSelectedRow(): void {
+    if (this.selectedRowId) this.duplicateRow(this.selectedRowId);
+  }
+
+  deleteSelectedRow(): void {
+    if (this.selectedRowId) this.deleteRowById(this.selectedRowId);
   }
 
   private rootTitle(): string {
@@ -560,6 +1283,8 @@ export class DatabaseEditor implements TextInputHost {
       this.focusCellInput();
     } else if (this.activeFormField) {
       this.focusFormInput();
+    } else if (this.selectedCell) {
+      this.focusGridInput();
     }
     this.renderOverlay();
     this.stage.render();
@@ -631,10 +1356,32 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   handleKey(event: KeyboardEvent): boolean {
+    if (this.handleUndoShortcut(event)) return true;
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+      if (!this.onSearchFocus) return false;
+      event.preventDefault();
+      this.onSearchFocus();
+      return true;
+    }
+    if (event.key === "Escape" && this.recordOpen && !this.activeCell && !this.activeFormField) {
+      event.preventDefault();
+      this.closeRecordPeek();
+      return true;
+    }
     if (!this.activeCell && !this.activeFormField && this.selectedCell) {
       const isMod = event.metaKey || event.ctrlKey;
       if (!isMod && (event.key === "F2" || event.key === "Enter")) {
         this.beginCellEdit(this.selectedCell.rowId, this.selectedCell.fieldId, true);
+        return true;
+      }
+      if (isMod && event.key === "Enter") {
+        event.preventDefault();
+        this.openRecordPeek(this.selectedCell.rowId);
+        return true;
+      }
+      if (!isMod && event.key === " ") {
+        event.preventDefault();
+        this.openRecordPeek(this.selectedCell.rowId);
         return true;
       }
       if (event.key === "Escape") {
@@ -867,25 +1614,6 @@ export class DatabaseEditor implements TextInputHost {
     );
   }
 
-  private activeView(): View | null {
-    if (!this.snapshot) return null;
-    const view =
-      this.snapshot.props.views.find((item) => item.id === this.activeViewId) ??
-      this.snapshot.props.views[0] ??
-      null;
-    return view;
-  }
-
-  private updateActiveView(next: View): void {
-    if (!this.snapshot) return;
-    executeCommand(this.doc, {
-      kind: "updateView",
-      databaseId: this.snapshot.props.id,
-      view: next,
-    });
-    this.refresh();
-  }
-
   private scheduleCellValue(text: string): void {
     if (!this.activeCell || !this.snapshot) return;
     const field = this.fieldsById.get(this.activeCell.fieldId);
@@ -978,8 +1706,50 @@ export class DatabaseEditor implements TextInputHost {
     if (!this.activeViewId || !props.views.some((view) => view.id === this.activeViewId)) {
       this.activeViewId = props.views[0]?.id ?? null;
     }
-    if (this.activeCell && !props.rows.some((item) => item.id === this.activeCell?.rowId)) {
+    const currentView = props.views.find((view) => view.id === this.activeViewId);
+    if (currentView?.type === "form") {
+      this.recordOpen = false;
+      this.recordReturnFocus = null;
+    }
+    for (const viewId of this.quickQueries.keys()) {
+      if (!props.views.some((view) => view.id === viewId)) this.quickQueries.delete(viewId);
+    }
+    this.reconcileDrafts(props.views, props.fields);
+    this.projectionCache = null;
+
+    const rowExists = (id: string | null) =>
+      Boolean(id && props.rows.some((row) => row.id === id));
+    if (this.selectedRowId && !rowExists(this.selectedRowId)) {
+      this.selectedRowId = null;
+      this.selectedCell = null;
+      this.selectionAnchor = null;
       this.activeCell = null;
+      if (this.recordOpen) {
+        this.recordOpen = false;
+        this.recordReturnFocus = null;
+      }
+    }
+    if (this.activeCell && !rowExists(this.activeCell.rowId)) this.activeCell = null;
+    if (this.selectedCell && !rowExists(this.selectedCell.rowId)) {
+      this.selectedCell = null;
+      this.selectionAnchor = null;
+    }
+    if (this.selectedCell && !this.fieldsById.has(this.selectedCell.fieldId)) {
+      this.selectedCell = null;
+      this.selectionAnchor = null;
+    }
+    if (this.activeCell && !this.fieldsById.has(this.activeCell.fieldId)) {
+      this.activeCell = null;
+    }
+    if (this.recordOpen && !rowExists(this.selectedRowId)) {
+      this.recordOpen = false;
+      this.recordReturnFocus = null;
+      const first = this.firstVisibleCell();
+      if (first) {
+        this.selectedCell = first;
+        this.selectionAnchor = { ...first };
+        this.selectedRowId = first.rowId;
+      }
     }
     this.computeLayout();
   }
@@ -1010,24 +1780,25 @@ export class DatabaseEditor implements TextInputHost {
     const width = Math.max(320, this.stage.width - this.sidePanelWidth);
     const height = this.stage.height;
     const view = this.activeView();
-    const available = Math.max(200, height - TABLE_TOP - 52);
+    const top = TABLE_TOP;
+    const available = Math.max(200, height - top - 52);
     const gutter = width < 700 ? 12 : 40;
     let panelWidth = Math.max(320, width - gutter * 2);
     let panelHeight = available;
     if (view?.type === "grid") {
-      const projected = this.projectionRows().length;
-      const visibleRows = Math.max(3, Math.min(projected, 9));
-      panelHeight = Math.min(available, 58 + HEADER_HEIGHT + 10 + visibleRows * this.rowHeight + 44);
+      const contentHeight = this.gridContentHeight(view);
+      const visibleHeight = Math.min(contentHeight, 9 * this.rowHeight + 6 * GROUP_HEADER_HEIGHT);
+      panelHeight = Math.min(available, 58 + HEADER_HEIGHT + 10 + visibleHeight + 44);
     } else if (view?.type === "form") {
       panelWidth = Math.min(panelWidth, 780);
       panelHeight = Math.min(available, 700);
     }
     this.layout = {
       panelX: (width - panelWidth) / 2,
-      panelY: TABLE_TOP,
+      panelY: top,
       panelWidth,
       panelHeight,
-      contentTop: TABLE_TOP + 88,
+      contentTop: top + 88,
     };
   }
 
@@ -1035,7 +1806,10 @@ export class DatabaseEditor implements TextInputHost {
     this.content.removeChildren().forEach((child) => child.destroy({ children: true }));
     this.overlay.clear();
     this.renderedRows = [];
+    this.renderedGroups = [];
     this.renderedCells = [];
+    this.renderedRecordHandles = [];
+    this.renderedRowHeaders = [];
     this.background.clear();
     this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0xf8f9f5 });
     if (!this.snapshot) return;
@@ -1089,7 +1863,92 @@ export class DatabaseEditor implements TextInputHost {
     if (!this.snapshot) return [];
     const view = this.activeView();
     if (!view) return [];
-    return projectRows(this.snapshot.props, view).rows;
+    if (this.projectionCache) {
+      this.lastProjectionCount = this.projectionCache.length;
+      return this.projectionCache;
+    }
+    const rows = projectRows(this.snapshot.props, view, {
+      query: this.quickQuery(),
+    }).rows;
+    this.projectionCache = rows;
+    this.lastProjectionCount = rows.length;
+    return rows;
+  }
+
+  private collapsedGroups(view: Extract<View, { type: "grid" }>): Set<string> {
+    const local = this.collapsedGroupsByView.get(view.id);
+    if (local) return local;
+    return new Set(view.config.collapsedGroupIds ?? []);
+  }
+
+  private gridContentHeight(view: Extract<View, { type: "grid" }>): number {
+    return this.gridDisplayItems(view, this.projectionRows()).totalHeight;
+  }
+
+  private gridDisplayItems(
+    view: Extract<View, { type: "grid" }>,
+    rows: ProjectedRow[],
+  ): { items: GridDisplayItem[]; totalHeight: number } {
+    const items: GridDisplayItem[] = [];
+    let totalHeight = 0;
+    if (!this.snapshot) return { items, totalHeight };
+    const groups = buildGridGroups(this.snapshot.props, view, {
+      databaseId: this.snapshot.props.id,
+      viewId: view.id,
+      viewType: "grid",
+      rows,
+    });
+    const collapsed = this.collapsedGroups(view);
+    const rowOrder = new Map(rows.map((item, index) => [item.row.id, index]));
+    const appendGroups = (nodes: GridGroup[], level: number, path: string[]) => {
+      for (const group of nodes) {
+        const segment = `${group.fieldId}\u001e${group.key}`;
+        const key =
+          path.length === 0 ? group.key : `${path.join("\u001f")}\u001f${segment}`;
+        items.push({
+          kind: "group",
+          key,
+          label: group.label,
+          color: group.color,
+          count: gridGroupCount(group),
+          level,
+          offset: totalHeight,
+          height: GROUP_HEADER_HEIGHT,
+        });
+        totalHeight += GROUP_HEADER_HEIGHT;
+        if (collapsed.has(key)) continue;
+        const nextPath = [...path, segment];
+        if (group.children.length > 0) {
+          appendGroups(group.children, level + 1, nextPath);
+        } else {
+          for (const row of group.rows) {
+            items.push({
+              kind: "row",
+              row,
+              rowIndex: rowOrder.get(row.row.id) ?? 0,
+              offset: totalHeight,
+              height: this.rowHeight,
+            });
+            totalHeight += this.rowHeight;
+          }
+        }
+      }
+    };
+    if (groups) {
+      appendGroups(groups, 0, []);
+    } else {
+      rows.forEach((row, rowIndex) => {
+        items.push({
+          kind: "row",
+          row,
+          rowIndex,
+          offset: totalHeight,
+          height: this.rowHeight,
+        });
+        totalHeight += this.rowHeight;
+      });
+    }
+    return { items, totalHeight };
   }
 
   private gridColumns(view: Extract<View, { type: "grid" }>, fields: Field[]) {
@@ -1124,11 +1983,8 @@ export class DatabaseEditor implements TextInputHost {
     const tableX = this.layout.panelX;
     const headerY = this.layout.panelY + 58;
     const width = this.layout.panelWidth;
-    const fixedWidth = ROW_NUMBER_WIDTH;
     const columns = this.gridColumns(view, fields);
     const bodyHeight = this.layout.panelHeight - 58 - HEADER_HEIGHT - 10;
-    const maxScroll = Math.max(0, rows.length * this.rowHeight - bodyHeight + this.rowHeight);
-    this.gridScrollY = Math.min(this.gridScrollY, maxScroll);
 
     const header = new Graphics()
       .rect(tableX, headerY, width - 24, HEADER_HEIGHT)
@@ -1147,7 +2003,7 @@ export class DatabaseEditor implements TextInputHost {
       this.content.addChild(
         new Graphics().rect(x, headerY, 1, this.layout.panelHeight - 58).fill({ color: 0xe1e6df }),
       );
-      const label = this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 20);
+      const label = this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 34);
       const text = createText({
         text: label,
         style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
@@ -1155,6 +2011,13 @@ export class DatabaseEditor implements TextInputHost {
       text.x = x + 10;
       text.y = headerY + 14;
       this.content.addChild(text);
+      this.content.addChild(
+        new Graphics()
+          .moveTo(x + columnWidth - 18, headerY + 17)
+          .lineTo(x + columnWidth - 14, headerY + 21)
+          .lineTo(x + columnWidth - 10, headerY + 17)
+          .stroke({ color: 0xa5ac9f, width: 1.3, cap: "round" }),
+      );
       const chip = createText({
         text:
           field.type === "singleSelect"
@@ -1172,16 +2035,30 @@ export class DatabaseEditor implements TextInputHost {
     const selection = this.gridSelectionRange();
     const selectedRowIds = new Set(selection?.rows.map((row) => row.id) ?? []);
     const selectedFieldIds = new Set(selection?.fields.map((field) => field.id) ?? []);
-    const firstRow = Math.floor(this.gridScrollY / this.rowHeight);
-    const offsetY = this.gridScrollY - firstRow * this.rowHeight;
-    const visibleCount = Math.ceil(bodyHeight / this.rowHeight) + 1;
-    for (let index = 0; index < visibleCount; index += 1) {
-      const rowIndex = firstRow + index;
-      const row = rows[rowIndex];
-      if (!row) break;
-      const y = headerY + HEADER_HEIGHT + index * this.rowHeight - offsetY;
+    const conditionalColors = view.config.conditionalColors ?? [];
+    const columnColors = view.config.columnColors ?? {};
+    const collapsedGroups = this.collapsedGroups(view);
+    const { items, totalHeight } = this.gridDisplayItems(view, rows);
+    this.gridScrollY = Math.max(
+      0,
+      Math.min(this.gridScrollY, Math.max(0, totalHeight - bodyHeight)),
+    );
+
+    const drawRow = (row: ProjectedRow, rowIndex: number, y: number) => {
       this.renderedRows.push({ row: row.row, y, height: this.rowHeight });
-      if (index % 2 === 1) {
+      const rowRule = matchingConditionalColor(
+        row.row,
+        conditionalColors.filter((rule) => rule.target === "row"),
+        this.fieldsById,
+      );
+      const rowColor = rowRule ? parseInt(rowRule.color.slice(1), 16) : null;
+      if (rowColor !== null) {
+        this.content.addChild(
+          new Graphics()
+            .rect(tableX, y, width - 24, this.rowHeight)
+            .fill({ color: rowColor, alpha: 0.16 }),
+        );
+      } else if (rowIndex % 2 === 1) {
         this.content.addChild(
           new Graphics().rect(tableX, y, width - 24, this.rowHeight).fill({ color: 0xf8f9f5 }),
         );
@@ -1190,14 +2067,66 @@ export class DatabaseEditor implements TextInputHost {
         text: String(rowIndex + 1),
         style: { fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f },
       });
-      number.x = tableX + 16;
+      number.x = tableX + 10;
       number.y = y + 12;
       this.content.addChild(number);
+      this.renderedRowHeaders.push({
+        rowId: row.row.id,
+        x: tableX,
+        y,
+        width: ROW_NUMBER_WIDTH,
+        height: this.rowHeight,
+      });
+      const handleX = tableX + 34;
+      const handleY = y + this.rowHeight / 2;
+      this.renderedRecordHandles.push({
+        rowId: row.row.id,
+        x: handleX - 5,
+        y,
+        width: 18,
+        height: this.rowHeight,
+      });
+      this.content.addChild(
+        new Graphics()
+          .moveTo(handleX, handleY - 4)
+          .lineTo(handleX + 4, handleY)
+          .lineTo(handleX, handleY + 4)
+          .stroke({ color: 0xa5ac9f, width: 1.2, cap: "round" }),
+      );
       columns.forEach((column) => {
         const { field, x, width: columnWidth } = column;
         const value = row.row.cells[field.id] ?? null;
-        const cellRect = { rowId: row.row.id, fieldId: field.id, x, y, width: columnWidth, height: this.rowHeight };
+        const cellRect = {
+          rowId: row.row.id,
+          fieldId: field.id,
+          x,
+          y,
+          width: columnWidth,
+          height: this.rowHeight,
+        };
         this.renderedCells.push(cellRect);
+        const columnColor = columnColors[field.id];
+        if (columnColor) {
+          this.content.addChild(
+            new Graphics()
+              .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+              .fill({ color: parseInt(columnColor.slice(1), 16), alpha: 0.14 }),
+          );
+        }
+        const cellRule = matchingConditionalColor(
+          row.row,
+          conditionalColors.filter(
+            (rule) => rule.target === "cell" && rule.fieldId === field.id,
+          ),
+          this.fieldsById,
+        );
+        if (cellRule) {
+          this.content.addChild(
+            new Graphics()
+              .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+              .fill({ color: parseInt(cellRule.color.slice(1), 16), alpha: 0.24 }),
+          );
+        }
         const isSelected = selectedRowIds.has(row.row.id) && selectedFieldIds.has(field.id);
         const isFocus =
           this.selectedCell?.rowId === row.row.id && this.selectedCell.fieldId === field.id;
@@ -1223,17 +2152,70 @@ export class DatabaseEditor implements TextInputHost {
       this.content.addChild(
         new Graphics().rect(tableX, y + this.rowHeight, width - 24, 1).fill({ color: 0xe1e6df }),
       );
+    };
+
+    let firstItem = 0;
+    while (
+      firstItem < items.length &&
+      items[firstItem].offset + items[firstItem].height <= this.gridScrollY
+    ) {
+      firstItem += 1;
+    }
+    for (let index = firstItem; index < items.length; index += 1) {
+      const item = items[index];
+      const y = headerY + HEADER_HEIGHT + item.offset - this.gridScrollY;
+      if (y > headerY + HEADER_HEIGHT + bodyHeight) break;
+      if (item.kind === "group") {
+        this.renderedGroups.push({ key: item.key, y, height: GROUP_HEADER_HEIGHT });
+        const groupColor = item.color ? parseInt(item.color.slice(1), 16) : 0xeff2e8;
+        this.content.addChild(
+          new Graphics()
+            .rect(tableX, y, width - 24, GROUP_HEADER_HEIGHT)
+            .fill({ color: groupColor, alpha: item.color ? 0.2 : 1 }),
+        );
+        const levelIndent = item.level * 18;
+        const colorDot = item.color ? parseInt(item.color.slice(1), 16) : 0xa5ac9f;
+        this.content.addChild(
+          new Graphics()
+            .circle(tableX + 30 + levelIndent, y + GROUP_HEADER_HEIGHT / 2, 4)
+            .fill({ color: colorDot }),
+        );
+        const chevron = new Graphics();
+        const cx = tableX + 12 + levelIndent;
+        const cy = y + GROUP_HEADER_HEIGHT / 2;
+        if (collapsedGroups.has(item.key)) {
+          chevron.moveTo(cx, cy - 4).lineTo(cx + 5, cy).lineTo(cx, cy + 4);
+        } else {
+          chevron.moveTo(cx, cy - 2).lineTo(cx + 5, cy + 3).lineTo(cx + 10, cy - 2);
+        }
+        chevron.stroke({ color: 0x6b7860, width: 1.4, cap: "round" });
+        this.content.addChild(chevron);
+        const label = createText({
+          text: `${item.label}  ${item.count}`,
+          style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
+        });
+        label.x = tableX + 42 + levelIndent;
+        label.y = y + 11;
+        this.content.addChild(label);
+        this.content.addChild(
+          new Graphics().rect(tableX, y + GROUP_HEADER_HEIGHT - 1, width - 24, 1).fill({ color: 0xd3dacd }),
+        );
+        continue;
+      }
+      drawRow(item.row, item.rowIndex, y);
     }
 
-    const newRowY = headerY + HEADER_HEIGHT + Math.min(rows.length, visibleCount) * this.rowHeight - offsetY;
+    const newRowY = headerY + HEADER_HEIGHT + totalHeight - this.gridScrollY;
     const plus = createText({
       text: "+ New row",
       style: { fontFamily: CELL_FONT, fontSize: 12, fill: 0x2b6b5e },
     });
     plus.x = tableX + 16;
-    plus.y = Math.min(newRowY + 10, this.layout.panelY + this.layout.panelHeight - 26);
-    this.content.addChild(plus);
-    this.drawScrollbar(bodyHeight, rows.length * this.rowHeight, headerY + HEADER_HEIGHT, this.gridScrollY);
+    plus.y = newRowY + 10;
+    if (plus.y <= this.layout.panelY + this.layout.panelHeight - 26) {
+      this.content.addChild(plus);
+    }
+    this.drawScrollbar(bodyHeight, totalHeight, headerY + HEADER_HEIGHT, this.gridScrollY);
   }
 
   private drawCellValue(field: Field, value: CellValue | undefined, x: number, y: number, width: number): void {
@@ -1280,7 +2262,10 @@ export class DatabaseEditor implements TextInputHost {
       this.content.addChild(placeholder);
       return;
     }
-    const textValue = cellText(field, value ?? null);
+    const textValue =
+      field.type === "number" && typeof value === "number"
+        ? value.toFixed(field.config.precision)
+        : cellText(field, value ?? null);
     const text = createText({
       text: this.truncate(textValue, `${CELL_FONT}|400|13`, width),
       style: {
@@ -1744,10 +2729,15 @@ export class DatabaseEditor implements TextInputHost {
 
   private renderSearch(view: Extract<View, { type: "search" }>): void {
     if (!this.snapshot) return;
+    const query = this.quickQuery().trim();
     const projection = this.projectionRows();
-    const top = this.layout.panelY + 184;
-    if (view.config.searchText.trim().length === 0) {
-      this.drawEmpty("Type above to search every field", this.layout.panelX + 24, top);
+    const top = this.layout.panelY + 88;
+    if (query.length === 0) {
+      this.drawEmpty(
+        "Type in Search to query every field",
+        this.layout.panelX + 24,
+        top,
+      );
       return;
     }
     const count = createText({
@@ -1755,7 +2745,7 @@ export class DatabaseEditor implements TextInputHost {
       style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.8 },
     });
     count.x = this.layout.panelX + 24;
-    count.y = this.layout.panelY + 154;
+    count.y = this.layout.panelY + 62;
     this.content.addChild(count);
     const fields = this.snapshot.props.fields;
     const titleField = fields.find((field) => field.type === "text") ?? fields[0];
@@ -2011,6 +3001,19 @@ export class DatabaseEditor implements TextInputHost {
   private emitState(): void {
     if (!this.snapshot) return;
     const view = this.activeView();
+    const draft = view ? this.drafts.get(view.id) : undefined;
+    const selection = this.gridSelectionRange();
+    const selectedCellCount = selection
+      ? selection.rows.length * selection.fields.length
+      : this.selectedCell
+        ? 1
+        : 0;
+    const selectedRowCount = selection
+      ? selection.rows.length
+      : this.selectedRowId
+        ? 1
+        : 0;
+    const query = this.quickQuery();
     const state: DatabaseUiState = {
       databaseName: this.rootTitle(),
       views: this.snapshot.props.views.map((item) => ({ id: item.id, name: item.name, type: item.type })),
@@ -2019,17 +3022,46 @@ export class DatabaseEditor implements TextInputHost {
       fields: this.snapshot.props.fields,
       rowCount: this.snapshot.props.rows.length,
       rowHeight: this.rowHeight,
-      searchText: view?.config.searchText ?? "",
+      quickQuery: query,
+      projectedRowCount: this.lastProjectionCount,
+      canSaveQuery:
+        view?.type === "search" && query.trim() !== view.config.searchText,
       filters: view?.config.filters ?? { op: "and", rules: [] },
       sorts: view?.config.sorts ?? [],
+      groupByFieldIds:
+        view?.type === "grid" ? resolveGroupFieldIds(view) : [],
+      conditionalColors:
+        view?.type === "grid" ? (view.config.conditionalColors ?? []) : [],
+      columnColors:
+        view?.type === "grid" ? (view.config.columnColors ?? {}) : {},
       visibleFieldIds: view?.config.visibleFieldIds ?? [],
+      formFieldIds: view?.type === "form" ? view.config.formFieldIds : [],
       requiredFieldIds: view?.type === "form" ? view.config.requiredFieldIds : [],
+      coverFieldId: view?.type === "gallery" ? view.config.coverFieldId : null,
+      startFieldId: view?.type === "gantt" ? view.config.startFieldId : null,
+      endFieldId: view?.type === "gantt" ? view.config.endFieldId : null,
+      progressFieldId: view?.type === "gantt" ? view.config.progressFieldId : null,
+      kanbanGroupByFieldId: view?.type === "kanban" ? view.config.groupByFieldId : null,
+      calendarDateFieldId: view?.type === "calendar" ? view.config.dateFieldId : null,
       month: this.month,
       selectedRowId: this.selectedRowId,
       selectedRowCells: {
         ...(this.snapshot.props.rows.find((row) => row.id === this.selectedRowId)?.cells ?? {}),
       },
       selectedFieldId: this.selectedCell?.fieldId ?? null,
+      selectedCellCount,
+      selectedRowCount,
+      recordOpen: this.recordOpen,
+      draftDirtyCount: draft?.dirtyKeys.size ?? 0,
+      draftConflictCount: draft?.conflicts.size ?? 0,
+      draftConflictLabels: draft
+        ? [...draft.conflicts].map((key) => draftKeyLabel(key, this.snapshot!.props.fields))
+        : [],
+      draftViewIds: [...this.drafts.values()]
+        .filter((item) => item.dirtyKeys.size > 0 || item.conflicts.size > 0)
+        .map((item) => item.viewId),
+      canUndo: this.undoManager.canUndo(),
+      canRedo: this.undoManager.canRedo(),
       canDeleteView: this.snapshot.props.views.length > 1,
       canDeleteField: this.snapshot.props.fields.length > 1,
       notice: this.notice,
@@ -2047,7 +3079,8 @@ export class DatabaseEditor implements TextInputHost {
       event.preventDefault();
       const view = this.activeView();
       if (view?.type === "grid") {
-        const max = Math.max(0, this.projectionRows().length * this.rowHeight);
+        const bodyHeight = this.layout.panelHeight - 58 - HEADER_HEIGHT - 10;
+        const max = Math.max(0, this.gridContentHeight(view) - bodyHeight);
         this.gridScrollY = Math.max(0, Math.min(max, this.gridScrollY + event.deltaY));
         this.refresh();
       } else if (view?.type === "form") {
@@ -2081,6 +3114,9 @@ export class DatabaseEditor implements TextInputHost {
       const next = cell ? { rowId: cell.rowId, fieldId: cell.fieldId } : null;
       const changed = next?.rowId !== this.hoveredCell?.rowId || next?.fieldId !== this.hoveredCell?.fieldId;
       let cursor = cell ? "cell" : "default";
+      if (this.renderedGroups.some((item) => point.y >= item.y && point.y <= item.y + item.height)) {
+        cursor = "pointer";
+      }
       if (this.activeView()?.type === "grid") {
         const headerY = this.layout.panelY + 58;
         if (point.y >= headerY && point.y <= headerY + HEADER_HEIGHT) {
@@ -2090,9 +3126,35 @@ export class DatabaseEditor implements TextInputHost {
           for (const column of this.gridColumns(this.activeView() as Extract<View, { type: "grid" }>, fields)) {
             if (Math.abs(point.x - (column.x + column.width)) <= 5) cursor = "col-resize";
           }
+          if (cursor !== "col-resize") {
+            const hit = this.gridColumns(this.activeView() as Extract<View, { type: "grid" }>, fields)
+              .some((column) => point.x >= column.x && point.x <= column.x + column.width);
+            if (hit) cursor = "pointer";
+          }
         }
       }
       this.hoveredCell = next;
+      if (
+        this.renderedRecordHandles.some(
+          (item) =>
+            point.x >= item.x &&
+            point.x <= item.x + item.width &&
+            point.y >= item.y &&
+            point.y <= item.y + item.height,
+        )
+      ) {
+        cursor = "pointer";
+      } else if (
+        this.renderedRowHeaders.some(
+          (item) =>
+            point.x >= item.x &&
+            point.x <= item.x + item.width &&
+            point.y >= item.y &&
+            point.y <= item.y + item.height,
+        )
+      ) {
+        cursor = "context-menu";
+      }
       canvas.style.cursor = cursor;
       if (changed) {
         this.renderOverlay();
@@ -2103,17 +3165,18 @@ export class DatabaseEditor implements TextInputHost {
       if (this.columnDrag) {
         const drag = this.columnDrag;
         this.columnDrag = null;
-        const width = Math.max(80, Math.min(drag.maxWidth, drag.startWidth + screenToLocal(canvas, event).x - drag.startX));
-        const view = this.activeView();
+        const width = Math.max(80, Math.min(2000, drag.maxWidth, drag.startWidth + screenToLocal(canvas, event).x - drag.startX));
+        const view = this.savedView();
         this.columnPreview.clear();
         if (view?.type === "grid") {
-          this.updateActiveView({
-            ...view,
-            config: {
-              ...view.config,
-              fieldWidths: { ...view.config.fieldWidths, [drag.fieldId]: width },
-            },
-          });
+          const draft = this.drafts.get(view.id);
+          if (draft) {
+            setDraftFieldWidth(draft, drag.fieldId, width);
+            this.projectionCache = null;
+            this.refresh();
+          } else {
+            this.patchViewConfig({ fieldWidths: { [drag.fieldId]: width } });
+          }
         }
         return;
       }
@@ -2144,9 +3207,12 @@ export class DatabaseEditor implements TextInputHost {
 
   private bindSelectionClipboard(): void {
     const handler = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const target = event.target as HTMLElement | null;
+      if (target !== this.input.element && isEditableTarget(target)) return;
+      if (this.handleUndoShortcut(event)) return;
       if (!this.selectedCell || this.activeCell || this.activeFormField) return;
       if (this.activeView()?.type !== "grid") return;
-      const target = event.target as HTMLElement | null;
       if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
       const mod = event.metaKey || event.ctrlKey;
       if (!mod) return;
@@ -2312,6 +3378,17 @@ export class DatabaseEditor implements TextInputHost {
     }
 
     if (view.type !== "grid") return;
+    const group = this.renderedGroups.find(
+      (item) =>
+        point.x >= this.layout.panelX &&
+        point.x <= this.layout.panelX + this.layout.panelWidth &&
+        point.y >= item.y &&
+        point.y <= item.y + item.height,
+    );
+    if (group) {
+      this.toggleGridGroup(group.key);
+      return;
+    }
     const headerY = this.layout.panelY + 58;
     if (point.y >= headerY && point.y <= headerY + HEADER_HEIGHT) {
       const fields = view.config.visibleFieldIds
@@ -2333,6 +3410,47 @@ export class DatabaseEditor implements TextInputHost {
         this.render();
         return;
       }
+      const hit = columns.find((column) => point.x >= column.x && point.x <= column.x + column.width);
+      if (hit) {
+        this.input.blur();
+        this.onFieldMenu({
+          fieldId: hit.field.id,
+          x: event.clientX,
+          y: event.clientY,
+        });
+        return;
+      }
+    }
+    const recordHandle = this.renderedRecordHandles.find(
+      (item) =>
+        point.x >= item.x &&
+        point.x <= item.x + item.width &&
+        point.y >= item.y &&
+        point.y <= item.y + item.height,
+    );
+    if (recordHandle) {
+      this.openRecordPeek(recordHandle.rowId);
+      return;
+    }
+    const rowHeader = this.renderedRowHeaders.find(
+      (item) =>
+        point.x >= item.x &&
+        point.x <= item.x + item.width &&
+        point.y >= item.y &&
+        point.y <= item.y + item.height,
+    );
+    if (rowHeader) {
+      this.selectedRowId = rowHeader.rowId;
+      this.activeCell = null;
+      this.input.blur();
+      this.render();
+      this.emitState();
+      this.onRowMenu?.({
+        rowId: rowHeader.rowId,
+        x: event.clientX,
+        y: event.clientY,
+      });
+      return;
     }
     const cell = this.renderedCells.find(
       (item) =>
@@ -2342,7 +3460,7 @@ export class DatabaseEditor implements TextInputHost {
         point.y <= item.y + item.height,
     );
     if (!cell) {
-      const newRow = this.layout.panelY + 58 + HEADER_HEIGHT + Math.min(this.projectionRows().length, 20) * this.rowHeight;
+      const newRow = this.layout.panelY + 58 + HEADER_HEIGHT + this.gridContentHeight(view);
       if (point.y >= newRow - 20) {
         this.addRow();
       } else {
@@ -2410,19 +3528,16 @@ export class DatabaseEditor implements TextInputHost {
       return;
     }
     if (field.type === "attachment") {
-      const url = window.prompt("Attachment URL (https://…)");
-      if (url && /^https?:\/\//i.test(url)) {
-        const existing = this.snapshot.props.rows.find((item) => item.id === cell.rowId)?.cells[field.id];
-        const attachment = {
-          id: newBlockId(),
-          name: url.split("/").pop() || "File",
-          url,
-          mimeType: "application/octet-stream",
-          size: 0,
-        };
-        const next = Array.isArray(existing) ? [...(existing as Attachment[]), attachment] : [attachment];
-        this.setCellValue(cell.rowId, cell.fieldId, next);
-      }
+      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
+      const raw = row?.cells[field.id];
+      this.onCellMenu({
+        kind: "attachment",
+        rowId: cell.rowId,
+        fieldId: cell.fieldId,
+        value: Array.isArray(raw) ? (raw as Attachment[]) : [],
+        x: event.clientX,
+        y: event.clientY,
+      });
       this.refresh();
       return;
     }

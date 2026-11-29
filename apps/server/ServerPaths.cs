@@ -13,7 +13,12 @@ public static class ServerPaths
     /// </summary>
     public static string FindServerProjectDirectory(string contentRootPath)
     {
-        var candidates = new[] { contentRootPath, Directory.GetCurrentDirectory(), AppContext.BaseDirectory };
+        var candidates = new[]
+        {
+            contentRootPath,
+            Directory.GetCurrentDirectory(),
+            AppContext.BaseDirectory,
+        };
         foreach (var candidate in candidates)
         {
             if (string.IsNullOrWhiteSpace(candidate))
@@ -40,7 +45,8 @@ public static class ServerPaths
         }
 
         throw new InvalidOperationException(
-            "Could not locate apps/server/Visionary.Server.csproj from the current content root.");
+            "Could not locate apps/server/Visionary.Server.csproj from the current content root."
+        );
     }
 }
 

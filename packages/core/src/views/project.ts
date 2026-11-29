@@ -2,15 +2,16 @@ import type {
   Attachment,
   CalendarView,
   CellValue,
+  ConditionalColorRule,
   DatabaseData,
   DateField,
   Field,
   FilterGroup,
   FilterRule,
   GanttView,
+  GridView,
   KanbanView,
   Row,
-  SearchView,
   SelectOption,
   SortSpec,
   View,
@@ -43,6 +44,15 @@ export interface KanbanGroup {
   rows: ProjectedRow[];
 }
 
+export interface GridGroup {
+  key: string;
+  fieldId: string;
+  label: string;
+  color: string | null;
+  rows: ProjectedRow[];
+  children: GridGroup[];
+}
+
 export interface CalendarDay {
   date: string;
   rows: ProjectedRow[];
@@ -66,24 +76,55 @@ export interface GanttProjection {
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-export function projectRows(database: DatabaseData, view: View): RowProjection {
+export interface ProjectRowsOptions {
+  /**
+   * Session-local quick query. When present it is the complete query for every
+   * layout and overrides a saved search view query, including with `""`.
+   */
+  query?: string;
+}
+
+/**
+ * Projects rows through `filters → query → sorts`.
+ *
+ * Without `options.query`, a saved `searchText` applies only to dedicated
+ * search views, preserving the pre-quick-query contract for other layouts.
+ */
+export function projectRows(
+  database: DatabaseData,
+  view: View,
+  options: ProjectRowsOptions = {},
+): RowProjection {
   const fieldById = new Map(database.fields.map((field) => [field.id, field]));
   const filtered = database.rows.filter((row) =>
     matchesFilterGroup(row, view.config.filters, fieldById),
   );
+  const query =
+    options.query !== undefined
+      ? normalizeText(options.query.trim())
+      : view.type === "search"
+        ? normalizeText(view.config.searchText.trim())
+        : "";
 
   let projected: ProjectedRow[];
   if (view.type === "search") {
-    projected = searchRows(filtered, database.fields, view as SearchView);
-  } else {
+    projected =
+      query.length === 0
+        ? filtered.map((row) => ({ row, score: 0, matches: [] }))
+        : searchRows(filtered, database.fields, query);
+  } else if (query.length === 0) {
     projected = filtered.map((row) => ({ row, score: 0, matches: [] }));
+  } else {
+    projected = filtered
+      .filter((row) => matchesQuickQuery(row, database.fields, query))
+      .map((row) => ({ row, score: 0, matches: [] }));
   }
 
   const sorts = view.config.sorts;
   if (sorts.length > 0) {
     sortProjectedRows(projected, sorts, fieldById);
-  } else if (view.type !== "search") {
-    // Base row order is already stable from database.rows.
+  } else if (view.type === "search" && query.length > 0) {
+    projected.sort((left, right) => right.score - left.score);
   }
 
   return {
@@ -92,6 +133,18 @@ export function projectRows(database: DatabaseData, view: View): RowProjection {
     viewType: view.type,
     rows: projected,
   };
+}
+
+/** Matches a pre-normalized quick query against every field of a row. */
+export function matchesQuickQuery(row: Row, fields: Field[], query: string): boolean {
+  if (query.length === 0) return true;
+  for (const field of fields) {
+    const value = row.cells[field.id];
+    if (value === null || value === undefined) continue;
+    const text = cellText(field, value);
+    if (text && normalizeText(text).includes(query)) return true;
+  }
+  return false;
 }
 
 export function matchesFilterGroup(
@@ -184,11 +237,10 @@ export function isCellEmpty(value: CellValue | undefined): boolean {
 }
 
 function normalizeText(value: string): string {
-  return value.normalize("NFKC").toLocaleLowerCase();
+  return value.normalize("NFKC").toLowerCase();
 }
 
-function searchRows(rows: Row[], fields: Field[], view: SearchView): ProjectedRow[] {
-  const query = normalizeText(view.config.searchText.trim());
+function searchRows(rows: Row[], fields: Field[], query: string): ProjectedRow[] {
   if (query.length === 0) {
     return rows.map((row) => ({ row, score: 0, matches: [] }));
   }
@@ -216,9 +268,6 @@ function searchRows(rows: Row[], fields: Field[], view: SearchView): ProjectedRo
       });
     }
     if (matches.length > 0) result.push({ row, score, matches });
-  }
-  if (view.config.sorts.length === 0) {
-    result.sort((left, right) => right.score - left.score);
   }
   return result;
 }
@@ -342,6 +391,83 @@ export function buildKanbanGroups(
     else noValue.rows.push(projected);
   }
   return [...groups, noValue];
+}
+
+export function resolveGroupFieldIds(view: {
+  config: { groupByFieldIds?: string[]; groupByFieldId?: string | null };
+}): string[] {
+  if (Array.isArray(view.config.groupByFieldIds)) {
+    return [...new Set(view.config.groupByFieldIds)];
+  }
+  if (view.config.groupByFieldId) return [view.config.groupByFieldId];
+  return [];
+}
+
+export function buildGridGroups(
+  database: DatabaseData,
+  view: GridView,
+  projection: RowProjection,
+): GridGroup[] | null {
+  const fieldIds = resolveGroupFieldIds(view);
+  if (fieldIds.length === 0) return null;
+  const groupFields = fieldIds
+    .map((id) => database.fields.find((field) => field.id === id))
+    .filter((field): field is Extract<Field, { type: "singleSelect" }> =>
+      field?.type === "singleSelect",
+    );
+  if (groupFields.length === 0) return null;
+  const build = (level: number, rows: ProjectedRow[]): GridGroup[] => {
+    const field = groupFields[level];
+    if (!field) return [];
+    const groups: GridGroup[] = field.config.options.map((option) => ({
+      key: option.id,
+      fieldId: field.id,
+      label: option.label,
+      color: option.color,
+      rows: [],
+      children: [],
+    }));
+    const noValue: GridGroup = {
+      key: "__none__",
+      fieldId: field.id,
+      label: "No value",
+      color: null,
+      rows: [],
+      children: [],
+    };
+    for (const projected of rows) {
+      const value = projected.row.cells[field.id];
+      const group = groups.find((item) => item.key === value);
+      if (group) group.rows.push(projected);
+      else noValue.rows.push(projected);
+    }
+    if (noValue.rows.length > 0) groups.push(noValue);
+    if (level < groupFields.length - 1) {
+      for (const group of groups) {
+        const children = build(level + 1, group.rows);
+        group.children = children;
+        group.rows = [];
+      }
+    }
+    return groups;
+  };
+  return build(0, projection.rows);
+}
+
+export function gridGroupCount(group: GridGroup): number {
+  if (group.children.length === 0) return group.rows.length;
+  return group.children.reduce((sum, child) => sum + gridGroupCount(child), 0);
+}
+
+export function matchingConditionalColor(
+  row: Row,
+  rules: ConditionalColorRule[],
+  fieldById: Map<string, Field>,
+): ConditionalColorRule | null {
+  for (const rule of rules) {
+    if (matchesFilterRule(row, rule, fieldById)) return rule;
+  }
+  return null;
 }
 
 export function buildCalendarDays(

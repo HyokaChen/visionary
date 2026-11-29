@@ -99,3 +99,28 @@ textarea {
   outline: 1.5px solid var(--color-deep-teal);
   outline-offset: 2px;
 }
+
+:root {
+  --target-size: 24px;
+}
+
+:where(button, select, textarea, input:not([type="checkbox"], [type="radio"]), [role="button"]) {
+  min-block-size: var(--target-size);
+}
+
+:where(button, [role="button"]) {
+  min-inline-size: var(--target-size);
+}
+
+@media (pointer: coarse) {
+  :root { --target-size: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

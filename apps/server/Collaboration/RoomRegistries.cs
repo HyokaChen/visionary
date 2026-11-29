@@ -10,10 +10,12 @@ namespace Visionary.Server.Collaboration;
 public sealed class DocumentRoomRegistry(
     DocumentStore store,
     TimeProvider timeProvider,
-    ILoggerFactory loggerFactory) : IAsyncDisposable
+    ILoggerFactory loggerFactory
+) : IAsyncDisposable
 {
-    private readonly ConcurrentDictionary<string, Lazy<Task<DocumentRoom>>> _rooms =
-        new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Lazy<Task<DocumentRoom>>> _rooms = new(
+        StringComparer.Ordinal
+    );
     private readonly ILogger<DocumentRoomRegistry> _logger =
         loggerFactory.CreateLogger<DocumentRoomRegistry>();
     private int _disposed;
@@ -22,11 +24,10 @@ public sealed class DocumentRoomRegistry(
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        var lazy = _rooms.GetOrAdd(
-            documentId,
-            id => new Lazy<Task<DocumentRoom>>(
-                () => LoadAsync(id),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+        var lazy = _rooms.GetOrAdd(documentId, id => new Lazy<Task<DocumentRoom>>(
+            () => LoadAsync(id),
+            LazyThreadSafetyMode.ExecutionAndPublication
+        ));
 
         try
         {
@@ -64,8 +65,14 @@ public sealed class DocumentRoomRegistry(
             }
             catch (Exception exception)
             {
-                _logger.LogWarning(exception, "Failed to load room {DocumentId} during checkpoint sweep", entry.Key);
-                _rooms.TryRemove(new KeyValuePair<string, Lazy<Task<DocumentRoom>>>(entry.Key, entry.Value));
+                _logger.LogWarning(
+                    exception,
+                    "Failed to load room {DocumentId} during checkpoint sweep",
+                    entry.Key
+                );
+                _rooms.TryRemove(
+                    new KeyValuePair<string, Lazy<Task<DocumentRoom>>>(entry.Key, entry.Value)
+                );
                 continue;
             }
 
@@ -79,7 +86,11 @@ public sealed class DocumentRoomRegistry(
             }
             catch (Exception exception)
             {
-                _logger.LogWarning(exception, "Checkpoint failed for document {DocumentId}", entry.Key);
+                _logger.LogWarning(
+                    exception,
+                    "Checkpoint failed for document {DocumentId}",
+                    entry.Key
+                );
             }
         }
     }
@@ -93,7 +104,9 @@ public sealed class DocumentRoomRegistry(
 
         foreach (var entry in _rooms.ToArray())
         {
-            _rooms.TryRemove(new KeyValuePair<string, Lazy<Task<DocumentRoom>>>(entry.Key, entry.Value));
+            _rooms.TryRemove(
+                new KeyValuePair<string, Lazy<Task<DocumentRoom>>>(entry.Key, entry.Value)
+            );
             if (!entry.Value.IsValueCreated)
             {
                 continue;
@@ -118,7 +131,8 @@ public sealed class DocumentRoomRegistry(
             store,
             timeProvider,
             loggerFactory.CreateLogger<DocumentRoom>(),
-            CancellationToken.None);
+            CancellationToken.None
+        );
         room.Faulted += OnRoomFaulted;
         return room;
     }
@@ -145,7 +159,11 @@ public sealed class DocumentRoomRegistry(
         }
         catch (Exception exception)
         {
-            _logger.LogWarning(exception, "Failed to dispose faulted room {DocumentId}", room.DocumentId);
+            _logger.LogWarning(
+                exception,
+                "Failed to dispose faulted room {DocumentId}",
+                room.DocumentId
+            );
         }
     }
 }
@@ -153,15 +171,18 @@ public sealed class DocumentRoomRegistry(
 /// <summary>One ephemeral presence room per room id, created on demand.</summary>
 public sealed class EphemeralRoomRegistry(ILoggerFactory loggerFactory) : IAsyncDisposable
 {
-    private readonly ConcurrentDictionary<string, EphemeralRoom> _rooms = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, EphemeralRoom> _rooms = new(
+        StringComparer.Ordinal
+    );
 
     public EphemeralRoom Get(string roomId)
     {
         while (true)
         {
-            var room = _rooms.GetOrAdd(
-                roomId,
-                id => new EphemeralRoom(id, loggerFactory.CreateLogger<EphemeralRoom>()));
+            var room = _rooms.GetOrAdd(roomId, id => new EphemeralRoom(
+                id,
+                loggerFactory.CreateLogger<EphemeralRoom>()
+            ));
             if (!room.IsDisposed)
             {
                 return room;

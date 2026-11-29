@@ -31,7 +31,8 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
     public async Task JoinAsync(
         RoomParticipant participant,
         byte[] version,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -45,14 +46,20 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
                     RoomId,
                     "write",
                     ReadOnlyMemory<byte>.Empty,
-                    ReadOnlyMemory<byte>.Empty),
-                cancellationToken);
+                    ReadOnlyMemory<byte>.Empty
+                ),
+                cancellationToken
+            );
 
             _store.RemoveOutdated();
             var state = _store.EncodeAll();
             if (state is { Length: > 0 })
             {
-                await participant.SendDocUpdateAsync(state, ProtocolBatchId.Random(), cancellationToken);
+                await participant.SendDocUpdateAsync(
+                    state,
+                    ProtocolBatchId.Random(),
+                    cancellationToken
+                );
             }
 
             _participants[participant.Id] = participant;
@@ -67,15 +74,24 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
         RoomParticipant sender,
         IReadOnlyList<byte[]> updates,
         ProtocolBatchId batchId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await _gate.WaitAsync(cancellationToken);
         try
         {
             ThrowIfUnavailable();
-            if (!_participants.TryGetValue(sender.Id, out var member) || !ReferenceEquals(member, sender))
+            if (
+                !_participants.TryGetValue(sender.Id, out var member)
+                || !ReferenceEquals(member, sender)
+            )
             {
-                await TrySendAckAsync(sender, batchId, UpdateStatusCode.PermissionDenied, cancellationToken);
+                await TrySendAckAsync(
+                    sender,
+                    batchId,
+                    UpdateStatusCode.PermissionDenied,
+                    cancellationToken
+                );
                 return;
             }
 
@@ -97,12 +113,20 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
                 _logger.LogWarning(
                     exception,
                     "Rejected invalid ephemeral update for room {RoomId}",
-                    RoomId);
-                await TrySendAckAsync(sender, batchId, UpdateStatusCode.InvalidUpdate, cancellationToken);
+                    RoomId
+                );
+                await TrySendAckAsync(
+                    sender,
+                    batchId,
+                    UpdateStatusCode.InvalidUpdate,
+                    cancellationToken
+                );
                 return;
             }
 
-            if (!await TrySendAckAsync(sender, batchId, UpdateStatusCode.Ok, CancellationToken.None))
+            if (
+                !await TrySendAckAsync(sender, batchId, UpdateStatusCode.Ok, CancellationToken.None)
+            )
             {
                 _participants.Remove(sender.Id);
             }
@@ -180,7 +204,8 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
         RoomParticipant participant,
         ProtocolBatchId batchId,
         UpdateStatusCode status,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         try
         {
@@ -192,7 +217,8 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
             _logger.LogDebug(
                 exception,
                 "Failed to send ephemeral Ack to connection {ConnectionId}",
-                participant.Connection.Id);
+                participant.Connection.Id
+            );
             return false;
         }
     }
@@ -200,10 +226,11 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
     private async Task BroadcastAsync(
         RoomParticipant sender,
         IReadOnlyList<byte[]> updates,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
-        var recipients = _participants.Values
-            .Where(participant => participant.Id != sender.Id)
+        var recipients = _participants
+            .Values.Where(participant => participant.Id != sender.Id)
             .ToArray();
 
         foreach (var update in updates)
@@ -226,7 +253,8 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
                         exception,
                         "Removing connection {ConnectionId} from ephemeral room {RoomId}",
                         recipient.Connection.Id,
-                        RoomId);
+                        RoomId
+                    );
                     _participants.Remove(recipient.Id);
                 }
             }
@@ -235,8 +263,8 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
 
     private void RemoveParticipantsForConnection(Guid connectionId)
     {
-        var stale = _participants.Values
-            .Where(participant => participant.Connection.Id == connectionId)
+        var stale = _participants
+            .Values.Where(participant => participant.Connection.Id == connectionId)
             .Select(participant => participant.Id)
             .ToArray();
         foreach (var participantId in stale)

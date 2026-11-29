@@ -3,14 +3,18 @@ import { createText } from "./pixiText.js";
 import { LoroDoc, UndoManager } from "loro-crdt";
 import type {
   CanvasBlock,
+  CanvasMediaBlock,
   CanvasShapeBlock,
   CanvasTextBlock,
+  DocumentCommand,
   DocumentSnapshot,
   Page,
+  TextMarks,
   Transform,
 } from "@visionary/core";
 import {
   defaultCanvasImageBlock,
+  defaultCanvasMediaBlock,
   defaultCanvasShapeBlock,
   defaultCanvasTextBlock,
   executeCommand,
@@ -32,6 +36,33 @@ import {
 } from "@visionary/pixi-editor";
 import { createRichTextDisplay } from "./textRender.js";
 import { screenToLocal, type PixiStage } from "./pixi.js";
+import {
+  DRAG_THRESHOLD,
+  clamp,
+  computeFitViewport,
+  insertionTransform,
+  panViewport,
+  zoomViewportAt,
+  type Point,
+  type ViewportRect,
+} from "./presentation/viewport.js";
+
+export type PresentationTool =
+  | { kind: "select" }
+  | { kind: "hand" }
+  | { kind: "text" }
+  | { kind: "shape"; shapeKind: CanvasShapeBlock["props"]["shapeKind"] };
+
+export interface PresentationContextMenu {
+  x: number;
+  y: number;
+  kind: "object" | "slide";
+}
+
+export interface PresentationSelectionBar {
+  x: number;
+  y: number;
+}
 
 export interface PresentationUiState {
   slides: { id: string; index: number }[];
@@ -42,13 +73,39 @@ export interface PresentationUiState {
   selectedKind: CanvasBlock["type"] | null;
   selectedVariant: CanvasTextBlock["props"]["variant"] | null;
   selectedFontSize: number;
+  selectedFontFamily: CanvasTextBlock["props"]["fontFamily"] | null;
+  selectedHorizontalAlign: CanvasTextBlock["props"]["horizontalAlign"] | null;
+  selectedVerticalAlign: CanvasTextBlock["props"]["verticalAlign"] | null;
+  selectedBulletLevel: number;
   selectedFill: string;
+  selectedStroke: string;
+  selectedStrokeWidth: number;
   selectedShapeKind: string | null;
+  selectedImageFit: "contain" | "cover" | null;
   selectedTransform: Transform | null;
   selectedOpacity: number;
+  selectedTopLevel: boolean;
+  selectedMediaKind: "video" | "audio" | null;
+  selectedMediaSrc: string | null;
+  selectedMediaFit: "contain" | "cover" | null;
+  selectedMediaLoop: boolean;
+  selectedMediaAutoplay: boolean;
+  selectedMediaMuted: boolean;
+  selectedMediaControls: boolean;
+  selectedMediaPoster: string | null;
+  selectedMediaPlaying: boolean;
+  activeNotes: string;
   canGroup: boolean;
   canUngroup: boolean;
   canDeleteSlide: boolean;
+  activeTool: PresentationTool;
+  zoomPercent: number;
+  cursor: string;
+  contextMenu: PresentationContextMenu | null;
+  selectionBar: PresentationSelectionBar | null;
+  selectedBold: boolean;
+  selectedItalic: boolean;
+  selectedUnderline: boolean;
   presenting: boolean;
 }
 
@@ -66,7 +123,7 @@ type Handle =
   | "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rotate";
 
 interface Gesture {
-  kind: "move" | "resize" | "rotate";
+  kind: "move" | "resize" | "rotate" | "pan";
   startX: number;
   startY: number;
   handle: Handle | null;
@@ -74,6 +131,15 @@ interface Gesture {
   centerX: number;
   centerY: number;
   startAngle: number;
+  startView?: ViewportRect;
+}
+
+interface PendingInsert {
+  tool: Extract<PresentationTool, { kind: "text" } | { kind: "shape" }>;
+  startScreen: Point;
+  startSlide: Point;
+  currentSlide: Point;
+  dragged: boolean;
 }
 
 const RAIL_WIDTH = 172;
@@ -88,6 +154,7 @@ export class PresentationEditor implements TextInputHost {
   private readonly documentId: string;
   private readonly onState: (state: PresentationUiState) => void;
   private readonly onPresence: (slideId: string, blockId: string | null) => void;
+  private readonly onPresenterAction: ((action: "toggle-notes" | "toggle-laser") => void) | undefined;
   private readonly input = new TextInputController();
   private readonly measure = createCanvasMeasure();
   private readonly undoManager: UndoManager;
@@ -98,6 +165,9 @@ export class PresentationEditor implements TextInputHost {
   private readonly overlay = new Graphics();
   private readonly textures = new Map<string, Texture>();
   private readonly pendingImages = new Set<string>();
+  private readonly pendingMedia = new Set<string>();
+  private readonly audioElements = new Map<string, HTMLAudioElement>();
+  private readonly mediaPlaying = new Set<string>();
   private snapshot: DocumentSnapshot | null = null;
   private slides: Page[] = [];
   private activeSlideId: string | null = null;
@@ -109,8 +179,18 @@ export class PresentationEditor implements TextInputHost {
   private scale = 1;
   private originX = 0;
   private originY = 0;
+  private userView: ViewportRect | null = null;
+  private editView: ViewportRect | null = null;
   private railCollapsed = false;
   private inspectorWidth = 0;
+  private bottomHeight = 0;
+  private activeTool: PresentationTool = { kind: "select" };
+  private pendingInsert: PendingInsert | null = null;
+  private cursor = "default";
+  private spaceDown = false;
+  private gestureMoved = false;
+  private contextMenu: PresentationContextMenu | null = null;
+  private selectionBar: PresentationSelectionBar | null = null;
   private previews = new Map<string, Transform>();
   private hoveredId: string | null = null;
   private flat: FlatCanvas[] = [];
@@ -130,22 +210,28 @@ export class PresentationEditor implements TextInputHost {
     documentId: string,
     onState: (state: PresentationUiState) => void,
     onPresence: (slideId: string, blockId: string | null) => void,
+    onPresenterAction?: (action: "toggle-notes" | "toggle-laser") => void,
   ) {
     this.stage = stage;
     this.doc = doc;
     this.documentId = documentId;
     this.onState = onState;
     this.onPresence = onPresence;
+    this.onPresenterAction = onPresenterAction;
     this.undoManager = new UndoManager(doc, { mergeInterval: 600, maxUndoSteps: 200 });
     this.input.attach(this);
     this.stage.app.stage.addChild(this.root);
     this.root.addChild(this.background, this.slideLayer, this.rail, this.overlay);
+    this.stage.app.canvas.tabIndex = 0;
+    this.stage.app.canvas.setAttribute("aria-label", "Presentation canvas");
+    this.computeViewport(true);
     this.bindPointer();
     this.bindKeyboard();
     this.unsubscribeResize = this.stage.onResize(() => {
       if (this.destroyed) return;
-      this.computeViewport();
+      this.computeViewport(false);
       this.render();
+      this.emitState();
     });
     this.unsubscribe = doc.subscribe(() => this.refresh());
     this.refresh();
@@ -159,6 +245,7 @@ export class PresentationEditor implements TextInputHost {
   destroy(): void {
     this.destroyed = true;
     if (this.blinkTimer) window.clearInterval(this.blinkTimer);
+    this.pauseAllMedia();
     this.unsubscribe?.();
     this.unsubscribeResize?.();
     for (const cleanup of this.cleanups) cleanup();
@@ -169,12 +256,56 @@ export class PresentationEditor implements TextInputHost {
 
   setActiveSlide(id: string): void {
     if (!this.slides.some((slide) => slide.id === id)) return;
+    this.pauseAllMedia();
     this.activeSlideId = id;
     this.selectedIds = [];
     this.activeText = null;
     this.editing = false;
+    this.pendingInsert = null;
+    this.activeTool = { kind: "select" };
+    this.contextMenu = null;
     this.input.blur();
+    this.updateCursor(null);
     this.refresh();
+  }
+
+  setTool(tool: PresentationTool): void {
+    if (this.presenting) return;
+    if (this.activeText) this.blurText();
+    this.pendingInsert = null;
+    this.gesture = null;
+    this.gestureMoved = false;
+    this.previews.clear();
+    this.activeTool = tool;
+    if (tool.kind === "text" || tool.kind === "shape") {
+      this.selectedIds = [];
+      this.selectionBar = null;
+    }
+    this.contextMenu = null;
+    this.updateCursor(null);
+    this.render();
+    this.emitState();
+  }
+
+  cancelTool(): void {
+    this.pendingInsert = null;
+    this.gesture = null;
+    this.previews.clear();
+    this.activeTool = { kind: "select" };
+    this.updateCursor(null);
+    this.render();
+    this.emitState();
+  }
+
+  focusCanvas(): void {
+    if (this.presenting) return;
+    this.stage.app.canvas.focus({ preventScroll: true });
+  }
+
+  closeContextMenu(): void {
+    if (!this.contextMenu) return;
+    this.contextMenu = null;
+    this.emitState();
   }
 
   addSlide(): void {
@@ -188,6 +319,8 @@ export class PresentationEditor implements TextInputHost {
     executeCommand(this.doc, { kind: "insertSlide", page });
     this.activeSlideId = page.id;
     this.selectedIds = [];
+    this.activeTool = { kind: "select" };
+    this.contextMenu = null;
     this.refresh();
   }
 
@@ -199,42 +332,20 @@ export class PresentationEditor implements TextInputHost {
     });
     if (result.activeSlideId) this.activeSlideId = result.activeSlideId;
     this.selectedIds = [];
+    this.contextMenu = null;
     this.refresh();
   }
 
   deleteSlide(): void {
     if (!this.activeSlideId) return;
+    this.pauseAllMedia();
     const result = executeCommand(this.doc, {
       kind: "deleteSlide",
       slideId: this.activeSlideId,
     });
     if (result.activeSlideId) this.activeSlideId = result.activeSlideId;
     this.selectedIds = [];
-    this.refresh();
-  }
-
-  addText(): void {
-    const block = defaultCanvasTextBlock();
-    block.text = [];
-    executeCommand(this.doc, {
-      kind: "insertCanvasBlock",
-      slideId: this.requireSlideId(),
-      block,
-    });
-    this.selectedIds = [block.id];
-    this.refresh();
-    this.beginTextEditing(block.id, 0);
-  }
-
-  addShape(shapeKind: CanvasShapeBlock["props"]["shapeKind"] = "rect"): void {
-    const block = defaultCanvasShapeBlock();
-    block.props = { ...block.props, shapeKind };
-    executeCommand(this.doc, {
-      kind: "insertCanvasBlock",
-      slideId: this.requireSlideId(),
-      block,
-    });
-    this.selectedIds = [block.id];
+    this.contextMenu = null;
     this.refresh();
   }
 
@@ -248,37 +359,139 @@ export class PresentationEditor implements TextInputHost {
     this.refresh();
   }
 
+  setSlideNotes(notes: string): void {
+    if (!this.activeSlideId) return;
+    this.setSlideNotesForSlide(this.activeSlideId, notes);
+  }
+
+  setSlideNotesForSlide(slideId: string, notes: string): void {
+    if (!this.slides.some((slide) => slide.id === slideId)) return;
+    executeCommand(this.doc, {
+      kind: "updateSlide",
+      slideId,
+      notes,
+    });
+    this.refresh();
+  }
+
   addImage(src: string): void {
     if (!/^https?:\/\//i.test(src)) return;
     const block = defaultCanvasImageBlock();
     block.props = { ...block.props, src };
+    this.placeBlockAtSlideCenter(block);
+  }
+
+  addMedia(mediaKind: "video" | "audio", src: string): void {
+    if (!/^https?:\/\//i.test(src)) return;
+    const block = defaultCanvasMediaBlock(mediaKind, src);
+    this.placeBlockAtSlideCenter(block);
+    if (mediaKind === "video") void this.loadVideo(block);
+    else this.ensureAudio(block);
+  }
+
+  setMediaFit(fit: "contain" | "cover"): void {
+    this.patchSelectedMedia({ fit });
+  }
+
+  setMediaLoop(loop: boolean): void {
+    this.patchSelectedMedia({ loop });
+  }
+
+  setMediaAutoplay(autoplay: boolean): void {
+    this.patchSelectedMedia({ autoplay });
+  }
+
+  setMediaMuted(muted: boolean): void {
+    this.patchSelectedMedia({ muted });
+  }
+
+  setMediaControls(controls: boolean): void {
+    this.patchSelectedMedia({ controls });
+  }
+
+  setMediaPoster(poster: string): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "media") return;
     executeCommand(this.doc, {
-      kind: "insertCanvasBlock",
+      kind: "updateCanvasBlock",
       slideId: this.requireSlideId(),
-      block,
+      blockId: block.id,
+      patch: { props: { poster } },
     });
-    this.selectedIds = [block.id];
+    if (poster) void this.loadImage(poster);
+    this.refresh();
+  }
+
+  playSelectedMedia(): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "media") return;
+    this.mediaPlaying.add(block.id);
+    try {
+      if (block.props.mediaKind === "audio") {
+        const audio = this.ensureAudio(block);
+        void audio.play().catch(() => this.mediaPlaying.delete(block.id));
+      } else {
+        const video = this.videoElement(block.props.src);
+        if (video) {
+          video.loop = block.props.loop;
+          video.muted = block.props.muted;
+          void video.play().catch(() => this.mediaPlaying.delete(block.id));
+        } else {
+          void this.loadVideo(block, true);
+        }
+      }
+    } catch {
+      this.mediaPlaying.delete(block.id);
+    }
+    this.refresh();
+  }
+
+  pauseSelectedMedia(): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "media") return;
+    this.mediaPlaying.delete(block.id);
+    if (block.props.mediaKind === "audio") {
+      this.audioElements.get(block.id)?.pause();
+    } else {
+      this.videoElement(block.props.src)?.pause();
+    }
     this.refresh();
   }
 
   deleteSelected(): void {
     if (this.activeText) return;
     const slideId = this.requireSlideId();
+    const commands: DocumentCommand[] = [];
     for (const id of this.selectedIds) {
-      executeCommand(this.doc, { kind: "deleteCanvasBlock", slideId, blockId: id });
+      const entry = this.flat.find((item) => item.block.id === id);
+      if (entry?.block.type === "media") {
+        this.audioElements.get(id)?.pause();
+        this.videoElement(entry.block.props.src)?.pause();
+        this.mediaPlaying.delete(id);
+      }
+      commands.push({ kind: "deleteCanvasBlock", slideId, blockId: id });
     }
+    if (commands.length === 0) return;
+    executeCommand(this.doc, commands.length === 1 ? commands[0] : { kind: "batch", commands });
     this.selectedIds = [];
+    this.contextMenu = null;
     this.refresh();
   }
 
   duplicateSelected(): void {
-    if (this.selectedIds.length !== 1) return;
-    const result = executeCommand(this.doc, {
-      kind: "duplicateCanvasBlock",
-      slideId: this.requireSlideId(),
-      blockId: this.selectedIds[0],
-    });
+    if (this.selectedIds.length === 0) return;
+    const slideId = this.requireSlideId();
+    const commands: DocumentCommand[] = this.selectedIds.map((blockId) => ({
+      kind: "duplicateCanvasBlock" as const,
+      slideId,
+      blockId,
+    }));
+    const result = executeCommand(
+      this.doc,
+      commands.length === 1 ? commands[0] : { kind: "batch", commands },
+    );
     if (result.newBlockIds) this.selectedIds = [...result.newBlockIds];
+    this.contextMenu = null;
     this.refresh();
   }
 
@@ -290,6 +503,7 @@ export class PresentationEditor implements TextInputHost {
       blockIds: this.selectedIds,
     });
     if (result.newBlockIds) this.selectedIds = [...result.newBlockIds];
+    this.contextMenu = null;
     this.refresh();
   }
 
@@ -301,24 +515,48 @@ export class PresentationEditor implements TextInputHost {
       blockId: this.selectedIds[0],
     });
     if (result.newBlockIds) this.selectedIds = [...result.newBlockIds];
+    this.contextMenu = null;
     this.refresh();
   }
 
   moveLayer(direction: 1 | -1): void {
-    if (this.selectedIds.length !== 1 || !this.activeSlide()) return;
+    this.arrangeSelection(direction === 1 ? "forward" : "backward");
+  }
+
+  arrangeSelection(action: "front" | "back" | "forward" | "backward"): void {
     const slide = this.activeSlide();
-    if (!slide) return;
-    const id = this.selectedIds[0];
-    const index = slide.children.findIndex((block) => block.id === id);
-    if (index < 0) return;
-    const target = Math.max(0, Math.min(slide.children.length - 1, index + direction));
-    if (target === index) return;
-    executeCommand(this.doc, {
-      kind: "moveCanvasBlock",
-      slideId: slide.id,
-      blockId: id,
-      toIndex: target,
+    if (!slide || this.selectedIds.length === 0) return;
+    const entries = this.selectedIds
+      .map((id) => this.flat.find((item) => item.block.id === id))
+      .filter((entry): entry is FlatCanvas => Boolean(entry));
+    if (entries.length === 0) return;
+    const ordered = [...entries].sort((left, right) => {
+      const leftIndex = this.siblingIndex(left);
+      const rightIndex = this.siblingIndex(right);
+      return action === "back" || action === "backward" || action === "front"
+        ? leftIndex - rightIndex
+        : rightIndex - leftIndex;
     });
+    const commands: DocumentCommand[] = [];
+    for (const entry of ordered) {
+      const index = this.siblingIndex(entry);
+      const siblingCount = this.siblingCount(entry);
+      if (index < 0 || siblingCount === 0) continue;
+      let target = index;
+      if (action === "front") target = siblingCount - 1;
+      else if (action === "back") target = 0;
+      else if (action === "forward") target = Math.min(siblingCount - 1, index + 1);
+      else target = Math.max(0, index - 1);
+      if (target === index) continue;
+      commands.push({
+        kind: "moveCanvasBlock",
+        slideId: slide.id,
+        blockId: entry.block.id,
+        toIndex: target,
+      });
+    }
+    if (commands.length === 0) return;
+    executeCommand(this.doc, commands.length === 1 ? commands[0] : { kind: "batch", commands });
     this.refresh();
   }
 
@@ -379,12 +617,199 @@ export class PresentationEditor implements TextInputHost {
     this.refresh();
   }
 
-  setChrome(railCollapsed: boolean, inspectorWidth: number): void {
-    if (this.railCollapsed === railCollapsed && this.inspectorWidth === inspectorWidth) return;
+  setFontFamily(fontFamily: CanvasTextBlock["props"]["fontFamily"]): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { props: { fontFamily } },
+    });
+    this.refresh();
+  }
+
+  setHorizontalAlign(horizontalAlign: CanvasTextBlock["props"]["horizontalAlign"]): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { props: { horizontalAlign } },
+    });
+    this.refresh();
+  }
+
+  setVerticalAlign(verticalAlign: CanvasTextBlock["props"]["verticalAlign"]): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { props: { verticalAlign } },
+    });
+    this.refresh();
+  }
+
+  setBulletLevel(bulletLevel: number): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { props: { bulletLevel: Math.max(0, Math.min(8, Math.round(bulletLevel))) } },
+    });
+    this.refresh();
+  }
+
+  setStroke(color: string): void {
+    const block = this.selectedBlock();
+    if (!block) return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { style: { ...block.style, stroke: color } },
+    });
+    this.refresh();
+  }
+
+  setStrokeWidth(strokeWidth: number): void {
+    const block = this.selectedBlock();
+    if (!block) return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { style: { ...block.style, strokeWidth: Math.max(0, Math.min(100, strokeWidth)) } },
+    });
+    this.refresh();
+  }
+
+  setImageFit(fit: "contain" | "cover"): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "image") return;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { props: { fit } },
+    });
+    this.refresh();
+  }
+
+  alignSelected(edge: "left" | "center" | "right" | "top" | "middle" | "bottom"): void {
+    const entries = this.selectedEntries();
+    if (entries.length === 0) return;
+    const useSlide = entries.length === 1;
+    const bounds = useSlide
+      ? { minX: 0, minY: 0, maxX: SLIDE_WIDTH, maxY: SLIDE_HEIGHT }
+      : this.selectionBounds(entries);
+    const commands: DocumentCommand[] = [];
+    for (const entry of entries) {
+      const transform = entry.block.transform;
+      let x = transform.x;
+      let y = transform.y;
+      if (edge === "left") x = bounds.minX;
+      if (edge === "center") x = (bounds.minX + bounds.maxX - transform.width) / 2;
+      if (edge === "right") x = bounds.maxX - transform.width;
+      if (edge === "top") y = bounds.minY;
+      if (edge === "middle") y = (bounds.minY + bounds.maxY - transform.height) / 2;
+      if (edge === "bottom") y = bounds.maxY - transform.height;
+      if (x === transform.x && y === transform.y) continue;
+      commands.push({
+        kind: "updateCanvasBlock",
+        slideId: this.requireSlideId(),
+        blockId: entry.block.id,
+        patch: { transform: { ...transform, x, y } },
+      });
+    }
+    if (commands.length === 0) return;
+    executeCommand(this.doc, commands.length === 1 ? commands[0] : { kind: "batch", commands });
+    this.refresh();
+  }
+
+  distributeSelected(axis: "horizontal" | "vertical"): void {
+    const entries = this.selectedEntries();
+    if (entries.length < 3) return;
+    const sorted = [...entries].sort((left, right) =>
+      axis === "horizontal"
+        ? left.block.transform.x + left.block.transform.width / 2 - (right.block.transform.x + right.block.transform.width / 2)
+        : left.block.transform.y + left.block.transform.height / 2 - (right.block.transform.y + right.block.transform.height / 2),
+    );
+    const first = sorted[0].block.transform;
+    const last = sorted[sorted.length - 1].block.transform;
+    const startCenter = axis === "horizontal" ? first.x + first.width / 2 : first.y + first.height / 2;
+    const endCenter = axis === "horizontal" ? last.x + last.width / 2 : last.y + last.height / 2;
+    const step = (endCenter - startCenter) / (sorted.length - 1);
+    const commands: DocumentCommand[] = [];
+    sorted.forEach((entry, index) => {
+      if (index === 0 || index === sorted.length - 1) return;
+      const transform = entry.block.transform;
+      const center = startCenter + step * index;
+      const x = axis === "horizontal" ? center - transform.width / 2 : transform.x;
+      const y = axis === "vertical" ? center - transform.height / 2 : transform.y;
+      if (x === transform.x && y === transform.y) return;
+      commands.push({
+        kind: "updateCanvasBlock",
+        slideId: this.requireSlideId(),
+        blockId: entry.block.id,
+        patch: { transform: { ...transform, x, y } },
+      });
+    });
+    if (commands.length === 0) return;
+    executeCommand(this.doc, { kind: "batch", commands });
+    this.refresh();
+  }
+
+  toggleSelectedMark(mark: "bold" | "italic" | "underline"): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text" || this.selectedIds.length !== 1) return;
+    const length = this.textLength(block);
+    if (length === 0) return;
+    const marks: TextMarks =
+      mark === "bold" ? { bold: true } : mark === "italic" ? { italic: true } : { underline: true };
+    executeCommand(this.doc, this.blockHasMark(block, mark)
+      ? {
+          kind: "unmarkText",
+          target: { kind: "canvasText", slideId: this.requireSlideId(), blockId: block.id },
+          start: 0,
+          end: length,
+          marks: [mark],
+        }
+      : {
+          kind: "markText",
+          target: { kind: "canvasText", slideId: this.requireSlideId(), blockId: block.id },
+          start: 0,
+          end: length,
+          marks,
+        });
+    this.refresh();
+  }
+
+  adjustSelectedFontSize(delta: number): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    this.setFontSize(block.props.fontSize + delta);
+  }
+
+  setChrome(railCollapsed: boolean, inspectorWidth: number, bottomHeight = 0): void {
+    if (
+      this.railCollapsed === railCollapsed &&
+      this.inspectorWidth === inspectorWidth &&
+      this.bottomHeight === bottomHeight
+    ) {
+      return;
+    }
     this.railCollapsed = railCollapsed;
     this.inspectorWidth = inspectorWidth;
-    this.computeViewport();
+    this.bottomHeight = bottomHeight;
+    this.computeViewport(false);
     this.render();
+    this.emitState();
   }
 
   setTransform(patch: Partial<Transform>): void {
@@ -422,24 +847,44 @@ export class PresentationEditor implements TextInputHost {
   }
 
   startPresentation(): void {
-    if (!this.activeSlideId) return;
+    if (!this.activeSlideId || this.presenting) return;
+    this.editView = this.userView;
     this.presenting = true;
     this.activeText = null;
     this.editing = false;
     this.input.blur();
     this.selectedIds = [];
+    this.activeTool = { kind: "select" };
+    this.pendingInsert = null;
+    this.gesture = null;
+    this.previews.clear();
+    this.contextMenu = null;
+    this.computeViewport(true);
     void document.documentElement.requestFullscreen?.().catch(() => undefined);
     this.refresh();
   }
 
   stopPresentation(): void {
+    if (!this.presenting) return;
     this.presenting = false;
+    this.pauseAllMedia();
+    this.userView = this.editView;
+    this.editView = null;
+    this.computeViewport(false);
     if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
     this.refresh();
   }
 
+  toggleFullscreen(): void {
+    if (this.presenting) {
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+      else void document.documentElement.requestFullscreen?.().catch(() => undefined);
+    }
+  }
+
   nextSlide(): void {
     if (!this.presenting) return;
+    this.pauseAllMedia();
     const index = this.slides.findIndex((slide) => slide.id === this.activeSlideId);
     const next = this.slides[Math.min(this.slides.length - 1, index + 1)];
     if (next) {
@@ -450,12 +895,22 @@ export class PresentationEditor implements TextInputHost {
 
   previousSlide(): void {
     if (!this.presenting) return;
+    this.pauseAllMedia();
     const index = this.slides.findIndex((slide) => slide.id === this.activeSlideId);
     const previous = this.slides[Math.max(0, index - 1)];
     if (previous) {
       this.activeSlideId = previous.id;
       this.refresh();
     }
+  }
+
+  goToSlide(index: number): void {
+    if (!this.presenting || this.slides.length === 0) return;
+    this.pauseAllMedia();
+    const slide = this.slides[Math.max(0, Math.min(this.slides.length - 1, index))];
+    if (!slide || slide.id === this.activeSlideId) return;
+    this.activeSlideId = slide.id;
+    this.refresh();
   }
 
   undo(): void {
@@ -572,6 +1027,7 @@ export class PresentationEditor implements TextInputHost {
   focusChanged(focused: boolean): void {
     if (!focused) {
       this.editing = false;
+      this.activeText = null;
       this.render();
     }
   }
@@ -640,6 +1096,74 @@ export class PresentationEditor implements TextInputHost {
     return find(slide.children);
   }
 
+  private selectedEntries(): FlatCanvas[] {
+    return this.selectedIds
+      .map((id) => this.flat.find((entry) => entry.block.id === id))
+      .filter((entry): entry is FlatCanvas => Boolean(entry));
+  }
+
+  private siblingList(entry: FlatCanvas): CanvasBlock[] {
+    const slide = this.activeSlide();
+    if (!slide) return [];
+    if (entry.parentId === null) return slide.children;
+    const parent = this.flat.find((item) => item.block.id === entry.parentId);
+    return parent?.block.type === "group" ? parent.block.children : [];
+  }
+
+  private siblingIndex(entry: FlatCanvas): number {
+    return this.siblingList(entry).findIndex((block) => block.id === entry.block.id);
+  }
+
+  private siblingCount(entry: FlatCanvas): number {
+    return this.siblingList(entry).length;
+  }
+
+  private selectionBounds(entries: FlatCanvas[]): {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+  } {
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const entry of entries) {
+      const transform = entry.block.transform;
+      minX = Math.min(minX, transform.x);
+      minY = Math.min(minY, transform.y);
+      maxX = Math.max(maxX, transform.x + transform.width);
+      maxY = Math.max(maxY, transform.y + transform.height);
+    }
+    return { minX, minY, maxX, maxY };
+  }
+
+  private textLength(block: CanvasTextBlock): number {
+    return block.text.reduce((length, op) => length + op.insert.length, 0);
+  }
+
+  private blockHasMark(block: CanvasTextBlock, mark: keyof TextMarks): boolean {
+    const content = block.text.filter((op) => op.insert.replace(/\n/g, "").length > 0);
+    return content.length > 0 && content.every((op) => Boolean(op.attributes?.[mark]));
+  }
+
+  private placeBlockAtSlideCenter(block: CanvasBlock): void {
+    const transform = block.transform;
+    block.transform = {
+      ...transform,
+      x: Math.round((SLIDE_WIDTH - transform.width) / 2),
+      y: Math.round((SLIDE_HEIGHT - transform.height) / 2),
+    };
+    executeCommand(this.doc, {
+      kind: "insertCanvasBlock",
+      slideId: this.requireSlideId(),
+      block,
+    });
+    this.selectedIds = [block.id];
+    this.activeTool = { kind: "select" };
+    this.refresh();
+  }
+
   private beginTextEditing(blockId: string, offset: number): void {
     this.activeText = { blockId, anchor: offset, focus: offset };
     this.editing = true;
@@ -659,33 +1183,71 @@ export class PresentationEditor implements TextInputHost {
       this.activeText = null;
       this.editing = false;
     }
-    this.computeViewport();
+    if (this.selectedIds.length > 0) {
+      this.selectedIds = this.selectedIds.filter((id) => this.flatBlockExistsBeforeRender(id));
+    }
+    if (this.contextMenu?.kind === "object" && this.selectedIds.length === 0) {
+      this.contextMenu = null;
+    }
     this.render();
     this.emitState();
     if (this.editing) this.focusTextInput();
   }
 
-  private computeViewport(): void {
-    const width = this.stage.width;
-    const height = this.stage.height;
-    if (this.presenting) {
-      const maxWidth = Math.min(940, width * 0.9);
-      const maxHeight = height * 0.72;
-      this.scale = Math.min(maxWidth / SLIDE_WIDTH, maxHeight / SLIDE_HEIGHT);
-      const slideHeight = SLIDE_HEIGHT * this.scale;
-      this.originX = (width - SLIDE_WIDTH * this.scale) / 2;
-      this.originY = Math.max(24, Math.min(height * 0.15, height - slideHeight - 90));
-      return;
-    }
-    const railWidth = this.railCollapsed ? 0 : RAIL_WIDTH;
-    const rightEdge = width - this.inspectorWidth;
-    const availableWidth = Math.max(320, rightEdge - railWidth - 116);
-    const availableHeight = height - 140;
-    this.scale = Math.max(0.1, Math.min(availableWidth / SLIDE_WIDTH, availableHeight / SLIDE_HEIGHT));
-    this.originX =
-      railWidth +
-      Math.max(20, (rightEdge - railWidth - SLIDE_WIDTH * this.scale) / 2);
-    this.originY = 88;
+  private flatBlockExistsBeforeRender(id: string): boolean {
+    const slide = this.activeSlide();
+    if (!slide) return false;
+    const find = (blocks: CanvasBlock[]): boolean =>
+      blocks.some((block) => block.id === id || (block.type === "group" && find(block.children)));
+    return find(slide.children);
+  }
+
+  private computeViewport(resetUserView: boolean): void {
+    if (resetUserView) this.userView = null;
+    const fit = computeFitViewport({
+      width: this.stage.width,
+      height: this.stage.height,
+      railWidth: this.railCollapsed ? 0 : RAIL_WIDTH,
+      inspectorWidth: this.inspectorWidth,
+      bottomHeight: this.bottomHeight,
+      presenting: this.presenting,
+    });
+    const effective = this.presenting ? fit : (this.userView ?? fit);
+    this.scale = effective.scale;
+    this.originX = effective.x;
+    this.originY = effective.y;
+  }
+
+  private applyView(view: ViewportRect): void {
+    this.userView = view;
+    this.scale = view.scale;
+    this.originX = view.x;
+    this.originY = view.y;
+    this.render();
+    this.emitState();
+    if (this.editing) this.focusTextInput();
+  }
+
+  zoomBy(factor: number, point?: Point): void {
+    if (this.presenting) return;
+    const center = point ?? { x: this.stage.width / 2, y: this.stage.height / 2 };
+    this.applyView(
+      zoomViewportAt({ scale: this.scale, x: this.originX, y: this.originY }, center, factor),
+    );
+  }
+
+  zoomTo(scale: number): void {
+    if (this.presenting || !Number.isFinite(scale) || scale <= 0) return;
+    this.zoomBy(scale / this.scale);
+  }
+
+  fitView(): void {
+    if (this.presenting) return;
+    this.userView = null;
+    this.computeViewport(true);
+    this.render();
+    this.emitState();
+    if (this.editing) this.focusTextInput();
   }
 
   private render(): void {
@@ -883,6 +1445,111 @@ export class PresentationEditor implements TextInputHost {
         container.addChild(placeholder);
         void this.loadImage(block.props.src);
       }
+    } else if (block.type === "media") {
+      const width = block.transform.width;
+      const height = block.transform.height;
+      if (block.props.mediaKind === "audio") {
+        const audio = this.ensureAudio(block);
+        audio.loop = block.props.loop;
+        audio.muted = block.props.muted;
+        const playing = this.mediaPlaying.has(block.id);
+        container.addChild(
+          new Graphics()
+            .roundRect(0, 0, width, height, 12)
+            .fill({ color: 0xeff2e8 })
+            .stroke({ color: 0xc5ccb6, width: 1 }),
+        );
+        container.addChild(
+          new Graphics()
+            .roundRect(16, 18, 52, 52, 26)
+            .fill({ color: 0x0a1d08 }),
+        );
+        if (playing) {
+          container.addChild(
+            new Graphics()
+              .rect(33, 31, 6, 26)
+              .rect(45, 31, 6, 26)
+              .fill({ color: 0xfdfefb }),
+          );
+        } else {
+          container.addChild(
+            new Graphics()
+              .poly([35, 30, 35, 58, 57, 44])
+              .fill({ color: 0xfdfefb }),
+          );
+        }
+        const title = createText({
+          text: "AUDIO",
+          style: { fontFamily: "Fragment Mono, monospace", fontSize: 10, fill: 0x6b7860, letterSpacing: 1.2 },
+        });
+        title.x = 82;
+        title.y = 24;
+        container.addChild(title);
+        const label = createText({
+          text: this.mediaLabel(block.props.src),
+          style: { fontFamily: "Inter, sans-serif", fontSize: 16, fill: 0x2b390a },
+        });
+        label.x = 82;
+        label.y = 44;
+        container.addChild(label);
+        container.addChild(
+          new Graphics()
+            .rect(82, 50, Math.max(20, width - 100), 2)
+            .fill({ color: 0xc5ccb6 }),
+        );
+      } else {
+        const playing = this.mediaPlaying.has(block.id);
+        const posterUrl = block.props.poster ?? "";
+        const posterTexture = posterUrl ? this.textures.get(posterUrl) : undefined;
+        const videoTexture = this.textures.get(block.props.src);
+        const texture = !playing && posterTexture ? posterTexture : videoTexture;
+        if (texture) {
+          const sprite = new Sprite(texture);
+          const scale = block.props.fit === "cover"
+            ? Math.max(width / texture.width, height / texture.height)
+            : Math.min(width / texture.width, height / texture.height);
+          sprite.width = texture.width * scale;
+          sprite.height = texture.height * scale;
+          sprite.x = (width - sprite.width) / 2;
+          sprite.y = (height - sprite.height) / 2;
+          container.addChild(sprite);
+        } else {
+          container.addChild(
+            new Graphics()
+              .rect(0, 0, width, height)
+              .fill({ color: 0x2a332a })
+              .stroke({ color: 0x6b7860, width: 1 }),
+          );
+          const placeholder = createText({
+            text: "VIDEO",
+            style: { fontFamily: "Fragment Mono, monospace", fontSize: 11, fill: 0xc5ccb6, letterSpacing: 1.2 },
+          });
+          placeholder.x = 18;
+          placeholder.y = 18;
+          container.addChild(placeholder);
+        }
+        void this.loadVideo(block);
+        if (posterUrl && !posterTexture) void this.loadImage(posterUrl);
+      }
+      if (this.presenting && block.props.autoplay && !this.mediaPlaying.has(block.id)) {
+        if (block.props.mediaKind === "audio") {
+          this.mediaPlaying.add(block.id);
+          const audio = this.audioElements.get(block.id);
+          void audio?.play().catch(() => this.mediaPlaying.delete(block.id));
+        } else {
+          this.playVideoSource(block);
+        }
+      }
+    }
+  }
+
+  private mediaLabel(src: string): string {
+    try {
+      const url = new URL(src);
+      const segment = url.pathname.split("/").filter(Boolean).at(-1);
+      return decodeURIComponent(segment ?? "Audio track");
+    } catch {
+      return "Audio track";
     }
   }
 
@@ -1120,12 +1787,25 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private renderDragGhost(): void {
-    if (this.gesture?.kind !== "move" && !this.selectedIds.length) return;
+    const pending = this.pendingInsert;
+    if (!pending) return;
+    if (!pending.dragged) return;
+    const from = this.slideToScreen(pending.startSlide);
+    const to = this.slideToScreen(pending.currentSlide);
+    const x = Math.min(from.x, to.x);
+    const y = Math.min(from.y, to.y);
+    const width = Math.abs(to.x - from.x);
+    const height = Math.abs(to.y - from.y);
+    this.overlay
+      .rect(x, y, Math.max(1, width), Math.max(1, height))
+      .fill({ color: 0x2b6b5e, alpha: 0.08 })
+      .stroke({ color: 0x2b6b5e, width: 1.5 });
   }
 
   private emitState(): void {
     const slide = this.activeSlide();
     const selected = this.selectedBlock();
+    this.selectionBar = this.computeSelectionBar();
     const state: PresentationUiState = {
       slides: this.slides.map((item, index) => ({ id: item.id, index })),
       activeSlideId: slide?.id ?? "",
@@ -1135,13 +1815,39 @@ export class PresentationEditor implements TextInputHost {
       selectedKind: selected?.type ?? null,
       selectedVariant: selected?.type === "text" ? selected.props.variant : null,
       selectedFontSize: selected?.type === "text" ? selected.props.fontSize : 0,
+      selectedFontFamily: selected?.type === "text" ? selected.props.fontFamily : null,
+      selectedHorizontalAlign: selected?.type === "text" ? selected.props.horizontalAlign : null,
+      selectedVerticalAlign: selected?.type === "text" ? selected.props.verticalAlign : null,
+      selectedBulletLevel: selected?.type === "text" ? selected.props.bulletLevel : 0,
       selectedFill: selected?.style.fill ?? "#0a1d08",
+      selectedStroke: selected?.style.stroke ?? "#374151",
+      selectedStrokeWidth: selected?.style.strokeWidth ?? 2,
       selectedShapeKind: selected?.type === "shape" ? selected.props.shapeKind : null,
+      selectedImageFit: selected?.type === "image" ? selected.props.fit : null,
       selectedTransform: selected ? this.transformOf(selected) : null,
       selectedOpacity: selected?.style.opacity ?? 1,
+      selectedTopLevel: selected ? slide?.children.some((child) => child.id === selected.id) ?? false : false,
+      selectedMediaKind: selected?.type === "media" ? selected.props.mediaKind : null,
+      selectedMediaSrc: selected?.type === "media" ? selected.props.src : null,
+      selectedMediaFit: selected?.type === "media" ? selected.props.fit : null,
+      selectedMediaLoop: selected?.type === "media" ? selected.props.loop : false,
+      selectedMediaAutoplay: selected?.type === "media" ? selected.props.autoplay : false,
+      selectedMediaMuted: selected?.type === "media" ? selected.props.muted : true,
+      selectedMediaControls: selected?.type === "media" ? selected.props.controls : true,
+      selectedMediaPoster: selected?.type === "media" ? (selected.props.poster ?? "") : null,
+      selectedMediaPlaying: selected?.type === "media" ? this.mediaPlaying.has(selected.id) : false,
+      activeNotes: slide?.props.notes ?? "",
       canGroup: this.selectedIds.length >= 2,
       canUngroup: selected?.type === "group",
       canDeleteSlide: this.slides.length > 1,
+      activeTool: { ...this.activeTool },
+      zoomPercent: Math.round(this.scale * 100),
+      cursor: this.cursor,
+      contextMenu: this.contextMenu ? { ...this.contextMenu } : null,
+      selectionBar: this.selectionBar ? { ...this.selectionBar } : null,
+      selectedBold: selected?.type === "text" ? this.blockHasMark(selected, "bold") : false,
+      selectedItalic: selected?.type === "text" ? this.blockHasMark(selected, "italic") : false,
+      selectedUnderline: selected?.type === "text" ? this.blockHasMark(selected, "underline") : false,
       presenting: this.presenting,
     };
     const key = JSON.stringify(state);
@@ -1150,43 +1856,168 @@ export class PresentationEditor implements TextInputHost {
     this.onState(state);
   }
 
+  private computeSelectionBar(): PresentationSelectionBar | null {
+    if (this.presenting || this.selectedIds.length === 0) return null;
+    const entries = this.selectedEntries();
+    if (entries.length === 0) return null;
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const entry of entries) {
+      const bounds = this.screenBounds(entry);
+      minX = Math.min(minX, bounds.minX);
+      minY = Math.min(minY, bounds.minY);
+      maxX = Math.max(maxX, bounds.maxX);
+      maxY = Math.max(maxY, bounds.maxY);
+    }
+    const barWidth = 560;
+    const barHeight = 40;
+    const x = clamp((minX + maxX) / 2 - barWidth / 2, 8, Math.max(8, this.stage.width - barWidth - 8));
+    let y = minY - barHeight - 10;
+    if (y < 64) y = maxY + 12;
+    const maxToolbarY = this.bottomHeight > 0
+      ? this.stage.height - this.bottomHeight - barHeight - 4
+      : this.stage.height - barHeight - 44;
+    y = clamp(y, 64, Math.max(64, maxToolbarY));
+    return { x: Math.round(x), y: Math.round(y) };
+  }
+
   private bindPointer(): void {
     const canvas = this.stage.app.canvas;
     const down = (event: PointerEvent) => this.pointerDown(event);
     const move = (event: PointerEvent) => this.pointerMove(event);
     const up = () => this.pointerUp();
+    const cancel = () => this.cancelInteraction();
+    const context = (event: MouseEvent) => this.openContextMenu(event);
+    const wheel = (event: WheelEvent) => this.onWheel(event);
     canvas.addEventListener("pointerdown", down);
+    canvas.addEventListener("contextmenu", context);
+    canvas.addEventListener("wheel", wheel, { passive: false });
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
     this.cleanups.push(() => {
       canvas.removeEventListener("pointerdown", down);
+      canvas.removeEventListener("contextmenu", context);
+      canvas.removeEventListener("wheel", wheel);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
     });
   }
 
   private bindKeyboard(): void {
     const handler = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+      const target = event.target;
+      const editableTarget =
+        target instanceof Element &&
+        Boolean(target.closest("input, textarea, select, [contenteditable='true'], dialog"));
+      const compositeTarget =
+        editableTarget ||
+        (target instanceof Element &&
+          Boolean(target.closest("button, a, [role='button'], [role='menuitem']")));
       if (this.presenting) {
-        if (["ArrowRight", "PageDown", " ", " "].includes(event.key)) {
+        if (event.key === "F5") {
+          event.preventDefault();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          this.stopPresentation();
+          return;
+        }
+        if (compositeTarget && event.key === " ") return;
+        if (["ArrowRight", "ArrowDown", "PageDown", " "].includes(event.key)) {
           event.preventDefault();
           this.nextSlide();
-        } else if (["ArrowLeft", "PageUp"].includes(event.key)) {
+        } else if (["ArrowLeft", "ArrowUp", "PageUp"].includes(event.key)) {
           event.preventDefault();
           this.previousSlide();
-        } else if (event.key === "Escape") {
-          this.stopPresentation();
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          this.goToSlide(0);
+        } else if (event.key === "End") {
+          event.preventDefault();
+          this.goToSlide(this.slides.length - 1);
         } else if (event.key.toLowerCase() === "f") {
-          void document.documentElement.requestFullscreen?.().catch(() => undefined);
+          event.preventDefault();
+          this.toggleFullscreen();
+        } else if (event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          this.onPresenterAction?.("toggle-notes");
+        } else if (event.key.toLowerCase() === "l") {
+          event.preventDefault();
+          this.onPresenterAction?.("toggle-laser");
         }
         return;
       }
-      if (this.editing || document.activeElement === this.input.element) return;
+      if (event.key === "F5") {
+        event.preventDefault();
+        if (editableTarget || this.editing) return;
+        this.startPresentation();
+        return;
+      }
+      if (event.key === " " && !event.repeat && !this.editing && !compositeTarget) {
+        event.preventDefault();
+        this.spaceDown = true;
+        this.updateCursor();
+        return;
+      }
+      if (this.editing || this.activeText || document.activeElement === this.input.element) return;
       const isMod = event.metaKey || event.ctrlKey;
+      if (isMod && (event.key === "0" || event.key === "1") && !editableTarget) {
+        event.preventDefault();
+        if (event.key === "0") this.fitView();
+        else this.zoomTo(1);
+        return;
+      }
+      if (editableTarget) return;
+      if (isMod && event.key.toLowerCase() === "z" && !this.editing) {
+        event.preventDefault();
+        if (event.shiftKey) this.redo();
+        else this.undo();
+        return;
+      }
+      if (event.key === "Escape") {
+        if (compositeTarget) return;
+        if (this.cancelInteraction()) event.preventDefault();
+        return;
+      }
+      if (compositeTarget) return;
+      if (document.activeElement === this.stage.app.canvas && !isMod && !event.shiftKey) {
+        const key = event.key.toLowerCase();
+        if (key === "v") {
+          event.preventDefault();
+          this.setTool({ kind: "select" });
+          return;
+        }
+        if (key === "h") {
+          event.preventDefault();
+          this.setTool({ kind: "hand" });
+          return;
+        }
+        if (key === "t") {
+          event.preventDefault();
+          this.setTool({ kind: "text" });
+          return;
+        }
+        if (key === "r" || key === "o" || key === "l") {
+          event.preventDefault();
+          this.setTool({
+            kind: "shape",
+            shapeKind: key === "r" ? "rect" : key === "o" ? "ellipse" : "line",
+          });
+          return;
+        }
+      }
       if (event.key === "Delete" || event.key === "Backspace") {
+        if (this.selectedIds.length === 0) return;
         event.preventDefault();
         this.deleteSelected();
-      } else if (event.key.startsWith("Arrow") && this.selectedIds.length === 1) {
+      } else if (event.key.startsWith("Arrow") && this.selectedIds.length > 0) {
+        if (this.gesture) return;
         event.preventDefault();
         const delta = event.shiftKey ? 10 : 1;
         this.nudgeSelected(event.key, delta);
@@ -1200,72 +2031,120 @@ export class PresentationEditor implements TextInputHost {
       } else if (isMod && (event.key === "]" || event.key === "[")) {
         event.preventDefault();
         this.moveLayer(event.key === "]" ? 1 : -1);
-      } else if (isMod && event.key.toLowerCase() === "z") {
-        event.preventDefault();
-        if (event.shiftKey) this.redo();
-        else this.undo();
-      } else if (event.key === "Escape") {
-        this.selectedIds = [];
-        this.activeText = null;
-        this.refresh();
       }
     };
-    window.addEventListener("keydown", handler);
-    this.cleanups.push(() => window.removeEventListener("keydown", handler));
-    const fullscreenHandler = () => {
-      if (this.presenting && !document.fullscreenElement) this.stopPresentation();
+    const keyup = (event: KeyboardEvent) => {
+      if (event.key !== " " || !this.spaceDown) return;
+      this.spaceDown = false;
+      if (this.gesture?.kind !== "pan") this.updateCursor();
     };
-    document.addEventListener("fullscreenchange", fullscreenHandler);
-    this.cleanups.push(() => document.removeEventListener("fullscreenchange", fullscreenHandler));
+    window.addEventListener("keydown", handler);
+    window.addEventListener("keyup", keyup);
+    this.cleanups.push(() => {
+      window.removeEventListener("keydown", handler);
+      window.removeEventListener("keyup", keyup);
+    });
+  }
+
+  private cancelInteraction(): boolean {
+    if (this.gesture) {
+      const gesture = this.gesture;
+      if (gesture.kind === "pan" && gesture.startView) {
+        this.userView = gesture.startView;
+        this.scale = gesture.startView.scale;
+        this.originX = gesture.startView.x;
+        this.originY = gesture.startView.y;
+      }
+      this.gesture = null;
+      this.gestureMoved = false;
+      this.previews.clear();
+      this.updateCursor();
+      this.render();
+      this.emitState();
+      return true;
+    }
+    if (this.contextMenu) {
+      this.closeContextMenu();
+      return true;
+    }
+    if (this.pendingInsert || this.activeTool.kind !== "select") {
+      this.cancelTool();
+      return true;
+    }
+    if (this.activeText) {
+      this.blurText();
+      return true;
+    }
+    if (this.selectedIds.length > 0) {
+      this.selectedIds = [];
+      this.refresh();
+      return true;
+    }
+    return false;
   }
 
   private nudgeSelected(key: string, delta: number): void {
-    const block = this.selectedBlock();
-    if (!block) return;
-    const current = this.transformOf(block);
-    const next = {
-      ...current,
-      x: current.x + (key === "ArrowLeft" ? -delta : key === "ArrowRight" ? delta : 0),
-      y: current.y + (key === "ArrowUp" ? -delta : key === "ArrowDown" ? delta : 0),
-    };
-    executeCommand(this.doc, {
-      kind: "updateCanvasBlock",
-      slideId: this.requireSlideId(),
-      blockId: block.id,
-      patch: { transform: next },
-    });
+    const entries = this.selectedEntries();
+    if (entries.length === 0) return;
+    const dx = key === "ArrowLeft" ? -delta : key === "ArrowRight" ? delta : 0;
+    const dy = key === "ArrowUp" ? -delta : key === "ArrowDown" ? delta : 0;
+    const commands: DocumentCommand[] = [];
+    for (const entry of entries) {
+      const current = entry.block.transform;
+      commands.push({
+        kind: "updateCanvasBlock",
+        slideId: this.requireSlideId(),
+        blockId: entry.block.id,
+        patch: { transform: { ...current, x: current.x + dx, y: current.y + dy } },
+      });
+    }
+    executeCommand(this.doc, commands.length === 1 ? commands[0] : { kind: "batch", commands });
     this.refresh();
   }
 
   private pointerDown(event: PointerEvent): void {
     if (!this.slides.length) return;
-    const screen = screenToLocal(this.stage.app.canvas, event);
-    event.preventDefault();
     if (this.presenting) {
-      this.nextSlide();
+      if (event.button === 0) {
+        event.preventDefault();
+        this.nextSlide();
+      }
       return;
     }
+    if (event.button !== 0 && event.button !== 1) return;
+    const screen = screenToLocal(this.stage.app.canvas, event);
+    if (this.contextMenu) this.closeContextMenu();
+    this.stage.app.canvas.focus({ preventScroll: true });
     if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
-      const index = Math.max(
-        0,
-        Math.min(this.slides.length - 1, Math.floor((screen.y - 24) / 86)),
-      );
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const index = clamp(Math.floor((screen.y - 46) / 86), 0, this.slides.length - 1);
       const slide = this.slides[index];
       if (slide) this.setActiveSlide(slide.id);
       return;
     }
-    if (this.activeText) {
-      this.blurText();
+    if (event.button === 1 || this.spaceDown || this.activeTool.kind === "hand") {
+      event.preventDefault();
+      this.startPan(screen);
+      return;
+    }
+    event.preventDefault();
+    if (this.activeText) this.blurText();
+    if (this.activeTool.kind === "text" || this.activeTool.kind === "shape") {
+      this.beginInsertion(screen);
+      return;
     }
     const handle = this.hitHandle(screen);
     if (handle) {
-      this.startGesture(handle, screen, event);
+      this.startGesture(handle, screen);
       return;
     }
     const hit = this.hitTest(screen);
     if (!hit) {
-      this.selectedIds = [];
-      this.refresh();
+      if (this.selectedIds.length > 0) {
+        this.selectedIds = [];
+        this.refresh();
+      }
       return;
     }
     const topEntry = this.topLevelEntry(hit);
@@ -1293,19 +2172,122 @@ export class PresentationEditor implements TextInputHost {
       this.beginTextEditing(topEntry.block.id, this.textOffsetAt(topEntry, screen));
       return;
     }
-    this.startGesture(null, screen, event);
+    if (isDoubleClick && topEntry.block.type === "media") {
+      this.lastHit = null;
+      this.selectedIds = [topEntry.block.id];
+      if (this.mediaPlaying.has(topEntry.block.id)) this.pauseSelectedMedia();
+      else this.playSelectedMedia();
+      return;
+    }
+    this.startGesture(null, screen);
     this.refresh();
+    this.updateCursor();
+  }
+
+  private beginInsertion(screen: Point): void {
+    if (this.activeTool.kind !== "text" && this.activeTool.kind !== "shape") return;
+    const startSlide = this.screenToSlide(screen);
+    if (
+      startSlide.x < 0 ||
+      startSlide.y < 0 ||
+      startSlide.x > SLIDE_WIDTH ||
+      startSlide.y > SLIDE_HEIGHT
+    ) {
+      return;
+    }
+    this.pendingInsert = {
+      tool: this.activeTool,
+      startScreen: { ...screen },
+      startSlide,
+      currentSlide: { ...startSlide },
+      dragged: false,
+    };
+    this.updateCursor();
+  }
+
+  private finishInsertion(): void {
+    const pending = this.pendingInsert;
+    if (!pending) return;
+    this.pendingInsert = null;
+    let block: CanvasBlock;
+    if (pending.tool.kind === "text") {
+      block = defaultCanvasTextBlock();
+      block.text = [];
+    } else {
+      block = defaultCanvasShapeBlock();
+      block.props = { ...block.props, shapeKind: pending.tool.shapeKind };
+    }
+    block.transform = insertionTransform(
+      pending.startSlide,
+      pending.currentSlide,
+      { width: block.transform.width, height: block.transform.height },
+      pending.dragged,
+      SLIDE_WIDTH,
+      SLIDE_HEIGHT,
+    );
+    executeCommand(this.doc, {
+      kind: "insertCanvasBlock",
+      slideId: this.requireSlideId(),
+      block,
+    });
+    this.selectedIds = [block.id];
+    this.activeTool = { kind: "select" };
+    this.updateCursor();
+    this.refresh();
+    if (block.type === "text") this.beginTextEditing(block.id, 0);
+  }
+
+  private startPan(screen: Point): void {
+    const startView = { scale: this.scale, x: this.originX, y: this.originY };
+    this.gesture = {
+      kind: "pan",
+      startX: screen.x,
+      startY: screen.y,
+      handle: null,
+      startTransforms: new Map(),
+      centerX: 0,
+      centerY: 0,
+      startAngle: 0,
+      startView,
+    };
+    this.gestureMoved = false;
+    this.hoveredId = null;
+    this.updateCursor();
   }
 
   private pointerMove(event: PointerEvent): void {
     const screen = screenToLocal(this.stage.app.canvas, event);
+    if (this.presenting) return;
+    if (this.pendingInsert) {
+      const point = this.screenToSlide(screen);
+      this.pendingInsert.currentSlide = {
+        x: clamp(point.x, 0, SLIDE_WIDTH),
+        y: clamp(point.y, 0, SLIDE_HEIGHT),
+      };
+      this.pendingInsert.dragged =
+        Math.hypot(
+          screen.x - this.pendingInsert.startScreen.x,
+          screen.y - this.pendingInsert.startScreen.y,
+        ) >= DRAG_THRESHOLD;
+      this.render();
+      return;
+    }
     if (!this.gesture) {
-      if (this.presenting) return;
+      if (this.spaceDown || this.activeTool.kind === "hand" || this.activeTool.kind === "text" || this.activeTool.kind === "shape") {
+        if (this.hoveredId) {
+          this.hoveredId = null;
+          this.overlay.clear();
+          this.renderSelection();
+          this.stage.render();
+        }
+        this.updateCursor();
+        return;
+      }
       const entry = this.hitTest(screen);
       const next = entry ? this.topLevelEntry(entry)?.block.id ?? null : null;
       if (next !== this.hoveredId) {
         this.hoveredId = next;
-        this.stage.app.canvas.style.cursor = next ? "move" : "default";
+        this.updateCursor();
         this.overlay.clear();
         this.renderSelection();
         this.renderEditingOverlay();
@@ -1313,6 +2295,29 @@ export class PresentationEditor implements TextInputHost {
         this.stage.render();
       }
       return;
+    }
+    if (this.gesture.kind === "pan") {
+      const startView = this.gesture.startView;
+      if (!startView) return;
+      const view = panViewport(
+        startView,
+        screen.x - this.gesture.startX,
+        screen.y - this.gesture.startY,
+      );
+      this.userView = view;
+      this.scale = view.scale;
+      this.originX = view.x;
+      this.originY = view.y;
+      this.render();
+      this.emitState();
+      return;
+    }
+    if (!this.gestureMoved) {
+      if (Math.hypot(screen.x - this.gesture.startX, screen.y - this.gesture.startY) < DRAG_THRESHOLD) {
+        return;
+      }
+      this.gestureMoved = true;
+      this.updateCursor();
     }
     const point = this.screenToSlide(screen);
     const start = this.screenToSlide({ x: this.gesture.startX, y: this.gesture.startY });
@@ -1344,25 +2349,42 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private pointerUp(): void {
+    if (this.pendingInsert) {
+      this.finishInsertion();
+      return;
+    }
     if (!this.gesture) return;
     const gesture = this.gesture;
     this.gesture = null;
-    if (this.previews.size > 0) {
-      for (const [id, transform] of this.previews) {
-        executeCommand(this.doc, {
-          kind: "updateCanvasBlock",
-          slideId: this.requireSlideId(),
-          blockId: id,
-          patch: { transform },
-        });
-      }
-      this.previews.clear();
+    if (gesture.kind === "pan") {
+      this.gestureMoved = false;
+      this.updateCursor();
+      this.render();
+      this.emitState();
+      return;
     }
+    this.gestureMoved = false;
+    if (this.previews.size === 0) {
+      this.updateCursor();
+      this.render();
+      return;
+    }
+    const commands: DocumentCommand[] = [];
+    for (const [id, transform] of this.previews) {
+      commands.push({
+        kind: "updateCanvasBlock",
+        slideId: this.requireSlideId(),
+        blockId: id,
+        patch: { transform },
+      });
+    }
+    this.previews.clear();
+    executeCommand(this.doc, commands.length === 1 ? commands[0] : { kind: "batch", commands });
     this.refresh();
-    void gesture;
+    this.updateCursor();
   }
 
-  private startGesture(handle: Handle | null, screen: { x: number; y: number }, event: PointerEvent): void {
+  private startGesture(handle: Handle | null, screen: Point): void {
     if (this.selectedIds.length === 0) return;
     const transforms = new Map<string, Transform>();
     for (const id of this.selectedIds) {
@@ -1371,12 +2393,12 @@ export class PresentationEditor implements TextInputHost {
       transforms.set(id, { ...entry.block.transform });
     }
     if (transforms.size === 0) return;
-    const first = this.selectedBlock();
-    if (!first) return;
-    const entry = this.flat.find((item) => item.block.id === first.id);
-    const center = entry
-      ? applyMatrix(entry.world, { x: entry.width / 2, y: entry.height / 2 })
-      : { x: first.transform.x, y: first.transform.y };
+    const firstEntry = this.flat.find((item) => item.block.id === this.selectedIds[0]);
+    if (!firstEntry) return;
+    const center = applyMatrix(firstEntry.world, {
+      x: firstEntry.width / 2,
+      y: firstEntry.height / 2,
+    });
     const slidePoint = this.screenToSlide(screen);
     this.gesture = {
       kind: handle === "rotate" ? "rotate" : handle ? "resize" : "move",
@@ -1388,7 +2410,70 @@ export class PresentationEditor implements TextInputHost {
       centerY: center.y,
       startAngle: (Math.atan2(slidePoint.y - center.y, slidePoint.x - center.x) * 180) / Math.PI,
     };
-    void event;
+    this.gestureMoved = false;
+    this.updateCursor();
+  }
+
+  private updateCursor(hoverId?: string | null): void {
+    if (hoverId !== undefined) this.hoveredId = hoverId;
+    const previous = this.cursor;
+    let next = "default";
+    if (this.presenting) next = "default";
+    else if (this.gesture?.kind === "pan") next = "grabbing";
+    else if (this.spaceDown || this.activeTool.kind === "hand") next = "grab";
+    else if (this.pendingInsert || this.activeTool.kind === "text" || this.activeTool.kind === "shape") next = "crosshair";
+    else if (this.gesture) next = "move";
+    else if (this.hoveredId) next = "move";
+    this.cursor = next;
+    this.stage.app.canvas.style.cursor = next;
+    if (previous !== next) this.emitState();
+  }
+
+  private onWheel(event: WheelEvent): void {
+    if (this.presenting) return;
+    event.preventDefault();
+    const screen = screenToLocal(this.stage.app.canvas, event);
+    if (event.ctrlKey || event.metaKey) {
+      const factor = clamp(Math.exp(-event.deltaY * 0.0015), 0.2, 5);
+      this.applyView(
+        zoomViewportAt({ scale: this.scale, x: this.originX, y: this.originY }, screen, factor),
+      );
+      return;
+    }
+    const horizontal = event.shiftKey;
+    const dx = horizontal ? (event.deltaX !== 0 ? event.deltaX : event.deltaY) : event.deltaX;
+    const dy = horizontal ? 0 : event.deltaY;
+    this.applyView(panViewport({ scale: this.scale, x: this.originX, y: this.originY }, -dx, -dy));
+  }
+
+  private openContextMenu(event: MouseEvent): void {
+    if (this.presenting) return;
+    event.preventDefault();
+    const screen = screenToLocal(this.stage.app.canvas, event);
+    if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
+      const index = clamp(Math.floor((screen.y - 46) / 86), 0, this.slides.length - 1);
+      const slide = this.slides[index];
+      if (slide) this.setActiveSlide(slide.id);
+      this.contextMenu = { x: screen.x, y: screen.y, kind: "slide" };
+      this.emitState();
+      return;
+    }
+    if (this.activeText) this.blurText();
+    const hit = this.hitTest(screen);
+    const topEntry = hit ? this.topLevelEntry(hit) : null;
+    if (topEntry) {
+      if (!this.selectedIds.includes(topEntry.block.id)) {
+        this.selectedIds = [topEntry.block.id];
+      }
+      this.onPresence(this.requireSlideId(), topEntry.block.id);
+      this.contextMenu = { x: screen.x, y: screen.y, kind: "object" };
+    } else {
+      this.selectedIds = [];
+      this.contextMenu = { x: screen.x, y: screen.y, kind: "slide" };
+    }
+    this.hoveredId = null;
+    this.refresh();
+    this.stage.app.canvas.focus({ preventScroll: true });
   }
 
   private resizeTransform(transform: Transform, handle: Handle, dx: number, dy: number): Transform {
@@ -1519,6 +2604,103 @@ export class PresentationEditor implements TextInputHost {
       },
       { start: this.activeText.anchor, end: this.activeText.focus },
     );
+  }
+
+  private patchSelectedMedia(patch: Partial<CanvasMediaBlock["props"]>): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "media") return;
+    const props = { ...block.props, ...patch };
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId: block.id,
+      patch: { props },
+    });
+    if (props.mediaKind === "audio") {
+      const audio = this.audioElements.get(block.id);
+      if (audio) {
+        audio.loop = props.loop;
+        audio.muted = props.muted;
+      }
+    } else {
+      const video = this.videoElement(props.src);
+      if (video) {
+        video.loop = props.loop;
+        video.muted = props.muted;
+      }
+    }
+    this.refresh();
+  }
+
+  private ensureAudio(block: CanvasMediaBlock): HTMLAudioElement {
+    let audio = this.audioElements.get(block.id);
+    if (!audio) {
+      audio = new Audio(block.props.src);
+      audio.preload = "auto";
+      audio.loop = block.props.loop;
+      audio.muted = block.props.muted;
+      audio.addEventListener("ended", () => {
+        this.mediaPlaying.delete(block.id);
+        this.refresh();
+      });
+      this.audioElements.set(block.id, audio);
+    }
+    return audio;
+  }
+
+  private videoElement(src: string): HTMLVideoElement | null {
+    const texture = this.textures.get(src);
+    const source = texture?.source as { resource?: unknown } | undefined;
+    return source?.resource instanceof HTMLVideoElement ? source.resource : null;
+  }
+
+  private async loadVideo(block: CanvasMediaBlock, autoplay = false): Promise<void> {
+    const url = block.props.src;
+    if (!url || this.textures.has(url) || this.pendingMedia.has(url)) {
+      if (autoplay) this.playVideoSource(block);
+      return;
+    }
+    this.pendingMedia.add(url);
+    try {
+      const texture = await Assets.load<Texture>({
+        src: url,
+        data: {
+          autoPlay: false,
+          loop: block.props.loop,
+          muted: block.props.muted,
+          playsinline: true,
+          preload: true,
+          updateFPS: 30,
+        },
+      });
+      this.textures.set(url, texture);
+      if (!this.destroyed) {
+        if (autoplay || (this.presenting && block.props.autoplay)) this.playVideoSource(block);
+        this.refresh();
+      }
+    } catch {
+      // Keep the media placeholder for failed or CORS-blocked videos.
+    } finally {
+      this.pendingMedia.delete(url);
+    }
+  }
+
+  private playVideoSource(block: CanvasMediaBlock): void {
+    const video = this.videoElement(block.props.src);
+    if (!video) return;
+    video.loop = block.props.loop;
+    video.muted = block.props.muted;
+    this.mediaPlaying.add(block.id);
+    void video.play().catch(() => this.mediaPlaying.delete(block.id));
+  }
+
+  private pauseAllMedia(): void {
+    for (const audio of this.audioElements.values()) audio.pause();
+    for (const texture of this.textures.values()) {
+      const source = texture.source as { resource?: unknown } | undefined;
+      if (source?.resource instanceof HTMLVideoElement) source.resource.pause();
+    }
+    this.mediaPlaying.clear();
   }
 
   private async loadImage(url: string): Promise<void> {

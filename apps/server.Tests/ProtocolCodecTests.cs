@@ -4,35 +4,43 @@ namespace Visionary.Server.Tests;
 
 public sealed class ProtocolCodecTests
 {
-    public static TheoryData<string, string> OfficialFixtures => new()
-    {
-        { "join-request", "254c4f5204646f63310000020102" },
-        { "join-response-ok", "254c4f5204646f6331010577726974650303040500" },
-        { "join-error-version", "254c4f5204646f6331020107756e6b6e6f776e0109" },
-        { "join-error-app", "254550480172027f04626f6f6d024531" },
-        { "doc-update", "254c4f5204646f6331030202010201030102030405060708" },
-        { "fragment-header", "254c4f5204646f633104010203040506070802e0a712" },
-        { "fragment", "254c4f5204646f63310501020304050607080102aabb" },
-        { "ack", "254c4f5204646f633108010203040506070800" },
-        { "ack-timeout", "2545504804646f633108ffffffffffffffff07" },
-        { "leave", "254c4f5204646f633107" },
-        { "room-error", "254c4f5204646f633106020765766963746564" },
-    };
+    public static TheoryData<string, string> OfficialFixtures =>
+        new()
+        {
+            { "join-request", "254c4f5204646f63310000020102" },
+            { "join-response-ok", "254c4f5204646f6331010577726974650303040500" },
+            { "join-error-version", "254c4f5204646f6331020107756e6b6e6f776e0109" },
+            { "join-error-app", "254550480172027f04626f6f6d024531" },
+            { "doc-update", "254c4f5204646f6331030202010201030102030405060708" },
+            { "fragment-header", "254c4f5204646f633104010203040506070802e0a712" },
+            { "fragment", "254c4f5204646f63310501020304050607080102aabb" },
+            { "ack", "254c4f5204646f633108010203040506070800" },
+            { "ack-timeout", "2545504804646f633108ffffffffffffffff07" },
+            { "leave", "254c4f5204646f633107" },
+            { "room-error", "254c4f5204646f633106020765766963746564" },
+        };
 
-    public static TheoryData<string, ProtocolMessageType> FixtureTypes => new()
-    {
-        { "254c4f5204646f63310000020102", ProtocolMessageType.JoinRequest },
-        { "254c4f5204646f6331010577726974650303040500", ProtocolMessageType.JoinResponseOk },
-        { "254c4f5204646f6331020107756e6b6e6f776e0109", ProtocolMessageType.JoinError },
-        { "254550480172027f04626f6f6d024531", ProtocolMessageType.JoinError },
-        { "254c4f5204646f6331030202010201030102030405060708", ProtocolMessageType.DocUpdate },
-        { "254c4f5204646f633104010203040506070802e0a712", ProtocolMessageType.DocUpdateFragmentHeader },
-        { "254c4f5204646f63310501020304050607080102aabb", ProtocolMessageType.DocUpdateFragment },
-        { "254c4f5204646f633108010203040506070800", ProtocolMessageType.Ack },
-        { "2545504804646f633108ffffffffffffffff07", ProtocolMessageType.Ack },
-        { "254c4f5204646f633107", ProtocolMessageType.Leave },
-        { "254c4f5204646f633106020765766963746564", ProtocolMessageType.RoomError },
-    };
+    public static TheoryData<string, ProtocolMessageType> FixtureTypes =>
+        new()
+        {
+            { "254c4f5204646f63310000020102", ProtocolMessageType.JoinRequest },
+            { "254c4f5204646f6331010577726974650303040500", ProtocolMessageType.JoinResponseOk },
+            { "254c4f5204646f6331020107756e6b6e6f776e0109", ProtocolMessageType.JoinError },
+            { "254550480172027f04626f6f6d024531", ProtocolMessageType.JoinError },
+            { "254c4f5204646f6331030202010201030102030405060708", ProtocolMessageType.DocUpdate },
+            {
+                "254c4f5204646f633104010203040506070802e0a712",
+                ProtocolMessageType.DocUpdateFragmentHeader
+            },
+            {
+                "254c4f5204646f63310501020304050607080102aabb",
+                ProtocolMessageType.DocUpdateFragment
+            },
+            { "254c4f5204646f633108010203040506070800", ProtocolMessageType.Ack },
+            { "2545504804646f633108ffffffffffffffff07", ProtocolMessageType.Ack },
+            { "254c4f5204646f633107", ProtocolMessageType.Leave },
+            { "254c4f5204646f633106020765766963746564", ProtocolMessageType.RoomError },
+        };
 
     [Fact]
     public void DecodesJoinRequestFields()
@@ -48,7 +56,9 @@ public sealed class ProtocolCodecTests
     [Fact]
     public void DecodesJoinErrorVersionAndReceiverVersion()
     {
-        var message = Assert.IsType<JoinErrorMessage>(Decode("254c4f5204646f6331020107756e6b6e6f776e0109"));
+        var message = Assert.IsType<JoinErrorMessage>(
+            Decode("254c4f5204646f6331020107756e6b6e6f776e0109")
+        );
 
         Assert.Equal(JoinErrorCode.VersionUnknown, message.Code);
         Assert.Equal("unknown", message.Message);
@@ -58,7 +68,9 @@ public sealed class ProtocolCodecTests
     [Fact]
     public void DecodesDocUpdateFields()
     {
-        var message = Assert.IsType<DocUpdateMessage>(Decode("254c4f5204646f6331030202010201030102030405060708"));
+        var message = Assert.IsType<DocUpdateMessage>(
+            Decode("254c4f5204646f6331030202010201030102030405060708")
+        );
 
         Assert.Equal(2, message.Updates.Count);
         Assert.Equal(new byte[] { 1, 2 }, message.Updates[0]);
@@ -74,7 +86,8 @@ public sealed class ProtocolCodecTests
         var encoded = LoroProtocolCodec.Encode(message);
         Assert.True(
             Convert.ToHexString(encoded).Equals(hex, StringComparison.OrdinalIgnoreCase),
-            $"{name}: expected {hex}, got {Convert.ToHexString(encoded)}");
+            $"{name}: expected {hex}, got {Convert.ToHexString(encoded)}"
+        );
     }
 
     [Theory]
@@ -119,8 +132,9 @@ public sealed class ProtocolCodecTests
         message.Add((byte)ProtocolMessageType.Leave);
 
         Assert.Throws<ProtocolException>(() => LoroProtocolCodec.Decode(message.ToArray()));
-        Assert.Throws<ProtocolException>(() => LoroProtocolCodec.Encode(
-            new LeaveMessage(CrdtProtocolType.Loro, new string('a', 129))));
+        Assert.Throws<ProtocolException>(() =>
+            LoroProtocolCodec.Encode(new LeaveMessage(CrdtProtocolType.Loro, new string('a', 129)))
+        );
     }
 
     [Fact]
@@ -131,10 +145,12 @@ public sealed class ProtocolCodecTests
             "doc1",
             ProtocolBatchId.FromBytes([1, 2, 3, 4, 5, 6, 7, 8]),
             uint.MaxValue,
-            uint.MaxValue);
+            uint.MaxValue
+        );
 
         var decoded = Assert.IsType<DocUpdateFragmentHeaderMessage>(
-            LoroProtocolCodec.Decode(LoroProtocolCodec.Encode(message)));
+            LoroProtocolCodec.Decode(LoroProtocolCodec.Encode(message))
+        );
 
         Assert.Equal(uint.MaxValue, decoded.FragmentCount);
         Assert.Equal(uint.MaxValue, decoded.TotalSizeBytes);
@@ -148,7 +164,10 @@ public sealed class ProtocolCodecTests
         var batchId = ProtocolBatchId.FromBytes([1, 2, 3, 4, 5, 6, 7, 8]);
         var message = new DocUpdateMessage(CrdtProtocolType.Loro, "doc1", [update], batchId);
 
-        Assert.Equal(LoroProtocolCodec.MaxMessageSize, LoroProtocolCodec.GetEncodedDocUpdateSize("doc1", update));
+        Assert.Equal(
+            LoroProtocolCodec.MaxMessageSize,
+            LoroProtocolCodec.GetEncodedDocUpdateSize("doc1", update)
+        );
         var encoded = LoroProtocolCodec.Encode(message);
         Assert.Equal(LoroProtocolCodec.MaxMessageSize, encoded.Length);
 
@@ -165,10 +184,13 @@ public sealed class ProtocolCodecTests
             CrdtProtocolType.Loro,
             "doc1",
             [update],
-            ProtocolBatchId.FromBytes([1, 2, 3, 4, 5, 6, 7, 8]));
+            ProtocolBatchId.FromBytes([1, 2, 3, 4, 5, 6, 7, 8])
+        );
 
         Assert.Throws<ProtocolMessageTooLargeException>(() => LoroProtocolCodec.Encode(message));
-        Assert.Throws<ProtocolMessageTooLargeException>(() => LoroProtocolCodec.Decode(new byte[LoroProtocolCodec.MaxMessageSize + 1]));
+        Assert.Throws<ProtocolMessageTooLargeException>(() =>
+            LoroProtocolCodec.Decode(new byte[LoroProtocolCodec.MaxMessageSize + 1])
+        );
     }
 
     [Fact]
@@ -198,7 +220,9 @@ public sealed class ProtocolCodecTests
         var offset = 0;
         foreach (var fragment in fragments)
         {
-            Assert.True(LoroProtocolCodec.Encode(fragment).Length <= LoroProtocolCodec.MaxMessageSize);
+            Assert.True(
+                LoroProtocolCodec.Encode(fragment).Length <= LoroProtocolCodec.MaxMessageSize
+            );
             fragment.Fragment.Span.CopyTo(reassembled.AsSpan(offset));
             offset += fragment.Fragment.Length;
         }
@@ -214,7 +238,8 @@ public sealed class ProtocolCodecTests
             CrdtProtocolType.Loro,
             "doc1",
             update,
-            ProtocolBatchId.Random());
+            ProtocolBatchId.Random()
+        );
 
         var docUpdate = Assert.IsType<DocUpdateMessage>(Assert.Single(messages));
         Assert.Single(docUpdate.Updates);

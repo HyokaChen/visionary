@@ -40,6 +40,7 @@ export class TextInputController {
     textarea.autocapitalize = "off";
     textarea.spellcheck = false;
     textarea.setAttribute("aria-label", "Document text input");
+    textarea.tabIndex = -1;
     textarea.style.position = "fixed";
     textarea.style.left = "0";
     textarea.style.top = "0";

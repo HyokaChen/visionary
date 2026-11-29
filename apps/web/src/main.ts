@@ -5,6 +5,7 @@ import App from "./App.vue";
 const HomePage = () => import("./pages/HomePage.vue");
 const DocumentPage = () => import("./pages/DocumentPage.vue");
 import "./styles.css";
+import { menuDirective, toolbarDirective } from "./interaction/keyboard";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -15,4 +16,9 @@ const router = createRouter({
   ],
 });
 
-createApp(App).use(createPinia()).use(router).mount("#app");
+createApp(App)
+  .use(createPinia())
+  .use(router)
+  .directive("toolbar", toolbarDirective)
+  .directive("menu", menuDirective)
+  .mount("#app");

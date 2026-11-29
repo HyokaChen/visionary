@@ -26,27 +26,32 @@ public sealed class RoomParticipant
     public ValueTask SendDocUpdateAsync(
         byte[] update,
         ProtocolBatchId batchId,
-        CancellationToken cancellationToken) =>
-        Connection.SendDocUpdateAsync(Crdt, RoomId, update, batchId, cancellationToken);
+        CancellationToken cancellationToken
+    ) => Connection.SendDocUpdateAsync(Crdt, RoomId, update, batchId, cancellationToken);
 
     public ValueTask SendAckAsync(
         ProtocolBatchId refId,
         UpdateStatusCode status,
-        CancellationToken cancellationToken) =>
-        Connection.SendAckAsync(Crdt, RoomId, refId, status, cancellationToken);
+        CancellationToken cancellationToken
+    ) => Connection.SendAckAsync(Crdt, RoomId, refId, status, cancellationToken);
 }
 
 public interface ICollaborationRoom
 {
     string RoomId { get; }
 
-    Task JoinAsync(RoomParticipant participant, byte[] version, CancellationToken cancellationToken);
+    Task JoinAsync(
+        RoomParticipant participant,
+        byte[] version,
+        CancellationToken cancellationToken
+    );
 
     Task ApplyUpdateAsync(
         RoomParticipant sender,
         IReadOnlyList<byte[]> updates,
         ProtocolBatchId batchId,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken
+    );
 
     Task LeaveAsync(RoomParticipant participant, CancellationToken cancellationToken);
 }
@@ -58,9 +63,7 @@ public sealed class VersionUnknownException(byte[] serverVersion, Exception? inn
 }
 
 public sealed class DocumentRoomFaultedException(string message, Exception? innerException = null)
-    : Exception(message, innerException)
-{
-}
+    : Exception(message, innerException) { }
 
 public sealed class DocumentNotFoundException(string documentId)
     : Exception($"Document '{documentId}' was not found.")

@@ -19,42 +19,44 @@ namespace Visionary.Server.Persistence.Migrations
                     Kind = table.Column<string>(type: "TEXT", nullable: false),
                     Snapshot = table.Column<byte[]>(type: "BLOB", nullable: false),
                     Pending = table.Column<byte[]>(type: "BLOB", nullable: true),
-                    UpdatedAt = table.Column<string>(type: "TEXT", nullable: false)
+                    UpdatedAt = table.Column<string>(type: "TEXT", nullable: false),
                 },
                 constraints: table =>
                 {
                     table.PrimaryKey("PK_Documents", x => x.Id);
-                });
+                }
+            );
 
             migrationBuilder.CreateTable(
                 name: "DocumentUpdates",
                 columns: table => new
                 {
-                    Id = table.Column<long>(type: "INTEGER", nullable: false)
+                    Id = table
+                        .Column<long>(type: "INTEGER", nullable: false)
                         .Annotation("Sqlite:Autoincrement", true),
                     DocumentId = table.Column<string>(type: "TEXT", nullable: false),
                     Payload = table.Column<byte[]>(type: "BLOB", nullable: false),
-                    ReceivedAt = table.Column<string>(type: "TEXT", nullable: false)
+                    ReceivedAt = table.Column<string>(type: "TEXT", nullable: false),
                 },
                 constraints: table =>
                 {
                     table.PrimaryKey("PK_DocumentUpdates", x => x.Id);
-                });
+                }
+            );
 
             migrationBuilder.CreateIndex(
                 name: "IX_DocumentUpdates_DocumentId",
                 table: "DocumentUpdates",
-                column: "DocumentId");
+                column: "DocumentId"
+            );
         }
 
         /// <inheritdoc />
         protected override void Down(MigrationBuilder migrationBuilder)
         {
-            migrationBuilder.DropTable(
-                name: "Documents");
+            migrationBuilder.DropTable(name: "Documents");
 
-            migrationBuilder.DropTable(
-                name: "DocumentUpdates");
+            migrationBuilder.DropTable(name: "DocumentUpdates");
         }
     }
 }

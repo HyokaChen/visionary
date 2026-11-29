@@ -12,17 +12,18 @@ public static class LoroProtocolCodec
     public const int MaxMessageSize = 256 * 1024;
     public const int MaxRoomIdLength = 128;
 
-    private static ReadOnlySpan<byte> Magic(CrdtProtocolType type) => type switch
-    {
-        CrdtProtocolType.Loro => "%LOR"u8,
-        CrdtProtocolType.EphemeralStore => "%EPH"u8,
-        CrdtProtocolType.EphemeralStorePersisted => "%EPS"u8,
-        CrdtProtocolType.Yjs => "%YJS"u8,
-        CrdtProtocolType.YjsAwareness => "%YAW"u8,
-        CrdtProtocolType.Elo => "%ELO"u8,
-        CrdtProtocolType.Flock => "%FLO"u8,
-        _ => throw new ProtocolException($"Unknown CRDT type: {type}."),
-    };
+    private static ReadOnlySpan<byte> Magic(CrdtProtocolType type) =>
+        type switch
+        {
+            CrdtProtocolType.Loro => "%LOR"u8,
+            CrdtProtocolType.EphemeralStore => "%EPH"u8,
+            CrdtProtocolType.EphemeralStorePersisted => "%EPS"u8,
+            CrdtProtocolType.Yjs => "%YJS"u8,
+            CrdtProtocolType.YjsAwareness => "%YAW"u8,
+            CrdtProtocolType.Elo => "%ELO"u8,
+            CrdtProtocolType.Flock => "%FLO"u8,
+            _ => throw new ProtocolException($"Unknown CRDT type: {type}."),
+        };
 
     public static byte[] Encode(ProtocolMessage message)
     {
@@ -53,7 +54,10 @@ public static class LoroProtocolCodec
             case JoinErrorMessage joinError:
                 writer.WriteByte((byte)joinError.Code);
                 writer.WriteVarString(joinError.Message);
-                if (joinError.Code == JoinErrorCode.VersionUnknown && joinError.ReceiverVersion is { } receiverVersion)
+                if (
+                    joinError.Code == JoinErrorCode.VersionUnknown
+                    && joinError.ReceiverVersion is { } receiverVersion
+                )
                 {
                     writer.WriteVarBytes(receiverVersion.Span);
                 }
@@ -112,7 +116,8 @@ public static class LoroProtocolCodec
         if (data.Length > MaxMessageSize)
         {
             throw new ProtocolMessageTooLargeException(
-                $"Message size {data.Length} exceeds maximum {MaxMessageSize}.");
+                $"Message size {data.Length} exceeds maximum {MaxMessageSize}."
+            );
         }
 
         var reader = new Reader(data);
@@ -134,7 +139,12 @@ public static class LoroProtocolCodec
         switch (type)
         {
             case ProtocolMessageType.JoinRequest:
-                return new JoinRequestMessage(crdt, roomId, reader.ReadVarBytes(), reader.ReadVarBytes());
+                return new JoinRequestMessage(
+                    crdt,
+                    roomId,
+                    reader.ReadVarBytes(),
+                    reader.ReadVarBytes()
+                );
 
             case ProtocolMessageType.JoinResponseOk:
             {
@@ -149,7 +159,8 @@ public static class LoroProtocolCodec
                     roomId,
                     permission,
                     reader.ReadVarBytes(),
-                    reader.ReadVarBytes());
+                    reader.ReadVarBytes()
+                );
             }
 
             case ProtocolMessageType.JoinError:
@@ -171,7 +182,14 @@ public static class LoroProtocolCodec
                     appCode = reader.ReadVarString();
                 }
 
-                return new JoinErrorMessage(crdt, roomId, code, errorMessage, receiverVersion, appCode);
+                return new JoinErrorMessage(
+                    crdt,
+                    roomId,
+                    code,
+                    errorMessage,
+                    receiverVersion,
+                    appCode
+                );
             }
 
             case ProtocolMessageType.DocUpdate:
@@ -179,7 +197,9 @@ public static class LoroProtocolCodec
                 var count = reader.ReadUleb128();
                 if (count > (uint)reader.Remaining)
                 {
-                    throw new ProtocolException("Invalid DocUpdate: update count exceeds remaining bytes.");
+                    throw new ProtocolException(
+                        "Invalid DocUpdate: update count exceeds remaining bytes."
+                    );
                 }
 
                 var updates = new byte[(int)count][];
@@ -199,7 +219,13 @@ public static class LoroProtocolCodec
                 var fragmentCount = reader.ReadUleb128();
                 var totalSizeBytes = reader.ReadUleb128();
                 EnsureFullyConsumed(ref reader, "DocUpdateFragmentHeader");
-                return new DocUpdateFragmentHeaderMessage(crdt, roomId, batchId, fragmentCount, totalSizeBytes);
+                return new DocUpdateFragmentHeaderMessage(
+                    crdt,
+                    roomId,
+                    batchId,
+                    fragmentCount,
+                    totalSizeBytes
+                );
             }
 
             case ProtocolMessageType.DocUpdateFragment:
@@ -269,7 +295,10 @@ public static class LoroProtocolCodec
             throw new ProtocolException($"Room id exceeds {MaxRoomIdLength} bytes.");
         }
 
-        return 4 + Uleb128Size((uint)roomIdLength) + roomIdLength + 1
+        return 4
+            + Uleb128Size((uint)roomIdLength)
+            + roomIdLength
+            + 1
             + Uleb128Size(1)
             + Uleb128Size((uint)update.Length)
             + update.Length
@@ -318,8 +347,7 @@ public static class LoroProtocolCodec
             }
         }
 
-        throw new ProtocolException(
-            $"Invalid CRDT type: {Encoding.ASCII.GetString(magic)}.");
+        throw new ProtocolException($"Invalid CRDT type: {Encoding.ASCII.GetString(magic)}.");
     }
 
     private static void EnsureFullyConsumed(ref Reader reader, string context)
@@ -362,8 +390,7 @@ public static class LoroProtocolCodec
                 }
 
                 bytes[index++] = current;
-            }
-            while (value != 0);
+            } while (value != 0);
 
             WriteBytes(bytes[..index]);
         }
@@ -386,7 +413,8 @@ public static class LoroProtocolCodec
             if (additionalBytes > MaxMessageSize - _buffer.WrittenCount)
             {
                 throw new ProtocolMessageTooLargeException(
-                    $"Message exceeds maximum size of {MaxMessageSize} bytes.");
+                    $"Message exceeds maximum size of {MaxMessageSize} bytes."
+                );
             }
 
             _buffer.GetSpan(additionalBytes);
@@ -470,9 +498,13 @@ public static class DocUpdateFragmentation
         CrdtProtocolType crdt,
         string roomId,
         byte[] update,
-        ProtocolBatchId batchId)
+        ProtocolBatchId batchId
+    )
     {
-        if (LoroProtocolCodec.GetEncodedDocUpdateSize(roomId, update.AsSpan()) <= LoroProtocolCodec.MaxMessageSize)
+        if (
+            LoroProtocolCodec.GetEncodedDocUpdateSize(roomId, update.AsSpan())
+            <= LoroProtocolCodec.MaxMessageSize
+        )
         {
             return [new DocUpdateMessage(crdt, roomId, [update], batchId)];
         }
@@ -485,19 +517,23 @@ public static class DocUpdateFragmentation
                 roomId,
                 batchId,
                 (uint)fragmentCount,
-                (uint)update.Length),
+                (uint)update.Length
+            ),
         };
 
         for (var index = 0; index < fragmentCount; index++)
         {
             var start = index * FragmentPayloadBytes;
             var length = Math.Min(FragmentPayloadBytes, update.Length - start);
-            messages.Add(new DocUpdateFragmentMessage(
-                crdt,
-                roomId,
-                batchId,
-                (uint)index,
-                update.AsMemory(start, length)));
+            messages.Add(
+                new DocUpdateFragmentMessage(
+                    crdt,
+                    roomId,
+                    batchId,
+                    (uint)index,
+                    update.AsMemory(start, length)
+                )
+            );
         }
 
         return messages;

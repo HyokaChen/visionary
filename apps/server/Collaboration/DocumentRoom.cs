@@ -31,7 +31,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
         string title,
         DocumentStore store,
         TimeProvider timeProvider,
-        ILogger<DocumentRoom> logger)
+        ILogger<DocumentRoom> logger
+    )
     {
         DocumentId = documentId;
         _title = title;
@@ -51,7 +52,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
         DocumentStore store,
         TimeProvider timeProvider,
         ILogger<DocumentRoom> logger,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         var state = await store.LoadRoomStateAsync(documentId, cancellationToken);
         if (state is null)
@@ -76,7 +78,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
     public async Task JoinAsync(
         RoomParticipant participant,
         byte[] version,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await _gate.WaitAsync(cancellationToken);
         try
@@ -115,12 +118,18 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                     DocumentId,
                     "write",
                     serverVersion,
-                    ReadOnlyMemory<byte>.Empty),
-                cancellationToken);
+                    ReadOnlyMemory<byte>.Empty
+                ),
+                cancellationToken
+            );
 
             if (payload is { Length: > 0 })
             {
-                await participant.SendDocUpdateAsync(payload, ProtocolBatchId.Random(), cancellationToken);
+                await participant.SendDocUpdateAsync(
+                    payload,
+                    ProtocolBatchId.Random(),
+                    cancellationToken
+                );
             }
 
             _participants[participant.Id] = participant;
@@ -135,15 +144,24 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
         RoomParticipant sender,
         IReadOnlyList<byte[]> updates,
         ProtocolBatchId batchId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await _gate.WaitAsync(cancellationToken);
         try
         {
             ThrowIfUnavailable();
-            if (!_participants.TryGetValue(sender.Id, out var member) || !ReferenceEquals(member, sender))
+            if (
+                !_participants.TryGetValue(sender.Id, out var member)
+                || !ReferenceEquals(member, sender)
+            )
             {
-                await TrySendAckAsync(sender, batchId, UpdateStatusCode.PermissionDenied, cancellationToken);
+                await TrySendAckAsync(
+                    sender,
+                    batchId,
+                    UpdateStatusCode.PermissionDenied,
+                    cancellationToken
+                );
                 return;
             }
 
@@ -162,7 +180,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                 _logger.LogWarning(
                     exception,
                     "Rejected invalid Loro update for document {DocumentId}",
-                    DocumentId);
+                    DocumentId
+                );
                 if (updates.Count > 1)
                 {
                     // A failed multi-update import may have applied an earlier
@@ -171,10 +190,16 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                     Fault(exception);
                     throw new DocumentRoomFaultedException(
                         $"Failed to import a multi-update batch for document '{DocumentId}'.",
-                        exception);
+                        exception
+                    );
                 }
 
-                await TrySendAckAsync(sender, batchId, UpdateStatusCode.InvalidUpdate, cancellationToken);
+                await TrySendAckAsync(
+                    sender,
+                    batchId,
+                    UpdateStatusCode.InvalidUpdate,
+                    cancellationToken
+                );
                 return;
             }
 
@@ -188,7 +213,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                     title,
                     now,
                     now,
-                    CancellationToken.None);
+                    CancellationToken.None
+                );
                 _title = title;
                 _dirty = true;
                 _acceptedSinceCheckpoint++;
@@ -198,10 +224,13 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                 Fault(exception);
                 throw new DocumentRoomFaultedException(
                     $"Failed to persist an update for document '{DocumentId}'.",
-                    exception);
+                    exception
+                );
             }
 
-            if (!await TrySendAckAsync(sender, batchId, UpdateStatusCode.Ok, CancellationToken.None))
+            if (
+                !await TrySendAckAsync(sender, batchId, UpdateStatusCode.Ok, CancellationToken.None)
+            )
             {
                 _participants.Remove(sender.Id);
             }
@@ -219,7 +248,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                     Fault(exception);
                     throw new DocumentRoomFaultedException(
                         $"Failed to checkpoint document '{DocumentId}'.",
-                        exception);
+                        exception
+                    );
                 }
             }
         }
@@ -266,7 +296,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                 Fault(exception);
                 throw new DocumentRoomFaultedException(
                     $"Failed to checkpoint document '{DocumentId}'.",
-                    exception);
+                    exception
+                );
             }
         }
         finally
@@ -324,7 +355,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
         RoomParticipant participant,
         ProtocolBatchId batchId,
         UpdateStatusCode status,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         try
         {
@@ -337,7 +369,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                 exception,
                 "Failed to send Ack to connection {ConnectionId} in document {DocumentId}",
                 participant.Connection.Id,
-                DocumentId);
+                DocumentId
+            );
             return false;
         }
     }
@@ -345,10 +378,11 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
     private async Task BroadcastAsync(
         RoomParticipant sender,
         IReadOnlyList<byte[]> updates,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
-        var recipients = _participants.Values
-            .Where(participant => participant.Id != sender.Id)
+        var recipients = _participants
+            .Values.Where(participant => participant.Id != sender.Id)
             .ToArray();
 
         foreach (var update in updates)
@@ -371,7 +405,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                         exception,
                         "Removing connection {ConnectionId} from document {DocumentId} after send failure",
                         recipient.Connection.Id,
-                        DocumentId);
+                        DocumentId
+                    );
                     _participants.Remove(recipient.Id);
                 }
             }
@@ -383,7 +418,9 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
         var snapshot = _doc.ExportSnapshot();
         if (snapshot is null || snapshot.Length == 0)
         {
-            throw new InvalidOperationException($"ExportSnapshot returned no data for document '{DocumentId}'.");
+            throw new InvalidOperationException(
+                $"ExportSnapshot returned no data for document '{DocumentId}'."
+            );
         }
 
         var pending = _doc.ExportPendingUpdates();
@@ -408,11 +445,10 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
             {
                 participant.Connection.RequestClose(
                     (int)System.Net.WebSockets.WebSocketCloseStatus.InternalServerError,
-                    "Persistence failure");
+                    "Persistence failure"
+                );
             }
-            catch (ObjectDisposedException)
-            {
-            }
+            catch (ObjectDisposedException) { }
         }
 
         _logger.LogError(exception, "Document room {DocumentId} was faulted", DocumentId);
@@ -421,8 +457,8 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
 
     private void RemoveParticipantsForConnection(Guid connectionId)
     {
-        var stale = _participants.Values
-            .Where(participant => participant.Connection.Id == connectionId)
+        var stale = _participants
+            .Values.Where(participant => participant.Connection.Id == connectionId)
             .Select(participant => participant.Id)
             .ToArray();
         foreach (var participantId in stale)

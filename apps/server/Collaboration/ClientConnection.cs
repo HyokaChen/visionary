@@ -32,13 +32,15 @@ public sealed class ClientConnection : IAsyncDisposable
     {
         _socket = socket;
         _logger = logger;
-        _outbound = Channel.CreateBounded<OutboundFrame>(new BoundedChannelOptions(OutboundQueueCapacity)
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            FullMode = BoundedChannelFullMode.Wait,
-            AllowSynchronousContinuations = false,
-        });
+        _outbound = Channel.CreateBounded<OutboundFrame>(
+            new BoundedChannelOptions(OutboundQueueCapacity)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.Wait,
+                AllowSynchronousContinuations = false,
+            }
+        );
         _writerTask = WriteLoopAsync();
     }
 
@@ -57,7 +59,8 @@ public sealed class ClientConnection : IAsyncDisposable
         string roomId,
         byte[] update,
         ProtocolBatchId batchId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         foreach (var message in DocUpdateFragmentation.Split(crdt, roomId, update, batchId))
         {
@@ -73,8 +76,8 @@ public sealed class ClientConnection : IAsyncDisposable
         string roomId,
         ProtocolBatchId refId,
         UpdateStatusCode status,
-        CancellationToken cancellationToken) =>
-        SendAsync(new AckMessage(crdt, roomId, refId, status), cancellationToken);
+        CancellationToken cancellationToken
+    ) => SendAsync(new AckMessage(crdt, roomId, refId, status), cancellationToken);
 
     public ValueTask SendJoinErrorAsync(
         CrdtProtocolType crdt,
@@ -82,10 +85,12 @@ public sealed class ClientConnection : IAsyncDisposable
         JoinErrorCode code,
         string message,
         ReadOnlyMemory<byte>? receiverVersion,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken
+    ) =>
         SendAsync(
             new JoinErrorMessage(crdt, roomId, code, message, receiverVersion),
-            cancellationToken);
+            cancellationToken
+        );
 
     /// <summary>
     /// Requests a close frame without blocking. Interrupts the receive loop so
@@ -111,11 +116,14 @@ public sealed class ClientConnection : IAsyncDisposable
     /// frames. Returns null when the peer closes or the connection is canceled.
     /// The returned payload is only valid until the next receive call.
     /// </summary>
-    public async ValueTask<IncomingWebSocketMessage?> ReceiveMessageAsync(CancellationToken cancellationToken)
+    public async ValueTask<IncomingWebSocketMessage?> ReceiveMessageAsync(
+        CancellationToken cancellationToken
+    )
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
-            _readCancellation.Token);
+            _readCancellation.Token
+        );
 
         _messageBuffer.Clear();
         WebSocketMessageType? messageType = null;
@@ -126,7 +134,9 @@ public sealed class ClientConnection : IAsyncDisposable
                 ValueWebSocketReceiveResult result;
                 try
                 {
-                    result = await _socket.ReceiveAsync(_receiveBuffer.AsMemory(), linked.Token).ConfigureAwait(false);
+                    result = await _socket
+                        .ReceiveAsync(_receiveBuffer.AsMemory(), linked.Token)
+                        .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -151,7 +161,8 @@ public sealed class ClientConnection : IAsyncDisposable
                 if (_messageBuffer.WrittenCount + result.Count > LoroProtocolCodec.MaxMessageSize)
                 {
                     throw new ProtocolMessageTooLargeException(
-                        $"WebSocket message exceeds {LoroProtocolCodec.MaxMessageSize} bytes.");
+                        $"WebSocket message exceeds {LoroProtocolCodec.MaxMessageSize} bytes."
+                    );
                 }
 
                 if (result.Count > 0)
@@ -163,7 +174,10 @@ public sealed class ClientConnection : IAsyncDisposable
 
                 if (result.EndOfMessage)
                 {
-                    return new IncomingWebSocketMessage(messageType.Value, _messageBuffer.WrittenMemory);
+                    return new IncomingWebSocketMessage(
+                        messageType.Value,
+                        _messageBuffer.WrittenMemory
+                    );
                 }
             }
         }
@@ -190,12 +204,8 @@ public sealed class ClientConnection : IAsyncDisposable
         {
             await _writerTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
         }
-        catch (TimeoutException)
-        {
-        }
-        catch (OperationCanceledException)
-        {
-        }
+        catch (TimeoutException) { }
+        catch (OperationCanceledException) { }
 
         _lifetime.Cancel();
         _outbound.Writer.TryComplete();
@@ -209,42 +219,46 @@ public sealed class ClientConnection : IAsyncDisposable
     {
         try
         {
-            await foreach (var frame in _outbound.Reader.ReadAllAsync(_lifetime.Token).ConfigureAwait(false))
+            await foreach (
+                var frame in _outbound.Reader.ReadAllAsync(_lifetime.Token).ConfigureAwait(false)
+            )
             {
                 if (frame.IsClose)
                 {
-                    await SendCloseAsync(frame.CloseCode, frame.CloseReason ?? string.Empty).ConfigureAwait(false);
+                    await SendCloseAsync(frame.CloseCode, frame.CloseReason ?? string.Empty)
+                        .ConfigureAwait(false);
                     return;
                 }
 
                 if (frame.Text is { } text)
                 {
-                    await _socket.SendAsync(
-                        Encoding.UTF8.GetBytes(text),
-                        WebSocketMessageType.Text,
-                        true,
-                        _lifetime.Token).ConfigureAwait(false);
+                    await _socket
+                        .SendAsync(
+                            Encoding.UTF8.GetBytes(text),
+                            WebSocketMessageType.Text,
+                            true,
+                            _lifetime.Token
+                        )
+                        .ConfigureAwait(false);
                 }
                 else if (frame.Binary is { } binary)
                 {
-                    await _socket.SendAsync(
-                        binary,
-                        WebSocketMessageType.Binary,
-                        true,
-                        _lifetime.Token).ConfigureAwait(false);
+                    await _socket
+                        .SendAsync(binary, WebSocketMessageType.Binary, true, _lifetime.Token)
+                        .ConfigureAwait(false);
                 }
             }
         }
-        catch (OperationCanceledException)
-        {
-        }
+        catch (OperationCanceledException) { }
         catch (WebSocketException exception)
         {
-            _logger.LogDebug(exception, "WebSocket writer stopped for connection {ConnectionId}", Id);
+            _logger.LogDebug(
+                exception,
+                "WebSocket writer stopped for connection {ConnectionId}",
+                Id
+            );
         }
-        catch (ObjectDisposedException)
-        {
-        }
+        catch (ObjectDisposedException) { }
         finally
         {
             _outbound.Writer.TryComplete();
@@ -253,9 +267,7 @@ public sealed class ClientConnection : IAsyncDisposable
             {
                 _lifetime.Cancel();
             }
-            catch (ObjectDisposedException)
-            {
-            }
+            catch (ObjectDisposedException) { }
         }
     }
 
@@ -269,17 +281,12 @@ public sealed class ClientConnection : IAsyncDisposable
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         try
         {
-            await _socket.CloseOutputAsync(
-                (WebSocketCloseStatus)closeCode,
-                reason,
-                timeout.Token).ConfigureAwait(false);
+            await _socket
+                .CloseOutputAsync((WebSocketCloseStatus)closeCode, reason, timeout.Token)
+                .ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (WebSocketException)
-        {
-        }
+        catch (OperationCanceledException) { }
+        catch (WebSocketException) { }
     }
 
     private void CancelRead()
@@ -288,9 +295,7 @@ public sealed class ClientConnection : IAsyncDisposable
         {
             _readCancellation.Cancel();
         }
-        catch (ObjectDisposedException)
-        {
-        }
+        catch (ObjectDisposedException) { }
     }
 
     private void AbortSocket()
@@ -302,16 +307,15 @@ public sealed class ClientConnection : IAsyncDisposable
                 _socket.Abort();
             }
         }
-        catch (ObjectDisposedException)
-        {
-        }
+        catch (ObjectDisposedException) { }
     }
 
     private readonly record struct OutboundFrame(
         byte[]? Binary,
         string? Text,
         int CloseCode,
-        string? CloseReason)
+        string? CloseReason
+    )
     {
         public bool IsClose => CloseCode != 0;
 
@@ -325,4 +329,5 @@ public sealed class ClientConnection : IAsyncDisposable
 
 public readonly record struct IncomingWebSocketMessage(
     WebSocketMessageType MessageType,
-    ReadOnlyMemory<byte> Payload);
+    ReadOnlyMemory<byte> Payload
+);

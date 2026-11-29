@@ -9,6 +9,7 @@ import type { LoroTreeNode } from "loro-crdt";
 import type {
   CanvasBlock,
   CanvasStyle,
+  ConditionalColorRule,
   DatabaseData,
   DeltaOp,
   DocumentKind,
@@ -27,6 +28,7 @@ import type {
 } from "./schema.js";
 import { TEXT_FLOW_TYPES } from "./schema.js";
 import { BlockCommandError, invalidCommand, missingCommand } from "./errors.js";
+import { checkView } from "./validate.js";
 import { newBlockId } from "./ids.js";
 import { paragraphBlock, cloneCanvasBlock, defaultCanvasGroupBlock } from "./defaults.js";
 import {
@@ -165,6 +167,8 @@ export interface InsertRowCommand {
   kind: "insertRow";
   databaseId: string;
   row: Row;
+  /** Insert immediately after this row; `null` inserts at the start. */
+  afterId?: string | null;
 }
 
 export interface UpdateCellCommand {
@@ -199,6 +203,47 @@ export interface UpdateViewCommand {
   view: View;
 }
 
+/**
+ * Sparse view-config update. Only supplied keys are written, so collaborators
+ * editing different keys merge instead of clobbering one another. `null`
+ * removes optional display keys; required keys reject `null` at validation.
+ */
+export interface ViewConfigPatch {
+  visibleFieldIds?: string[];
+  filters?: FilterGroup;
+  sorts?: SortSpec[];
+  searchText?: string;
+  /** Per-field merge; `null` removes that field's column width key. */
+  fieldWidths?: Record<string, number | null>;
+  rowHeight?: number | null;
+  groupByFieldId?: string | null;
+  groupByFieldIds?: string[] | null;
+  collapsedGroupIds?: string[] | null;
+  conditionalColors?: ConditionalColorRule[] | null;
+  columnColors?: Record<string, string> | null;
+  coverFieldId?: string | null;
+  formFieldIds?: string[];
+  requiredFieldIds?: string[];
+  startFieldId?: string | null;
+  endFieldId?: string | null;
+  progressFieldId?: string | null;
+  dateFieldId?: string | null;
+}
+
+export interface UpdateViewConfigCommand {
+  kind: "updateViewConfig";
+  databaseId: string;
+  viewId: string;
+  patch: ViewConfigPatch;
+}
+
+export interface RenameViewCommand {
+  kind: "renameView";
+  databaseId: string;
+  viewId: string;
+  name: string;
+}
+
 export interface DeleteViewCommand {
   kind: "deleteView";
   databaseId: string;
@@ -221,6 +266,7 @@ export interface UpdateSlideCommand {
   kind: "updateSlide";
   slideId: string;
   background?: string;
+  notes?: string;
 }
 
 export interface MoveSlideCommand {
@@ -322,6 +368,8 @@ export type DocumentCommand =
   | DeleteRowCommand
   | InsertViewCommand
   | UpdateViewCommand
+  | UpdateViewConfigCommand
+  | RenameViewCommand
   | DeleteViewCommand
   | DuplicateViewCommand
   | InsertSlideCommand
@@ -409,8 +457,7 @@ function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
       deleteField(doc, kind, command);
       return {};
     case "insertRow":
-      insertRow(doc, kind, command);
-      return {};
+      return insertRow(doc, kind, command);
     case "updateCell":
       updateCell(doc, kind, command);
       return {};
@@ -433,6 +480,12 @@ function applyCommand(doc: LoroDoc, command: DocumentCommand): CommandResult {
       return {};
     case "updateView":
       updateView(doc, kind, command);
+      return {};
+    case "updateViewConfig":
+      updateViewConfig(doc, kind, command);
+      return {};
+    case "renameView":
+      renameView(doc, kind, command);
       return {};
     case "deleteView":
       deleteView(doc, kind, command);
@@ -939,6 +992,36 @@ function cloneDatabaseData(data: DatabaseData): DatabaseData {
         ? (fieldIdMap.get(kanban.groupByFieldId) ?? null)
         : null;
     }
+    if (view.type === "grid") {
+      const grid = config as typeof view.config;
+      const groupSource = grid.groupByFieldId;
+      grid.groupByFieldId = groupSource ? (fieldIdMap.get(groupSource) ?? null) : null;
+      if (Array.isArray(grid.groupByFieldIds)) {
+        grid.groupByFieldIds = grid.groupByFieldIds
+          .map((id) => fieldIdMap.get(id))
+          .filter((id): id is string => Boolean(id));
+      }
+      if (grid.columnColors) {
+        grid.columnColors = Object.fromEntries(
+          Object.entries(grid.columnColors).flatMap(([fieldId, color]) => {
+            const next = fieldIdMap.get(fieldId);
+            return next ? [[next, color]] : [];
+          }),
+        );
+      }
+      grid.collapsedGroupIds = [];
+      grid.conditionalColors = (grid.conditionalColors ?? []).flatMap((rule) => {
+        const fieldId = fieldIdMap.get(rule.fieldId);
+        if (!fieldId) return [];
+        const optionMap = optionIdMaps.get(rule.fieldId);
+        let value = rule.value;
+        if (optionMap && typeof value === "string") value = optionMap.get(value) ?? value;
+        if (optionMap && Array.isArray(value)) {
+          value = value.map((item) => optionMap.get(String(item)) ?? item);
+        }
+        return [{ ...rule, id: newBlockId(), fieldId, ...(value === undefined ? {} : { value }) }];
+      });
+    }
     if (view.type === "calendar") {
       const calendar = config as typeof view.config;
       calendar.dateFieldId = calendar.dateFieldId
@@ -1182,6 +1265,31 @@ function deleteField(doc: LoroDoc, kind: DocumentKind, command: DeleteFieldComma
     view.set("sorts", sorts.filter((sort) => sort.fieldId !== command.fieldId));
     const filters = view.get("filters") as FilterGroup | undefined;
     if (filters) view.set("filters", removeFilterField(filters, command.fieldId));
+    const colors = view.get("conditionalColors") as ConditionalColorRule[] | undefined;
+    if (Array.isArray(colors)) {
+      view.set(
+        "conditionalColors",
+        colors.filter((rule) => rule.fieldId !== command.fieldId),
+      );
+    }
+    if (view.get("groupByFieldId") === command.fieldId) {
+      view.set("groupByFieldId", null);
+      if (String(view.get("type")) === "grid") view.set("collapsedGroupIds", []);
+    }
+    const groupFieldIds = view.get("groupByFieldIds") as string[] | undefined;
+    if (Array.isArray(groupFieldIds) && groupFieldIds.includes(command.fieldId)) {
+      const next = groupFieldIds.filter((id) => id !== command.fieldId);
+      view.set("groupByFieldIds", next);
+      if (String(view.get("type")) === "grid") view.set("collapsedGroupIds", []);
+    }
+    const columnColors = view.get("columnColors");
+    if (columnColors && typeof columnColors === "object" && !Array.isArray(columnColors)) {
+      const next = { ...(columnColors as Record<string, string>) };
+      if (command.fieldId in next) {
+        delete next[command.fieldId];
+        view.set("columnColors", next);
+      }
+    }
     for (const key of [
       "coverFieldId",
       "startFieldId",
@@ -1214,18 +1322,26 @@ function removeFilterField(group: FilterGroup, fieldId: string): FilterGroup {
   return { op: group.op, rules };
 }
 
-function insertRow(doc: LoroDoc, kind: DocumentKind, command: InsertRowCommand): void {
+function insertRow(doc: LoroDoc, kind: DocumentKind, command: InsertRowCommand): CommandResult {
   const database = requireDatabaseMap(doc, kind, command.databaseId);
   const rows = databaseList(database, "rows");
   if (findEntryIndex(rows, command.row.id) >= 0) invalidCommand("Row id already exists");
+  let index = rows.length;
+  if (command.afterId === null) index = 0;
+  else if (command.afterId !== undefined) {
+    const after = findEntryIndex(rows, command.afterId);
+    if (after < 0) missingCommand(`Row ${command.afterId} was not found`);
+    index = after + 1;
+  }
   const fields = (databaseList(database, "fields").toArray() as LoroMap[]).map((map) => ({
     id: String(map.get("id")),
     name: String(map.get("name")),
     type: String(map.get("type")) as Field["type"],
     config: {} as never,
   }));
-  rows.insertContainer(rows.length, new LoroMap());
-  writeRowMap(rows.get(rows.length - 1) as LoroMap, command.row, fields);
+  rows.insertContainer(index, new LoroMap());
+  writeRowMap(rows.get(index) as LoroMap, command.row, fields);
+  return { newBlockIds: [command.row.id] };
 }
 
 function updateCell(doc: LoroDoc, kind: DocumentKind, command: UpdateCellCommand): void {
@@ -1274,6 +1390,149 @@ function updateView(doc: LoroDoc, kind: DocumentKind, command: UpdateViewCommand
     invalidCommand("View type cannot change; create a new view instead");
   }
   writeViewMap(view, command.view);
+}
+
+const BASE_VIEW_CONFIG_KEYS = ["visibleFieldIds", "filters", "sorts", "searchText"] as const;
+
+function viewConfigKeys(type: View["type"]): string[] {
+  switch (type) {
+    case "grid":
+      return [
+        ...BASE_VIEW_CONFIG_KEYS,
+        "fieldWidths",
+        "rowHeight",
+        "groupByFieldId",
+        "groupByFieldIds",
+        "collapsedGroupIds",
+        "conditionalColors",
+        "columnColors",
+      ];
+    case "gallery":
+      return [...BASE_VIEW_CONFIG_KEYS, "coverFieldId"];
+    case "form":
+      return [...BASE_VIEW_CONFIG_KEYS, "formFieldIds", "requiredFieldIds"];
+    case "gantt":
+      return [...BASE_VIEW_CONFIG_KEYS, "startFieldId", "endFieldId", "progressFieldId"];
+    case "kanban":
+      return [...BASE_VIEW_CONFIG_KEYS, "groupByFieldId"];
+    case "calendar":
+      return [...BASE_VIEW_CONFIG_KEYS, "dateFieldId"];
+    case "search":
+      return [...BASE_VIEW_CONFIG_KEYS];
+  }
+}
+
+function viewConfigKeyRemovesValue(type: View["type"], key: string): boolean {
+  if (key === "groupByFieldId") return type === "grid";
+  return (
+    key === "rowHeight" ||
+    key === "groupByFieldIds" ||
+    key === "collapsedGroupIds" ||
+    key === "conditionalColors" ||
+    key === "columnColors"
+  );
+}
+
+function updateViewConfig(
+  doc: LoroDoc,
+  kind: DocumentKind,
+  command: UpdateViewConfigCommand,
+): void {
+  const database = requireDatabaseMap(doc, kind, command.databaseId);
+  const { map } = requireView(database, command.viewId);
+  const current = readViewMap(map);
+  if (!command.patch || typeof command.patch !== "object") {
+    invalidCommand("View config patch is required");
+  }
+  const patch = command.patch as Record<string, unknown>;
+  const allowed = new Set(viewConfigKeys(current.type));
+
+  for (const key of Object.keys(patch)) {
+    if (patch[key] === undefined) continue;
+    if (!allowed.has(key)) {
+      invalidCommand(`View config key ${key} is not valid for ${current.type} views`);
+    }
+  }
+  for (const key of BASE_VIEW_CONFIG_KEYS) {
+    if (patch[key] === undefined) continue;
+    if (patch[key] === null) invalidCommand(`View config key ${key} cannot be null`);
+  }
+
+  const config = structuredClone(current.config) as unknown as Record<string, unknown>;
+  for (const key of BASE_VIEW_CONFIG_KEYS) {
+    if (patch[key] !== undefined) config[key] = patch[key];
+  }
+
+  if (patch.fieldWidths !== undefined) {
+    if (
+      patch.fieldWidths === null ||
+      typeof patch.fieldWidths !== "object" ||
+      Array.isArray(patch.fieldWidths)
+    ) {
+      invalidCommand("View fieldWidths must be a field width object");
+    }
+    const widths = {
+      ...((config.fieldWidths as Record<string, number> | undefined) ?? {}),
+    };
+    for (const [fieldId, width] of Object.entries(
+      patch.fieldWidths as Record<string, unknown>,
+    )) {
+      if (width === null) delete widths[fieldId];
+      else widths[fieldId] = width as number;
+    }
+    config.fieldWidths = widths;
+  }
+
+  for (const key of allowed) {
+    if ((BASE_VIEW_CONFIG_KEYS as readonly string[]).includes(key) || key === "fieldWidths") {
+      continue;
+    }
+    if (!(key in patch) || patch[key] === undefined) continue;
+    const value = patch[key];
+    if (value === null && viewConfigKeyRemovesValue(current.type, key)) {
+      delete config[key];
+    } else {
+      config[key] = value;
+    }
+  }
+
+  const fields = readDatabaseMap(database).fields;
+  try {
+    checkView({ ...current, config }, fields, "view");
+  } catch (error) {
+    invalidCommand(error instanceof Error ? error.message : String(error));
+  }
+
+  for (const key of BASE_VIEW_CONFIG_KEYS) {
+    if (patch[key] !== undefined) map.set(key, patch[key]);
+  }
+  if (patch.fieldWidths !== undefined) {
+    for (const [fieldId, width] of Object.entries(
+      patch.fieldWidths as Record<string, unknown>,
+    )) {
+      if (width === null) map.delete(`width.${fieldId}`);
+      else map.set(`width.${fieldId}`, width);
+    }
+  }
+  for (const key of allowed) {
+    if ((BASE_VIEW_CONFIG_KEYS as readonly string[]).includes(key) || key === "fieldWidths") {
+      continue;
+    }
+    if (!(key in patch) || patch[key] === undefined) continue;
+    const value = patch[key];
+    if (value === null && viewConfigKeyRemovesValue(current.type, key)) {
+      map.delete(key);
+    } else {
+      map.set(key, value);
+    }
+  }
+}
+
+function renameView(doc: LoroDoc, kind: DocumentKind, command: RenameViewCommand): void {
+  const database = requireDatabaseMap(doc, kind, command.databaseId);
+  const name = command.name.trim();
+  if (name.length === 0) invalidCommand("View name cannot be empty");
+  requireView(database, command.viewId).map.set("name", name);
 }
 
 function deleteView(doc: LoroDoc, kind: DocumentKind, command: DeleteViewCommand): void {
@@ -1333,6 +1592,7 @@ function insertSlide(doc: LoroDoc, command: InsertSlideCommand): CommandResult {
 function updateSlide(doc: LoroDoc, command: UpdateSlideCommand): void {
   const slide = requireSlide(doc, command.slideId).map;
   if (command.background !== undefined) slide.set("background", command.background);
+  if (command.notes !== undefined) slide.set("notes", command.notes);
 }
 
 function moveSlide(doc: LoroDoc, command: MoveSlideCommand): void {

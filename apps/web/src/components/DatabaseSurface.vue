@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import {
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   CalendarDays,
   ChartGantt,
@@ -11,13 +13,18 @@ import {
   CircleDot,
   Columns3,
   Copy,
+  CopyPlus,
+  EyeOff,
   FormInput,
   Grid3x3,
+  Group,
   Hash,
   Images,
+  Info,
   Kanban,
   Link2,
   ListFilter,
+  MoreHorizontal,
   Paperclip,
   PanelRight,
   Pencil,
@@ -25,7 +32,7 @@ import {
   Rows3,
   Search,
   Settings2,
-  Share2,
+  SlidersHorizontal,
   Tags,
   Trash2,
   Type,
@@ -35,12 +42,15 @@ import {
 import { springSnappy } from "@/motion";
 import type { LoroDoc } from "loro-crdt";
 import type {
+  Attachment,
   CellValue,
+  ConditionalColorRule,
   Field,
   FilterGroup,
   FilterOperator,
   FilterRule,
   SortSpec,
+  ViewConfigPatch,
   ViewType,
 } from "@visionary/core";
 import type { CollabSession } from "@/collab/session";
@@ -49,7 +59,11 @@ import {
   DatabaseEditor,
   type CellMenuRequest,
   type DatabaseUiState,
+  type FieldMenuRequest,
+  type RowMenuRequest,
 } from "@/editor/DatabaseEditor";
+import PromptDialog from "@/components/PromptDialog.vue";
+import { restoreFocus, shouldUseGlobalShortcut } from "@/interaction/keyboard";
 
 const props = defineProps<{
   doc: LoroDoc;
@@ -57,7 +71,20 @@ const props = defineProps<{
   session: CollabSession;
 }>();
 
+type MenuName =
+  | "filter"
+  | "sort"
+  | "group"
+  | "fields"
+  | "display"
+  | "summary"
+  | "view"
+  | "viewSettings";
+type PromptMode = "view" | "field" | "option";
+
 const host = useTemplateRef<HTMLDivElement>("host");
+const surface = useTemplateRef<HTMLDivElement>("surface");
+const quickQueryInput = useTemplateRef<HTMLInputElement>("quickQueryInput");
 const state = reactive<DatabaseUiState>({
   databaseName: "",
   views: [],
@@ -66,15 +93,36 @@ const state = reactive<DatabaseUiState>({
   fields: [],
   rowCount: 0,
   rowHeight: 36,
-  searchText: "",
+  quickQuery: "",
+  projectedRowCount: 0,
+  canSaveQuery: false,
   filters: { op: "and", rules: [] },
   sorts: [],
+  groupByFieldIds: [],
+  conditionalColors: [],
+  columnColors: {},
   visibleFieldIds: [],
+  formFieldIds: [],
   requiredFieldIds: [],
+  coverFieldId: null,
+  startFieldId: null,
+  endFieldId: null,
+  progressFieldId: null,
+  kanbanGroupByFieldId: null,
+  calendarDateFieldId: null,
   month: "",
   selectedRowId: null,
   selectedRowCells: {},
   selectedFieldId: null,
+  selectedCellCount: 0,
+  selectedRowCount: 0,
+  recordOpen: false,
+  draftDirtyCount: 0,
+  draftConflictCount: 0,
+  draftConflictLabels: [],
+  draftViewIds: [],
+  canUndo: false,
+  canRedo: false,
   canDeleteView: false,
   canDeleteField: false,
   notice: null,
@@ -82,17 +130,17 @@ const state = reactive<DatabaseUiState>({
 let stage: PixiStage | null = null;
 let editor: DatabaseEditor | null = null;
 
-const viewMenuOpen = ref(false);
-const fieldsMenuOpen = ref(false);
-const filterMenuOpen = ref(false);
-const sortMenuOpen = ref(false);
-const rowHeightMenuOpen = ref(false);
-const recordOpen = ref(false);
+const activeMenu = ref<MenuName | null>(null);
+const menuTrigger = ref<Element | null>(null);
+const recordMenuOpen = ref(false);
 const addFieldOpen = ref(false);
 const cellMenu = ref<CellMenuRequest | null>(null);
+const fieldMenu = ref<FieldMenuRequest | null>(null);
+const rowMenu = ref<RowMenuRequest | null>(null);
 const multiSelection = ref<string[]>([]);
 const dateValue = ref("");
-const searchInput = useTemplateRef<HTMLInputElement>("searchInput");
+const attachmentUrl = ref("");
+const recordErrors = ref<Record<string, string>>({});
 const toast = ref<string | null>(null);
 let toastTimer: number | null = null;
 
@@ -103,12 +151,84 @@ const sortFieldId = ref("");
 const sortDirection = ref<"asc" | "desc">("asc");
 const newFieldType = ref<Field["type"]>("text");
 const newFieldName = ref("");
+const colorFieldId = ref("");
+const colorOperator = ref<FilterOperator>("eq");
+const colorValue = ref("");
+const colorTarget = ref<"row" | "cell">("row");
+const colorHex = ref("#991e4b");
+const columnColorFieldId = ref("");
+const columnColorHex = ref("#729D92");
+const fieldConfigId = ref<string | null>(null);
 const viewportWidth = window.innerWidth;
 const viewportHeight = window.innerHeight;
+
+const promptState = reactive({
+  open: false,
+  mode: "view" as PromptMode,
+  title: "",
+  label: "",
+  description: "",
+  value: "",
+  confirmLabel: "Apply",
+  danger: false,
+  requiresValue: false,
+  fieldId: "",
+  optionId: "",
+});
 
 const activeView = computed(() =>
   state.views.find((view) => view.id === state.activeViewId) ?? null,
 );
+const hasContextSelection = computed(
+  () => state.selectedCellCount > 1 || state.selectedRowCount > 1,
+);
+const hiddenFieldCount = computed(() =>
+  state.viewType === "form"
+    ? Math.max(0, state.fields.length - state.formFieldIds.length)
+    : Math.max(0, state.fields.length - state.visibleFieldIds.length),
+);
+const shownFieldCount = computed(() =>
+  state.viewType === "form" ? state.formFieldIds.length : state.visibleFieldIds.length,
+);
+const displayBadgeCount = computed(() => {
+  if (state.viewType === "grid") {
+    return (
+      (state.rowHeight !== 36 ? 1 : 0) +
+      (state.conditionalColors.length > 0 ? 1 : 0) +
+      (Object.keys(state.columnColors).length > 0 ? 1 : 0)
+    );
+  }
+  if (state.viewType === "gallery") return state.coverFieldId ? 1 : 0;
+  if (state.viewType === "gantt") {
+    return (
+      (state.startFieldId ? 1 : 0) +
+      (state.endFieldId ? 1 : 0) +
+      (state.progressFieldId ? 1 : 0)
+    );
+  }
+  if (state.viewType === "kanban") return state.kanbanGroupByFieldId ? 1 : 0;
+  if (state.viewType === "calendar") return state.calendarDateFieldId ? 1 : 0;
+  return 0;
+});
+const filterRuleCount = computed(() => countRules(state.filters));
+const hasSummaryConditions = computed(
+  () =>
+    Boolean(state.quickQuery) ||
+    filterRuleCount.value > 0 ||
+    state.sorts.length > 0 ||
+    state.groupByFieldIds.length > 0 ||
+    Boolean(state.kanbanGroupByFieldId) ||
+    state.conditionalColors.length > 0 ||
+    Object.keys(state.columnColors).length > 0 ||
+    (state.viewType === "grid" && state.rowHeight !== 36) ||
+    hiddenFieldCount.value > 0,
+);
+function countRules(group: FilterGroup): number {
+  return group.rules.reduce(
+    (total, rule) => total + ("fieldId" in rule ? 1 : countRules(rule)),
+    0,
+  );
+}
 const monthLabel = computed(() => {
   const [year, month] = state.month.split("-").map(Number);
   if (!year || !month) return state.month;
@@ -128,8 +248,7 @@ const recordTitle = computed(() => {
 const filterField = computed(() =>
   state.fields.find((field) => field.id === filterFieldId.value) ?? null,
 );
-const operators = computed<FilterOperator[]>(() => {
-  const field = filterField.value;
+function operatorsFor(field: Field | null): FilterOperator[] {
   if (!field) return ["contains"];
   if (field.type === "text" || field.type === "url") {
     return ["contains", "notContains", "eq", "neq", "isEmpty", "isNotEmpty"];
@@ -140,9 +259,45 @@ const operators = computed<FilterOperator[]>(() => {
   if (field.type === "multiSelect") return ["eq", "neq", "isEmpty", "isNotEmpty"];
   if (field.type === "date") return ["eq", "neq", "before", "after", "isEmpty", "isNotEmpty"];
   return ["isEmpty", "isNotEmpty"];
+}
+const operators = computed<FilterOperator[]>(() => operatorsFor(filterField.value));
+const colorField = computed(() =>
+  state.fields.find((field) => field.id === colorFieldId.value) ?? null,
+);
+const colorOperators = computed<FilterOperator[]>(() => operatorsFor(colorField.value));
+const colorOptions = computed(() => {
+  const field = colorField.value;
+  return field && (field.type === "singleSelect" || field.type === "multiSelect")
+    ? field.config.options
+    : [];
 });
+const fieldConfigOptions = computed(() => {
+  const field = fieldConfigField.value;
+  return field && (field.type === "singleSelect" || field.type === "multiSelect")
+    ? field.config.options
+    : [];
+});
+const groupFields = computed(() =>
+  state.groupByFieldIds
+    .map((id) => state.fields.find((field) => field.id === id))
+    .filter((field): field is Field => Boolean(field)),
+);
+const groupableFields = computed(() =>
+  state.fields.filter((field) => field.type === "singleSelect"),
+);
+const columnColorField = computed(
+  () => state.fields.find((field) => field.id === columnColorFieldId.value) ?? null,
+);
+const fieldConfigField = computed(() =>
+  state.fields.find((field) => field.id === fieldConfigId.value) ?? null,
+);
 const cellField = computed(() => {
   const request = cellMenu.value;
+  if (!request) return null;
+  return state.fields.find((field) => field.id === request.fieldId) ?? null;
+});
+const fieldMenuField = computed(() => {
+  const request = fieldMenu.value;
   if (!request) return null;
   return state.fields.find((field) => field.id === request.fieldId) ?? null;
 });
@@ -156,6 +311,7 @@ onMounted(async () => {
     props.documentId,
     (next) => Object.assign(state, next),
     (request) => openCellMenu(request),
+    (request) => openFieldMenu(request),
     (presence) => {
       props.session.updatePresence({
         kind: "grid",
@@ -166,74 +322,256 @@ onMounted(async () => {
       });
     },
   );
+  editor.setRowMenuHandler((request) => openRowMenu(request));
+  editor.setSearchFocusHandler(() => focusQuickQuery());
   filterFieldId.value = state.fields[0]?.id ?? "";
   sortFieldId.value = state.fields[0]?.id ?? "";
+  colorFieldId.value = state.fields[0]?.id ?? "";
+  columnColorFieldId.value = state.fields[0]?.id ?? "";
+  window.addEventListener("keydown", onGlobalKeydown);
 });
 
 onBeforeUnmount(() => {
   if (toastTimer) window.clearTimeout(toastTimer);
+  window.removeEventListener("keydown", onGlobalKeydown);
   editor?.destroy();
   stage?.destroy();
   editor = null;
   stage = null;
 });
 
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (!shouldUseGlobalShortcut(event)) return;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    focusQuickQuery();
+    return;
+  }
+  if (
+    event.key === "Escape" &&
+    !activeMenu.value &&
+    !cellMenu.value &&
+    !fieldMenu.value &&
+    !fieldConfigId.value &&
+    !rowMenu.value &&
+    !state.recordOpen &&
+    state.quickQuery
+  ) {
+    event.preventDefault();
+    editor?.clearQuickQuery();
+  }
+}
+
 watch(
-  () => [recordOpen.value, state.selectedRowId] as const,
+  () => [state.recordOpen, state.selectedRowId] as const,
   ([open, rowId]) => {
+    if (!open || !rowId) recordMenuOpen.value = false;
     editor?.setSidePanelWidth(open && rowId ? 360 : 0);
   },
 );
 
-function closeMenus() {
-  viewMenuOpen.value = false;
-  fieldsMenuOpen.value = false;
-  filterMenuOpen.value = false;
-  sortMenuOpen.value = false;
-  rowHeightMenuOpen.value = false;
+watch(
+  () => state.recordOpen,
+  async (open) => {
+    if (!open) return;
+    recordErrors.value = {};
+    await nextTick();
+    window.setTimeout(() => {
+      surface.value
+        ?.querySelector<HTMLElement>(".record-panel")
+        ?.querySelector<HTMLElement>(".record-input, .record-value-button, .record-check")
+        ?.focus();
+    }, 0);
+  },
+);
+
+watch(
+  () => state.selectedRowId,
+  () => {
+    recordErrors.value = {};
+  },
+);
+
+function closeMenu(restore = false): void {
+  const trigger = menuTrigger.value;
+  activeMenu.value = null;
+  recordMenuOpen.value = false;
   addFieldOpen.value = false;
-  cellMenu.value = null;
+  menuTrigger.value = null;
+  if (restore) restoreFocus(trigger);
 }
 
-function selectView(id: string) {
+function closeMenus(restore = false): void {
+  closeMenu(restore);
+  cellMenu.value = null;
+  fieldMenu.value = null;
+  fieldConfigId.value = null;
+  rowMenu.value = null;
+}
+
+function closeMenusAndRefocus(): void {
+  const inRecord =
+    document.activeElement instanceof HTMLElement &&
+    Boolean(document.activeElement.closest(".record-panel"));
+  closeMenus(true);
+  if (!inRecord) editor?.refocus();
+}
+
+function focusMenu(name: MenuName): void {
+  void nextTick(() => {
+    const root = surface.value?.querySelector<HTMLElement>(`[data-menu="${name}"]`);
+    root?.querySelector<HTMLElement>("input, select, button")?.focus();
+  });
+}
+
+function activateMenu(name: MenuName, trigger: Element | null): void {
+  if (activeMenu.value === name) {
+    closeMenu(true);
+    return;
+  }
+  closeMenus(false);
+  activeMenu.value = name;
+  menuTrigger.value = trigger;
+  if (["filter", "sort", "group", "fields", "display", "summary"].includes(name)) {
+    editor?.beginDraft();
+  }
+  if (name === "filter") {
+    if (!state.fields.some((field) => field.id === filterFieldId.value)) {
+      filterFieldId.value = state.fields[0]?.id ?? "";
+    }
+    filterOperator.value = operatorsFor(filterField.value)[0] ?? "contains";
+  } else if (name === "sort") {
+    if (!state.fields.some((field) => field.id === sortFieldId.value)) {
+      sortFieldId.value = state.fields[0]?.id ?? "";
+    }
+  } else if (name === "display") {
+    if (!state.fields.some((field) => field.id === colorFieldId.value)) {
+      colorFieldId.value = state.fields[0]?.id ?? "";
+    }
+    if (!state.fields.some((field) => field.id === columnColorFieldId.value)) {
+      columnColorFieldId.value = state.fields[0]?.id ?? "";
+    }
+    colorOperator.value = operatorsFor(colorField.value)[0] ?? "eq";
+  }
+  focusMenu(name);
+}
+
+function openMenu(name: MenuName, event: MouseEvent): void {
+  activateMenu(name, event.currentTarget as Element | null);
+}
+
+function selectView(id: string): void {
   closeMenus();
   editor?.setActiveView(id);
   const view = state.views.find((item) => item.id === id);
   if (view) {
     props.session.updatePresence({ kind: "view", databaseId: state.databaseName, viewId: id });
-    if (view.type === "search") void nextTick(() => searchInput.value?.focus());
   }
 }
 
-function addView(type: ViewType) {
+function addView(type: ViewType): void {
   closeMenus();
   editor?.addView(type);
 }
 
-function renameView() {
-  if (!activeView.value) return;
-  const name = window.prompt("View name", activeView.value.name);
-  if (name) editor?.renameView(name);
+function startFieldFilter(fieldId: string): void {
+  const field = state.fields.find((item) => item.id === fieldId) ?? null;
+  closeMenus(false);
+  editor?.beginDraft();
+  filterFieldId.value = fieldId;
+  filterOperator.value = operatorsFor(field)[0] ?? "contains";
+  filterValue.value = "";
+  activeMenu.value = "filter";
+  focusMenu("filter");
 }
 
-function deleteView() {
+function openRowMenu(request: RowMenuRequest): void {
+  closeMenus(false);
+  menuTrigger.value = document.activeElement instanceof Element ? document.activeElement : null;
+  rowMenu.value = request;
+  void nextTick(() => {
+    surface.value
+      ?.querySelector<HTMLElement>(".row-menu")
+      ?.querySelector<HTMLButtonElement>("button")
+      ?.focus();
+  });
+}
+
+function toggleRecordMenu(): void {
+  activeMenu.value = null;
+  recordMenuOpen.value = !recordMenuOpen.value;
+}
+
+function duplicateRecord(): void {
+  recordMenuOpen.value = false;
+  editor?.duplicateSelectedRow();
+  showToast("Record duplicated");
+}
+
+function deleteRecord(): void {
+  recordMenuOpen.value = false;
+  editor?.deleteSelectedRow();
+  showToast("Record deleted");
+}
+
+function renameView(): void {
+  if (!activeView.value) return;
+  closeMenus();
+  Object.assign(promptState, {
+    open: true,
+    mode: "view",
+    title: "Rename view",
+    label: "View name",
+    description: "",
+    value: activeView.value.name,
+    confirmLabel: "Rename",
+    danger: false,
+    requiresValue: true,
+    fieldId: "",
+    optionId: "",
+  });
+}
+
+function deleteView(): void {
   if (!state.canDeleteView) return;
   editor?.deleteActiveView();
+  closeMenus();
 }
 
-function duplicateView() {
+function duplicateView(): void {
   closeMenus();
   editor?.duplicateActiveView();
 }
 
-function renameField(fieldId: string) {
+function renameField(fieldId: string): void {
   const field = state.fields.find((item) => item.id === fieldId);
   if (!field) return;
-  const name = window.prompt("Field name", field.name);
-  if (name) editor?.renameField(fieldId, name);
+  closeMenus();
+  Object.assign(promptState, {
+    open: true,
+    mode: "field",
+    title: "Rename field",
+    label: "Field name",
+    description: fieldTypeLabel(field.type),
+    value: field.name,
+    confirmLabel: "Rename",
+    danger: false,
+    requiresValue: true,
+    fieldId: field.id,
+    optionId: "",
+  });
 }
 
-function showToast(message: string) {
+function confirmPrompt(value: string): void {
+  if (promptState.mode === "view") editor?.renameView(value);
+  else if (promptState.mode === "field") editor?.renameField(promptState.fieldId, value);
+  else if (promptState.mode === "option") {
+    editor?.removeSelectOption(promptState.fieldId, promptState.optionId);
+  }
+  promptState.open = false;
+}
+
+function showToast(message: string): void {
   toast.value = message;
   if (toastTimer) window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
@@ -242,7 +580,7 @@ function showToast(message: string) {
   }, 1800);
 }
 
-async function shareView() {
+async function shareView(): Promise<void> {
   try {
     await navigator.clipboard.writeText(window.location.href);
     showToast("View link copied");
@@ -251,16 +589,81 @@ async function shareView() {
   }
 }
 
-function clearFilters() {
+function setQuickQuery(event: Event): void {
+  editor?.setQuickQuery((event.target as HTMLInputElement).value);
+}
+
+function clearQuickQuery(): void {
+  editor?.clearQuickQuery();
+  quickQueryInput.value?.focus();
+}
+
+function focusQuickQuery(): void {
+  quickQueryInput.value?.focus();
+  quickQueryInput.value?.select();
+}
+
+function onQuickSearchKeydown(event: KeyboardEvent): void {
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  event.stopPropagation();
+  editor?.clearQuickQuery();
+}
+
+function saveQuery(): void {
+  const wasSavable = state.canSaveQuery;
+  const saved = editor?.saveSearchQuery() ?? false;
+  showToast(
+    saved
+      ? "Query saved to view"
+      : wasSavable
+        ? "Query could not be saved"
+        : "Query is already saved",
+  );
+}
+
+function applyViewDraft(force = false): void {
+  if (editor?.applyDraft(force)) showToast("View updated");
+}
+
+function resetViewDraft(): void {
+  editor?.resetDraftToSaved();
+}
+
+function discardViewDraft(): void {
+  editor?.discardDraft();
+}
+
+function reloadSavedDraft(): void {
+  editor?.reloadSavedDraft();
+}
+
+function setDraftConfig(key: keyof ViewConfigPatch, value: unknown): void {
+  editor?.setDraft({ [key]: value } as ViewConfigPatch);
+}
+
+function clearFilters(): void {
   editor?.setFilters({ op: "and", rules: [] });
 }
 
-function clearSorts() {
+function clearSorts(): void {
   editor?.setSorts([]);
 }
 
-function setRowHeight(value: number) {
-  rowHeightMenuOpen.value = false;
+function clearViewState(): void {
+  editor?.clearQuickQuery();
+  editor?.setDraft({
+    filters: { op: "and", rules: [] },
+    sorts: [],
+    groupByFieldIds: [],
+    groupByFieldId: null,
+    conditionalColors: [],
+    columnColors: {},
+    rowHeight: null,
+  });
+}
+
+function setRowHeight(value: number): void {
   editor?.setRowHeight(value);
 }
 
@@ -294,23 +697,174 @@ function fieldIcon(type: Field["type"]) {
   return icons[type];
 }
 
-function setSearch(value: string) {
-  editor?.setSearchText(value);
+function ruleValueFor(
+  field: Field,
+  operator: FilterOperator,
+  raw: string,
+): unknown | undefined {
+  if (operator === "isEmpty" || operator === "isNotEmpty") return undefined;
+  if (field.type === "number") return raw === "" ? Number.NaN : Number(raw);
+  if (field.type === "checkbox") return raw === "true";
+  if (field.type === "singleSelect") return raw;
+  if (field.type === "multiSelect") return raw ? [raw] : [];
+  return raw;
+}
+
+function hasRuleValue(field: Field, operator: FilterOperator, raw: string): boolean {
+  if (operator === "isEmpty" || operator === "isNotEmpty") return true;
+  if (field.type === "checkbox") return raw === "true" || raw === "false";
+  return raw.trim().length > 0;
+}
+
+function toggleGroupField(fieldId: string): void {
+  const current = state.groupByFieldIds;
+  const next = current.includes(fieldId)
+    ? current.filter((id) => id !== fieldId)
+    : current.length >= 3
+      ? current
+      : [...current, fieldId];
+  editor?.setGridGroupByFields(next);
+}
+
+function clearGrouping(): void {
+  editor?.setGridGroupByFields([]);
+}
+
+function clearSummaryGrouping(): void {
+  if (state.viewType === "kanban") setDraftConfig("groupByFieldId", null);
+  else editor?.setGridGroupByFields([]);
+}
+
+function showAllFields(): void {
+  const fieldIds = state.fields.map((field) => field.id);
+  if (state.viewType === "form") {
+    editor?.setDraft({
+      formFieldIds: fieldIds,
+      requiredFieldIds: state.requiredFieldIds.filter((id) => fieldIds.includes(id)),
+    });
+  } else {
+    editor?.setDraft({ visibleFieldIds: fieldIds });
+  }
+}
+
+function setKanbanGroupField(event: Event): void {
+  const fieldId = (event.target as HTMLSelectElement).value || null;
+  setDraftConfig("groupByFieldId", fieldId);
+}
+
+function addColumnColor(): void {
+  if (!columnColorFieldId.value) return;
+  editor?.setColumnColor(columnColorFieldId.value, columnColorHex.value);
+}
+
+function removeColumnColor(fieldId: string): void {
+  editor?.removeColumnColor(fieldId);
+}
+
+function addColorRule() {
+  const field = colorField.value;
+  if (!field || !colorFieldId.value) return;
+  if (!hasRuleValue(field, colorOperator.value, colorValue.value)) return;
+  const value = ruleValueFor(field, colorOperator.value, colorValue.value);
+  if (typeof value === "number" && Number.isNaN(value)) return;
+  const rule: ConditionalColorRule = {
+    id: crypto.randomUUID(),
+    fieldId: colorFieldId.value,
+    operator: colorOperator.value,
+    ...(value === undefined ? {} : { value }),
+    color: colorHex.value,
+    target: colorTarget.value,
+  };
+  editor?.addConditionalColor(rule);
+  colorValue.value = "";
+}
+
+function changeColorField(event: Event) {
+  colorFieldId.value = (event.target as HTMLSelectElement).value;
+  colorValue.value = "";
+  colorOperator.value = operatorsFor(colorField.value)[0] ?? "eq";
+}
+
+function removeColorRule(ruleId: string) {
+  editor?.removeConditionalColor(ruleId);
+}
+
+function openFieldConfig(fieldId: string) {
+  closeMenus();
+  fieldConfigId.value = fieldId;
+}
+
+function saveField(field: Field) {
+  editor?.saveField(field);
+}
+
+function updateSelectOption(
+  field: Field,
+  optionId: string,
+  patch: { label?: string; color?: string },
+) {
+  if (field.type !== "singleSelect" && field.type !== "multiSelect") return;
+  saveField({
+    ...field,
+    config: {
+      options: field.config.options.map((option) =>
+        option.id === optionId ? { ...option, ...patch } : option,
+      ),
+    },
+  });
+}
+
+function addSelectOption(field: Field) {
+  if (field.type !== "singleSelect" && field.type !== "multiSelect") return;
+  const palette = ["#9CA3AF", "#F59E0B", "#10B981", "#729D92", "#C27C93", "#80581C"];
+  const index = field.config.options.length;
+  saveField({
+    ...field,
+    config: {
+      options: [
+        ...field.config.options,
+        {
+          id: crypto.randomUUID(),
+          label: `Option ${index + 1}`,
+          color: palette[index % palette.length],
+        },
+      ],
+    },
+  });
+}
+
+function deleteSelectOption(field: Field, optionId: string): void {
+  if (field.type !== "singleSelect" && field.type !== "multiSelect") return;
+  const option = field.config.options.find((item) => item.id === optionId);
+  if (!option) return;
+  Object.assign(promptState, {
+    open: true,
+    mode: "option",
+    title: "Delete option",
+    label: "",
+    description: `Delete “${option.label}”? Matching cell values will be cleared.`,
+    value: "",
+    confirmLabel: "Delete option",
+    danger: true,
+    requiresValue: false,
+    fieldId: field.id,
+    optionId,
+  });
+}
+
+function setPrecision(field: Field, event: Event) {
+  if (field.type !== "number") return;
+  const precision = Number((event.target as HTMLSelectElement).value) as 0 | 1 | 2 | 3 | 4 | 5 | 6;
+  saveField({ ...field, config: { precision } });
 }
 
 function addFilter() {
-  if (!filterFieldId.value) return;
   const field = filterField.value;
   if (!field) return;
-  let value: unknown = filterValue.value;
-  if (filterOperator.value === "isEmpty" || filterOperator.value === "isNotEmpty") value = undefined;
-  else if (field.type === "number") value = Number(filterValue.value);
-  else if (field.type === "checkbox") value = filterValue.value === "true";
-  else if (field.type === "date") value = filterValue.value;
-  else if (field.type === "singleSelect") value = filterValue.value;
-  else if (field.type === "multiSelect") value = filterValue.value ? [filterValue.value] : [];
+  if (!hasRuleValue(field, filterOperator.value, filterValue.value)) return;
+  const value = ruleValueFor(field, filterOperator.value, filterValue.value);
   const rule: FilterRule = {
-    fieldId: filterFieldId.value,
+    fieldId: field.id,
     operator: filterOperator.value,
     ...(value === undefined ? {} : { value }),
   };
@@ -371,8 +925,9 @@ function displayValue(field: Field, value: CellValue | undefined): string {
   return String(value);
 }
 
-function toggleField(fieldId: string) {
-  editor?.toggleFieldVisibility(fieldId);
+function toggleField(fieldId: string): void {
+  if (state.viewType === "form") editor?.toggleFormField(fieldId);
+  else editor?.toggleFieldVisibility(fieldId);
 }
 
 function toggleRequired(fieldId: string, required: boolean) {
@@ -406,13 +961,42 @@ function fieldTypeLabel(type: Field["type"]) {
   return labels[type];
 }
 
-function openCellMenu(request: CellMenuRequest) {
+function openCellMenu(request: CellMenuRequest): void {
+  closeMenus();
+  menuTrigger.value = document.activeElement instanceof Element ? document.activeElement : null;
   cellMenu.value = request;
   if (request.kind === "select" || request.kind === "form-select") {
     multiSelection.value = Array.isArray(request.value) ? [...request.value] : [];
+  } else if (request.kind === "attachment") {
+    attachmentUrl.value = "";
   } else {
     dateValue.value = request.value ?? "";
   }
+}
+
+function openFieldMenu(request: FieldMenuRequest): void {
+  closeMenus();
+  menuTrigger.value = document.activeElement instanceof Element ? document.activeElement : null;
+  fieldMenu.value = request;
+}
+
+function sortField(fieldId: string, direction: "asc" | "desc"): void {
+  editor?.sortField(fieldId, direction);
+  closeMenus();
+  showToast(`Sorted ${direction === "asc" ? "ascending" : "descending"}`);
+}
+
+function hideField(fieldId: string): void {
+  if (!state.visibleFieldIds.includes(fieldId)) return;
+  editor?.hideField(fieldId);
+  closeMenus();
+  showToast("Field hidden");
+}
+
+function deleteFieldFromMenu(fieldId: string): void {
+  if (!state.canDeleteField) return;
+  editor?.deleteField(fieldId);
+  closeMenus();
 }
 
 function chooseSelect(value: string) {
@@ -474,13 +1058,176 @@ function goToday() {
   editor?.goToday();
 }
 
+function recordTextValue(field: Field): string {
+  const value = state.selectedRowCells[field.id] ?? null;
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (typeof value === "boolean") return value ? "true" : "";
+  return "";
+}
+
+function clearRecordError(fieldId: string): void {
+  if (!(fieldId in recordErrors.value)) return;
+  const next = { ...recordErrors.value };
+  delete next[fieldId];
+  recordErrors.value = next;
+}
+
+function commitRecordText(field: Field, event: Event): void {
+  const rowId = state.selectedRowId;
+  if (!rowId) return;
+  const input = event.target as HTMLInputElement;
+  const raw = input.value;
+  if (field.type === "number") {
+    if (raw.trim().length === 0) {
+      clearRecordError(field.id);
+      editor?.setCellValue(rowId, field.id, null);
+      return;
+    }
+    const value = Number(raw);
+    if (!Number.isFinite(value)) {
+      recordErrors.value = {
+        ...recordErrors.value,
+        [field.id]: `${field.name} must be a number`,
+      };
+      input.value = recordTextValue(field);
+      return;
+    }
+    clearRecordError(field.id);
+    editor?.setCellValue(rowId, field.id, value);
+    return;
+  }
+  clearRecordError(field.id);
+  editor?.setCellValue(rowId, field.id, raw.length > 0 ? raw : null);
+}
+
+function toggleRecordCheckbox(field: Field, event: Event): void {
+  const rowId = state.selectedRowId;
+  if (!rowId) return;
+  editor?.setCellValue(rowId, field.id, (event.target as HTMLInputElement).checked);
+}
+
+function openRecordFieldMenu(field: Field, event: MouseEvent): void {
+  const rowId = state.selectedRowId;
+  if (!rowId) return;
+  const value = state.selectedRowCells[field.id] ?? null;
+  if (field.type === "singleSelect" || field.type === "multiSelect") {
+    openCellMenu({
+      kind: "select",
+      rowId,
+      fieldId: field.id,
+      multi: field.type === "multiSelect",
+      value:
+        field.type === "multiSelect"
+          ? Array.isArray(value)
+            ? (value as string[])
+            : []
+          : typeof value === "string"
+            ? value
+            : null,
+      x: event.clientX,
+      y: event.clientY,
+    });
+    return;
+  }
+  if (field.type === "date") {
+    openCellMenu({
+      kind: "date",
+      rowId,
+      fieldId: field.id,
+      value: typeof value === "string" ? value : null,
+      x: event.clientX,
+      y: event.clientY,
+    });
+    return;
+  }
+  if (field.type === "attachment") {
+    openCellMenu({
+      kind: "attachment",
+      rowId,
+      fieldId: field.id,
+      value: Array.isArray(value) ? (value as Attachment[]) : [],
+      x: event.clientX,
+      y: event.clientY,
+    });
+  }
+}
+
+function attachmentFiles(value: CellValue | undefined): Attachment[] {
+  return Array.isArray(value) ? (value as Attachment[]) : [];
+}
+
+function addAttachmentUrl(rowId: string, fieldId: string): void {
+  const url = attachmentUrl.value.trim();
+  if (!url) return;
+  if (!editor?.addAttachment(rowId, fieldId, url)) {
+    showToast("Enter a valid http(s) URL");
+    return;
+  }
+  attachmentUrl.value = "";
+  closeMenus(false);
+  showToast("File attached");
+}
+
+function removeAttachmentFile(rowId: string, fieldId: string, attachmentId: string): void {
+  const request = cellMenu.value;
+  if (request?.kind === "attachment") {
+    request.value = request.value.filter((file) => file.id !== attachmentId);
+  }
+  editor?.removeAttachment(rowId, fieldId, attachmentId);
+}
+
+function openRecord(rowId: string | null = state.selectedRowId): void {
+  if (rowId) editor?.openRecordPeek(rowId);
+}
+
+function closeRecord(): void {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active.closest(".record-panel")) active.blur();
+  editor?.closeRecordPeek();
+}
+
+function runRowMenu(action: "above" | "below" | "expand" | "duplicate" | "delete"): void {
+  const request = rowMenu.value;
+  if (!request) return;
+  rowMenu.value = null;
+  if (action === "above" || action === "below") {
+    editor?.insertRowRelative(request.rowId, action);
+  } else if (action === "expand") {
+    editor?.openRecordPeek(request.rowId);
+  } else if (action === "duplicate") {
+    editor?.duplicateRow(request.rowId);
+  } else {
+    editor?.deleteRowById(request.rowId);
+  }
+}
+
+function clearContextSelection(): void {
+  editor?.clearSelectedCells();
+}
+
+function duplicateContextRows(): void {
+  editor?.duplicateSelectedRows();
+}
+
+function deleteContextRows(): void {
+  editor?.deleteSelectedRows();
+}
+
+function closeContextSelection(): void {
+  editor?.clearSelection();
+}
+
 function formatChip(rule: FilterRule): string {
-  const value =
-    rule.value === undefined || rule.value === null
-      ? ""
-      : Array.isArray(rule.value)
-        ? rule.value.join(", ")
-        : String(rule.value);
+  const field = state.fields.find((item) => item.id === rule.fieldId);
+  const raw = rule.value;
+  let value = raw === undefined || raw === null ? "" : Array.isArray(raw) ? raw.join(", ") : String(raw);
+  if (field && (field.type === "singleSelect" || field.type === "multiSelect")) {
+    const ids = Array.isArray(raw) ? raw.map(String) : typeof raw === "string" ? [raw] : [];
+    value = ids
+      .map((id) => field.config.options.find((option) => option.id === id)?.label ?? id)
+      .join(", ");
+  }
   return `${fieldName(rule.fieldId)} ${rule.operator}${value ? ` ${value}` : ""}`;
 }
 
@@ -504,104 +1251,500 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 </script>
 
 <template>
-  <div class="database-surface">
+  <div ref="surface" class="database-surface">
     <div ref="host" class="pixi-host" />
 
     <div class="view-rail">
-      <div class="view-tabs">
+      <div class="view-tabs" role="tablist" aria-label="Database views">
         <button
           v-for="view in state.views"
           :key="view.id"
           type="button"
+          role="tab"
           class="view-tab"
           :class="{ active: view.id === state.activeViewId }"
+          :aria-selected="view.id === state.activeViewId"
           @click="selectView(view.id)"
           @dblclick="renameView"
         >
           <component :is="viewIcons[view.type]" :size="14" :stroke-width="1.8" aria-hidden="true" />
           {{ view.name }}
+          <span
+            v-if="state.draftViewIds.includes(view.id)"
+            class="draft-badge"
+            title="Unsaved view changes"
+            aria-label="Unsaved view changes"
+          />
         </button>
-        <button class="view-tab add" type="button" aria-label="New view" title="New view" @click.stop="viewMenuOpen = !viewMenuOpen; rowHeightMenuOpen = false">
+        <button
+          class="view-tab add"
+          type="button"
+          aria-label="New view"
+          title="New view"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'view'"
+          @click.stop="openMenu('view', $event)"
+        >
           <Plus :size="15" :stroke-width="1.8" />
         </button>
-        <button class="view-tab add" type="button" aria-label="View settings" title="View settings" @click.stop="viewMenuOpen = !viewMenuOpen; rowHeightMenuOpen = false">
+        <button
+          class="view-tab add"
+          type="button"
+          aria-label="View settings"
+          title="View settings"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'viewSettings'"
+          @click.stop="openMenu('viewSettings', $event)"
+        >
           <Settings2 :size="15" :stroke-width="1.8" />
+        </button>
+        <button
+          class="view-tab add"
+          type="button"
+          aria-label="View summary"
+          title="View summary"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'summary'"
+          @click.stop="openMenu('summary', $event)"
+        >
+          <Info :size="15" :stroke-width="1.8" />
         </button>
       </div>
     </div>
-    <div class="view-commandbar">
+
+    <div v-toolbar class="view-commandbar" role="toolbar" aria-label="View tools">
       <div class="toolbar-actions command-primary">
+        <label v-if="state.viewType !== 'form'" class="quick-search">
+          <Search :size="14" :stroke-width="1.8" aria-hidden="true" />
+          <input
+            ref="quickQueryInput"
+            :value="state.quickQuery"
+            type="search"
+            placeholder="Search records"
+            aria-label="Search records"
+            autocomplete="off"
+            @input="setQuickQuery"
+            @keydown="onQuickSearchKeydown"
+          />
+          <span v-if="state.quickQuery" class="search-count" aria-live="polite">
+            {{ state.projectedRowCount }}/{{ state.rowCount }}
+          </span>
+          <kbd v-else aria-hidden="true">⌘F</kbd>
+        </label>
         <button
-          v-if="state.filters.rules.length"
+          v-if="state.viewType === 'search'"
           type="button"
-          :aria-label="`Join filters with ${state.filters.op.toUpperCase()}`"
-          :title="`Join filters with ${state.filters.op.toUpperCase()}`"
-          @click="toggleFilterJoin"
+          class="save-query"
+          :disabled="!state.canSaveQuery"
+          @click="saveQuery"
         >
-          <span class="join-chip">{{ state.filters.op.toUpperCase() }}</span>
+          <Check :size="13" :stroke-width="2" aria-hidden="true" />
+          Save query
         </button>
-        <button type="button" aria-label="Filter records" title="Filter" @click.stop="filterMenuOpen = !filterMenuOpen; fieldsMenuOpen = false; sortMenuOpen = false; viewMenuOpen = false; rowHeightMenuOpen = false">
+        <button
+          v-if="state.viewType !== 'form'"
+          type="button"
+          aria-label="Filter records"
+          title="Filter"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'filter'"
+          @click.stop="openMenu('filter', $event)"
+        >
           <ListFilter :size="15" :stroke-width="1.8" />
-          Filter<span v-if="state.filters.rules.length" class="badge">{{ state.filters.rules.length }}</span>
+          Filter<span v-if="filterRuleCount" class="badge">{{ filterRuleCount }}</span>
         </button>
-        <button type="button" aria-label="Sort records" title="Sort" @click.stop="sortMenuOpen = !sortMenuOpen; filterMenuOpen = false; fieldsMenuOpen = false; viewMenuOpen = false; rowHeightMenuOpen = false">
+        <button
+          v-if="state.viewType !== 'form'"
+          type="button"
+          aria-label="Sort records"
+          title="Sort"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'sort'"
+          @click.stop="openMenu('sort', $event)"
+        >
           <ArrowUpDown :size="15" :stroke-width="1.8" />
           Sort<span v-if="state.sorts.length" class="badge">{{ state.sorts.length }}</span>
         </button>
-        <button type="button" aria-label="Show and hide fields" title="Fields" @click.stop="fieldsMenuOpen = !fieldsMenuOpen; filterMenuOpen = false; sortMenuOpen = false; viewMenuOpen = false; rowHeightMenuOpen = false">
-          <Columns3 :size="15" :stroke-width="1.8" />
-          Fields
+        <button
+          v-if="state.viewType === 'grid' || state.viewType === 'kanban'"
+          type="button"
+          :class="{ active: state.viewType === 'grid' ? state.groupByFieldIds.length > 0 : Boolean(state.kanbanGroupByFieldId) }"
+          aria-label="Group records"
+          title="Group"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'group'"
+          @click.stop="openMenu('group', $event)"
+        >
+          <Group :size="15" :stroke-width="1.8" />
+          Group<span v-if="state.viewType === 'grid' ? state.groupByFieldIds.length : state.kanbanGroupByFieldId ? 1 : 0" class="badge">{{ state.viewType === "grid" ? state.groupByFieldIds.length : state.kanbanGroupByFieldId ? 1 : 0 }}</span>
         </button>
-        <div v-if="state.viewType === 'grid'" class="toolbar-menu">
-          <button type="button" aria-label="Row height" title="Row height" @click.stop="rowHeightMenuOpen = !rowHeightMenuOpen; filterMenuOpen = false; sortMenuOpen = false; fieldsMenuOpen = false; viewMenuOpen = false">
-            <Rows3 :size="15" :stroke-width="1.8" />
-            Height
-          </button>
-          <AnimatePresence>
-            <motion.div v-if="rowHeightMenuOpen" key="row-height-menu" class="popover rowheight-popover" v-bind="popoverMotion">
-              <p class="popover-title">Row height</p>
-              <button
-                v-for="option in rowHeightOptions"
-                :key="option.value"
-                type="button"
-                class="menu-line"
-                @click="setRowHeight(option.value)"
-              >
-                <Check v-if="state.rowHeight === option.value" :size="13" :stroke-width="2.2" aria-hidden="true" />
-                <span v-else class="menu-icon-space" aria-hidden="true" />
-                {{ option.label }}
-              </button>
-            </motion.div>
-          </AnimatePresence>
-        </div>
+        <button
+          type="button"
+          aria-label="Show and hide fields"
+          title="Fields"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'fields'"
+          @click.stop="openMenu('fields', $event)"
+        >
+          <Columns3 :size="15" :stroke-width="1.8" />
+          Fields<span v-if="hiddenFieldCount" class="badge">{{ hiddenFieldCount }}</span>
+        </button>
       </div>
       <div class="toolbar-actions command-secondary">
-        <button type="button" class="record-button" aria-label="Open record details" title="Record details" :disabled="!state.selectedRowId" @click="recordOpen = !recordOpen">
+        <button
+          type="button"
+          aria-label="Display settings"
+          title="Display"
+          aria-haspopup="menu"
+          :aria-expanded="activeMenu === 'display'"
+          @click.stop="openMenu('display', $event)"
+        >
+          <SlidersHorizontal :size="15" :stroke-width="1.8" />
+          Display<span v-if="displayBadgeCount" class="badge">{{ displayBadgeCount }}</span>
+        </button>
+        <button
+          v-if="state.selectedRowId && state.viewType !== 'form'"
+          type="button"
+          class="record-button"
+          aria-label="Open record details"
+          title="Record details"
+          :aria-expanded="state.recordOpen"
+          @click="state.recordOpen ? closeRecord() : openRecord()"
+        >
           <PanelRight :size="15" :stroke-width="1.8" />
           Record
         </button>
-        <button type="button" class="share" aria-label="Share view" title="Share view" @click="shareView">
-          <Share2 :size="15" :stroke-width="1.8" />
-          Share
-        </button>
-        <button type="button" class="primary" @click="addRow">
+        <button v-if="state.viewType !== 'form'" type="button" class="primary" @click="addRow">
           <Plus :size="15" :stroke-width="1.9" />
           New record
         </button>
       </div>
     </div>
 
-    <label v-if="state.viewType === 'search'" class="search-hero">
-      <span class="search-label">SEARCH</span>
-      <input
-        ref="searchInput"
-        :value="state.searchText"
-        type="search"
-        placeholder="Search every field..."
-        @input="setSearch(($event.target as HTMLInputElement).value)"
-      />
-      <span class="search-hint">FILTERS STILL APPLY</span>
-    </label>
+    <AnimatePresence>
+      <motion.div
+        v-if="activeMenu === 'group'"
+        key="group-menu"
+        data-menu="group"
+        class="popover group-popover"
+        role="dialog"
+        aria-label="Group records"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">Group</p>
+        <template v-if="state.viewType === 'grid'">
+          <p class="panel-note">Up to three single-select fields.</p>
+          <button type="button" class="menu-line" @click="clearGrouping">
+            <Rows3 :size="14" :stroke-width="1.8" aria-hidden="true" />
+            No grouping
+            <Check v-if="state.groupByFieldIds.length === 0" :size="13" :stroke-width="2.2" class="menu-check" />
+          </button>
+          <button
+            v-for="field in groupableFields"
+            :key="field.id"
+            type="button"
+            class="menu-line"
+            @click="toggleGroupField(field.id)"
+          >
+            <CircleDot :size="14" :stroke-width="1.8" aria-hidden="true" />
+            {{ field.name }}
+            <Check v-if="state.groupByFieldIds.includes(field.id)" :size="13" :stroke-width="2.2" class="menu-check" />
+          </button>
+          <p v-if="groupableFields.length === 0" class="empty-note">Add a single-select field to group records.</p>
+          <p v-else class="empty-note">Groups follow the order fields are selected.</p>
+        </template>
+        <template v-else-if="state.viewType === 'kanban'">
+          <label class="config-row">
+            <span>Group by</span>
+            <select :value="state.kanbanGroupByFieldId ?? ''" @change="setKanbanGroupField">
+              <option value="">No grouping</option>
+              <option v-for="field in groupableFields" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+        </template>
+        <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
+          <span>Saved view changed: {{ state.draftConflictLabels.join(", ") }}</span>
+          <button type="button" @click="reloadSavedDraft">Reload saved</button>
+          <button type="button" @click="applyViewDraft(true)">Apply anyway</button>
+        </div>
+        <footer class="view-config-footer">
+          <button type="button" :disabled="!state.draftDirtyCount" @click="resetViewDraft">Reset</button>
+          <button type="button" :disabled="!state.draftDirtyCount && !state.draftConflictCount" @click="discardViewDraft">Discard</button>
+          <button type="button" class="primary" :disabled="!state.draftDirtyCount || state.draftConflictCount > 0" @click="applyViewDraft()">Apply to view</button>
+        </footer>
+      </motion.div>
+    </AnimatePresence>
+
+    <AnimatePresence>
+      <motion.div
+        v-if="activeMenu === 'display'"
+        key="display-menu"
+        data-menu="display"
+        class="popover display-popover"
+        role="dialog"
+        aria-label="Display settings"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">Display · {{ state.viewType ? viewTypeLabel[state.viewType] : "" }}</p>
+        <template v-if="state.viewType === 'grid'">
+          <section class="display-section">
+            <p class="section-label">Row height</p>
+            <div class="rowheight-options">
+              <button
+                v-for="option in rowHeightOptions"
+                :key="option.value"
+                type="button"
+                class="menu-line"
+                :class="{ selected: state.rowHeight === option.value }"
+                @click="setRowHeight(option.value)"
+              >
+                <Check v-if="state.rowHeight === option.value" :size="13" :stroke-width="2.2" aria-hidden="true" />
+                <span v-else class="menu-icon-space" aria-hidden="true" />
+                {{ option.label }}
+              </button>
+            </div>
+          </section>
+          <hr />
+          <section class="display-section">
+            <p class="section-label">Conditional colors</p>
+            <div class="color-form">
+              <select v-model="colorFieldId" aria-label="Color condition field" @change="changeColorField">
+                <option v-for="field in state.fields" :key="field.id" :value="field.id">{{ field.name }}</option>
+              </select>
+              <select v-model="colorOperator" aria-label="Color condition operator">
+                <option v-for="operator in colorOperators" :key="operator" :value="operator">{{ operator }}</option>
+              </select>
+              <select v-if="colorField?.type === 'singleSelect' || colorField?.type === 'multiSelect'" v-model="colorValue" aria-label="Color condition value">
+                <option value="">Choose…</option>
+                <option v-for="option in colorOptions" :key="option.id" :value="option.id">{{ option.label }}</option>
+              </select>
+              <select v-else-if="colorField?.type === 'checkbox'" v-model="colorValue" aria-label="Color condition value">
+                <option value="true">Checked</option>
+                <option value="false">Unchecked</option>
+              </select>
+              <input v-else-if="colorField?.type === 'date'" v-model="colorValue" type="date" aria-label="Color condition value" />
+              <input v-else v-model="colorValue" :type="colorField?.type === 'number' ? 'number' : 'text'" placeholder="Value" aria-label="Color condition value" />
+              <select v-model="colorTarget" aria-label="Color target">
+                <option value="row">Whole row</option>
+                <option value="cell">Condition cell</option>
+              </select>
+              <div class="color-pick-row">
+                <input v-model="colorHex" type="color" aria-label="Condition color" />
+                <button type="button" class="primary" @click="addColorRule"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add</button>
+              </div>
+            </div>
+            <ul v-if="state.conditionalColors.length" class="color-rule-list">
+              <li v-for="rule in state.conditionalColors" :key="rule.id">
+                <span class="rule-color" :style="{ background: rule.color }" />
+                <span>{{ formatChip(rule) }} · {{ rule.target }}</span>
+                <button type="button" class="icon" aria-label="Remove color rule" @click="removeColorRule(rule.id)">
+                  <X :size="13" :stroke-width="1.8" />
+                </button>
+              </li>
+            </ul>
+            <p v-else class="empty-note">No color rules yet.</p>
+            <button v-if="state.conditionalColors.length" type="button" class="clear-line" @click="editor?.clearConditionalColors()">
+              <X :size="12" :stroke-width="1.8" aria-hidden="true" /> Clear all
+            </button>
+          </section>
+          <hr />
+          <section class="display-section">
+            <p class="section-label">Column fill</p>
+            <div class="color-form">
+              <select v-model="columnColorFieldId" aria-label="Column fill field">
+                <option v-for="field in state.fields" :key="field.id" :value="field.id">{{ field.name }}</option>
+              </select>
+              <div class="color-pick-row">
+                <input v-model="columnColorHex" type="color" aria-label="Column fill color" />
+                <button type="button" class="primary" @click="addColumnColor"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Fill column</button>
+              </div>
+            </div>
+            <ul v-if="Object.keys(state.columnColors).length" class="color-rule-list">
+              <li v-for="(color, fieldId) in state.columnColors" :key="`column-${fieldId}`">
+                <span class="rule-color" :style="{ background: color }" />
+                <span>{{ fieldName(String(fieldId)) }} · whole column</span>
+                <button type="button" class="icon" aria-label="Remove column fill" @click="removeColumnColor(String(fieldId))">
+                  <X :size="13" :stroke-width="1.8" />
+                </button>
+              </li>
+            </ul>
+            <p v-else class="empty-note">No column fills yet.</p>
+            <button v-if="Object.keys(state.columnColors).length" type="button" class="clear-line" @click="editor?.clearColumnColors()">
+              <X :size="12" :stroke-width="1.8" aria-hidden="true" /> Clear column fills
+            </button>
+          </section>
+        </template>
+        <template v-else-if="state.viewType === 'gallery'">
+          <label class="config-row">
+            <span>Cover field</span>
+            <select :value="state.coverFieldId ?? ''" @change="setDraftConfig('coverFieldId', ($event.target as HTMLSelectElement).value || null)">
+              <option value="">No cover</option>
+              <option v-for="field in state.fields.filter((item) => item.type === 'attachment')" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+        </template>
+        <template v-else-if="state.viewType === 'gantt'">
+          <label class="config-row">
+            <span>Start date</span>
+            <select :value="state.startFieldId ?? ''" @change="setDraftConfig('startFieldId', ($event.target as HTMLSelectElement).value || null)">
+              <option value="">None</option>
+              <option v-for="field in state.fields.filter((item) => item.type === 'date')" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+          <label class="config-row">
+            <span>End date</span>
+            <select :value="state.endFieldId ?? ''" @change="setDraftConfig('endFieldId', ($event.target as HTMLSelectElement).value || null)">
+              <option value="">None</option>
+              <option v-for="field in state.fields.filter((item) => item.type === 'date')" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+          <label class="config-row">
+            <span>Progress</span>
+            <select :value="state.progressFieldId ?? ''" @change="setDraftConfig('progressFieldId', ($event.target as HTMLSelectElement).value || null)">
+              <option value="">None</option>
+              <option v-for="field in state.fields.filter((item) => item.type === 'number')" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+        </template>
+        <template v-else-if="state.viewType === 'kanban'">
+          <label class="config-row">
+            <span>Group by</span>
+            <select :value="state.kanbanGroupByFieldId ?? ''" @change="setKanbanGroupField">
+              <option value="">No grouping</option>
+              <option v-for="field in groupableFields" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+        </template>
+        <template v-else-if="state.viewType === 'calendar'">
+          <label class="config-row">
+            <span>Date field</span>
+            <select :value="state.calendarDateFieldId ?? ''" @change="setDraftConfig('dateFieldId', ($event.target as HTMLSelectElement).value || null)">
+              <option value="">None</option>
+              <option v-for="field in state.fields.filter((item) => item.type === 'date')" :key="field.id" :value="field.id">{{ field.name }}</option>
+            </select>
+          </label>
+        </template>
+        <p v-else-if="state.viewType === 'form'" class="empty-note">Form fields and required flags live in Fields.</p>
+        <p v-else class="empty-note">Search results are ordered by relevance unless sorts are set.</p>
+        <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
+          <span>Saved view changed: {{ state.draftConflictLabels.join(", ") }}</span>
+          <button type="button" @click="reloadSavedDraft">Reload saved</button>
+          <button type="button" @click="applyViewDraft(true)">Apply anyway</button>
+        </div>
+        <footer class="view-config-footer">
+          <button type="button" :disabled="!state.draftDirtyCount" @click="resetViewDraft">Reset</button>
+          <button type="button" :disabled="!state.draftDirtyCount && !state.draftConflictCount" @click="discardViewDraft">Discard</button>
+          <button type="button" class="primary" :disabled="!state.draftDirtyCount || state.draftConflictCount > 0" @click="applyViewDraft()">Apply to view</button>
+        </footer>
+      </motion.div>
+    </AnimatePresence>
+
+    <AnimatePresence>
+      <motion.div
+        v-if="activeMenu === 'summary'"
+        key="summary-menu"
+        data-menu="summary"
+        class="popover summary-popover"
+        v-menu
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">View summary</p>
+        <p class="panel-note">Active conditions for {{ activeView?.name ?? "this view" }}.</p>
+        <div v-if="hasSummaryConditions" class="summary-chips">
+          <button v-if="state.quickQuery" type="button" class="state-chip" title="Clear search" @click="clearQuickQuery">
+            <Search :size="12" :stroke-width="1.8" aria-hidden="true" />
+            “{{ state.quickQuery }}” · {{ state.projectedRowCount }} results
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button
+            v-for="(rule, index) in state.filters.rules"
+            :key="`filter-${index}`"
+            type="button"
+            class="state-chip"
+            title="Remove filter"
+            @click="removeRule(index)"
+          >
+            <ListFilter :size="12" :stroke-width="1.8" aria-hidden="true" />
+            {{ "fieldId" in rule ? formatChip(rule) : "Filter group" }}
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button
+            v-for="sort in state.sorts"
+            :key="`sort-${sort.fieldId}`"
+            type="button"
+            class="state-chip"
+            title="Remove sort"
+            @click="removeSort(sort.fieldId)"
+          >
+            <ArrowUpDown :size="12" :stroke-width="1.8" aria-hidden="true" />
+            {{ fieldName(sort.fieldId) }} · {{ sort.direction }}
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button v-if="state.groupByFieldIds.length" type="button" class="state-chip" title="Clear grouping" @click="clearSummaryGrouping">
+            <Group :size="12" :stroke-width="1.8" aria-hidden="true" />
+            Grouped by {{ groupFields.map((field) => field.name).join(" › ") }}
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button v-else-if="state.kanbanGroupByFieldId" type="button" class="state-chip" title="Clear grouping" @click="clearSummaryGrouping">
+            <Group :size="12" :stroke-width="1.8" aria-hidden="true" />
+            Grouped by {{ fieldName(state.kanbanGroupByFieldId) }}
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button
+            v-for="(color, fieldId) in state.columnColors"
+            :key="`column-${fieldId}`"
+            type="button"
+            class="state-chip"
+            title="Remove column fill"
+            @click="removeColumnColor(String(fieldId))"
+          >
+            <span class="state-dot" :style="{ background: color }" />
+            {{ fieldName(String(fieldId)) }} column
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button
+            v-for="rule in state.conditionalColors"
+            :key="`color-${rule.id}`"
+            type="button"
+            class="state-chip"
+            title="Remove color rule"
+            @click="removeColorRule(rule.id)"
+          >
+            <span class="state-dot" :style="{ background: rule.color }" />
+            {{ formatChip(rule) }}
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button v-if="state.viewType === 'grid' && state.rowHeight !== 36" type="button" class="state-chip" title="Reset row height" @click="setRowHeight(36)">
+            <Rows3 :size="12" :stroke-width="1.8" aria-hidden="true" />
+            {{ state.rowHeight }}px rows
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+          <button v-if="hiddenFieldCount" type="button" class="state-chip" title="Show all fields" @click="showAllFields">
+            <Columns3 :size="12" :stroke-width="1.8" aria-hidden="true" />
+            {{ hiddenFieldCount }} hidden {{ hiddenFieldCount === 1 ? "field" : "fields" }}
+            <X :size="11" :stroke-width="2" aria-hidden="true" />
+          </button>
+        </div>
+        <p v-else class="empty-note">No active conditions.</p>
+        <button v-if="hasSummaryConditions" type="button" class="clear-line" @click="clearViewState">
+          <X :size="12" :stroke-width="1.8" aria-hidden="true" />
+          Clear all conditions
+        </button>
+        <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
+          <span>Saved view changed: {{ state.draftConflictLabels.join(", ") }}</span>
+          <button type="button" @click="reloadSavedDraft">Reload saved</button>
+          <button type="button" @click="applyViewDraft(true)">Apply anyway</button>
+        </div>
+        <footer class="view-config-footer">
+          <button type="button" :disabled="!state.draftDirtyCount" @click="resetViewDraft">Reset</button>
+          <button type="button" :disabled="!state.draftDirtyCount && !state.draftConflictCount" @click="discardViewDraft">Discard</button>
+          <button type="button" class="primary" :disabled="!state.draftDirtyCount || state.draftConflictCount > 0" @click="applyViewDraft()">Apply to view</button>
+        </footer>
+      </motion.div>
+    </AnimatePresence>
 
     <div v-if="state.viewType === 'calendar'" class="calendar-controls">
       <button type="button" aria-label="Previous month" title="Previous month" @click="calendarMove(-1)">
@@ -618,148 +1761,352 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
     </div>
 
     <AnimatePresence>
-      <motion.div v-if="viewMenuOpen" key="view-menu" class="popover view-popover" v-bind="popoverMotion">
-      <p class="popover-title">New view</p>
-      <button v-for="type in viewTypes" :key="type" type="button" class="menu-line" @click="addView(type)">
-        <component :is="viewIcons[type]" :size="14" :stroke-width="1.8" aria-hidden="true" />
-        {{ viewTypeLabel[type] }}
-      </button>
-      <hr />
-      <button type="button" class="menu-line" @click="renameView">
-        <Pencil :size="14" :stroke-width="1.8" aria-hidden="true" />
-        Rename current
-      </button>
-      <button type="button" class="menu-line" @click="duplicateView">
-        <Copy :size="14" :stroke-width="1.8" aria-hidden="true" />
-        Duplicate current
-      </button>
-      <button type="button" class="menu-line" @click="shareView">
-        <Link2 :size="14" :stroke-width="1.8" aria-hidden="true" />
-        Copy view link
-      </button>
-      <button type="button" class="menu-line danger" :disabled="!state.canDeleteView" @click="deleteView">
-        <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
-        Delete current
-      </button>
+      <motion.div
+        v-if="activeMenu === 'view'"
+        key="view-menu"
+        data-menu="view"
+        class="popover view-popover"
+        v-menu
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">New view</p>
+        <button v-for="type in viewTypes" :key="type" type="button" class="menu-line" @click="addView(type)">
+          <component :is="viewIcons[type]" :size="14" :stroke-width="1.8" aria-hidden="true" />
+          {{ viewTypeLabel[type] }}
+        </button>
       </motion.div>
     </AnimatePresence>
 
     <AnimatePresence>
-      <motion.div v-if="fieldsMenuOpen" key="fields-menu" class="popover fields-popover" v-bind="popoverMotion">
-      <p class="popover-title">Visible fields</p>
-      <div v-for="field in state.fields" :key="field.id" class="field-row">
-        <label class="field-main">
-          <input
-            type="checkbox"
-            :checked="state.visibleFieldIds.includes(field.id)"
-            @change="toggleField(field.id)"
-          />
-          <component :is="fieldIcon(field.type)" :size="13" :stroke-width="1.8" aria-hidden="true" />
-          <span>{{ field.name }}</span>
-        </label>
-        <small>{{ fieldTypeLabel(field.type) }}</small>
-        <label v-if="state.viewType === 'form'" class="required-toggle" @click.stop>
-          <input
-            type="checkbox"
-            :checked="state.requiredFieldIds.includes(field.id)"
-            @change="toggleRequired(field.id, ($event.target as HTMLInputElement).checked)"
-          />
-          req
-        </label>
-        <button type="button" class="icon" aria-label="Rename field" title="Rename field" @click.stop="renameField(field.id)">
-          <Pencil :size="13" :stroke-width="1.8" />
+      <motion.div
+        v-if="activeMenu === 'viewSettings' && activeView"
+        key="view-settings"
+        data-menu="viewSettings"
+        class="popover view-popover view-settings-popover"
+        v-menu
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">View settings</p>
+        <div class="view-setting-summary">
+          <component :is="viewIcons[activeView.type]" :size="18" :stroke-width="1.7" aria-hidden="true" />
+          <div>
+            <strong>{{ activeView.name }}</strong>
+            <small>{{ viewTypeLabel[activeView.type] }} · {{ state.rowHeight }}px rows</small>
+          </div>
+        </div>
+        <hr />
+        <button type="button" class="menu-line" @click="renameView">
+          <Pencil :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Rename view
         </button>
-        <button type="button" class="icon danger" aria-label="Delete field" title="Delete field" :disabled="!state.canDeleteField" @click.stop="deleteField(field.id)">
-          <Trash2 :size="13" :stroke-width="1.8" />
+        <button type="button" class="menu-line" @click="duplicateView">
+          <Copy :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Duplicate view
         </button>
-      </div>
-      <hr />
-      <button type="button" class="menu-line" @click.stop="addFieldOpen = !addFieldOpen">
-        <Plus :size="14" :stroke-width="1.8" aria-hidden="true" />
-        Add field
-      </button>
-      <div v-if="addFieldOpen" class="add-field">
-        <select v-model="newFieldType">
-          <option v-for="type in fieldTypes" :key="type" :value="type">{{ fieldTypeLabel(type) }}</option>
-        </select>
-        <input v-model="newFieldName" placeholder="Field name" />
-        <button type="button" class="primary" @click="addField">Add</button>
-      </div>
+        <button type="button" class="menu-line" @click="shareView">
+          <Link2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Copy view link
+        </button>
+        <button type="button" class="menu-line danger" :disabled="!state.canDeleteView" @click="deleteView">
+          <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Delete view
+        </button>
       </motion.div>
     </AnimatePresence>
 
     <AnimatePresence>
-      <motion.div v-if="filterMenuOpen" key="filter-menu" class="popover filter-popover" v-bind="popoverMotion">
-      <p class="popover-title">Filters · match {{ state.filters.op }}</p>
-      <div class="form-row">
-        <select v-model="filterFieldId">
-          <option v-for="field in currentFieldOptions" :key="field.id" :value="field.id">{{ field.name }}</option>
-        </select>
-        <select v-model="filterOperator">
-          <option v-for="operator in operators" :key="operator" :value="operator">{{ operator }}</option>
-        </select>
-      </div>
-      <div class="form-row" v-if="filterField && filterOperator !== 'isEmpty' && filterOperator !== 'isNotEmpty'">
-        <select v-if="filterField.type === 'singleSelect' || filterField.type === 'multiSelect'" v-model="filterValue">
-          <option value="">Choose…</option>
-          <option v-for="option in filterField.config.options" :key="option.id" :value="option.id">{{ option.label }}</option>
-        </select>
-        <select v-else-if="filterField.type === 'checkbox'" v-model="filterValue">
-          <option value="true">Checked</option>
-          <option value="false">Unchecked</option>
-        </select>
-        <input v-else-if="filterField.type === 'date'" v-model="filterValue" type="date" />
-        <input v-else v-model="filterValue" :type="filterField.type === 'number' ? 'number' : 'text'" placeholder="Value" />
-        <button type="button" @click="addFilter">Add</button>
-      </div>
-      <button v-else-if="filterField" type="button" class="primary" @click="addFilter">Add rule</button>
-      <ul v-if="state.filters.rules.length" class="rule-list">
-        <li v-for="(rule, index) in state.filters.rules" :key="index">
-          <span>{{ 'fieldId' in rule ? formatChip(rule) : 'Group' }}</span>
-          <button type="button" class="icon" aria-label="Remove filter" @click="removeRule(index)">
+      <motion.div
+        v-if="activeMenu === 'fields'"
+        key="fields-menu"
+        data-menu="fields"
+        class="popover fields-popover"
+        role="dialog"
+        aria-label="Visible fields"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">Visible fields</p>
+        <div v-for="field in state.fields" :key="field.id" class="field-row">
+          <label class="field-main">
+            <input
+              type="checkbox"
+              :checked="state.viewType === 'form' ? state.formFieldIds.includes(field.id) : state.visibleFieldIds.includes(field.id)"
+              @change="toggleField(field.id)"
+            />
+            <component :is="fieldIcon(field.type)" :size="13" :stroke-width="1.8" aria-hidden="true" />
+            <span>{{ field.name }}</span>
+          </label>
+          <small>{{ fieldTypeLabel(field.type) }}</small>
+          <label v-if="state.viewType === 'form' && state.formFieldIds.includes(field.id)" class="required-toggle" @click.stop>
+            <input
+              type="checkbox"
+              :checked="state.requiredFieldIds.includes(field.id)"
+              @change="toggleRequired(field.id, ($event.target as HTMLInputElement).checked)"
+            />
+            req
+          </label>
+          <button type="button" class="icon" aria-label="Rename field" title="Rename field" @click.stop="renameField(field.id)">
+            <Pencil :size="13" :stroke-width="1.8" />
+          </button>
+          <button type="button" class="icon danger" aria-label="Delete field" title="Delete field" :disabled="!state.canDeleteField" @click.stop="deleteField(field.id)">
             <Trash2 :size="13" :stroke-width="1.8" />
           </button>
-        </li>
-      </ul>
-      <p v-else class="empty-note">No filters yet.</p>
-      <button v-if="state.filters.rules.length" type="button" class="clear-line" @click="clearFilters">Clear all</button>
+        </div>
+        <hr />
+        <button type="button" class="menu-line" @click.stop="addFieldOpen = !addFieldOpen">
+          <Plus :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Add field
+        </button>
+        <div v-if="addFieldOpen" class="add-field">
+          <select v-model="newFieldType">
+            <option v-for="type in fieldTypes" :key="type" :value="type">{{ fieldTypeLabel(type) }}</option>
+          </select>
+          <input v-model="newFieldName" placeholder="Field name" />
+          <button type="button" class="primary" @click="addField"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add</button>
+        </div>
+        <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
+          <span>Saved view changed: {{ state.draftConflictLabels.join(", ") }}</span>
+          <button type="button" @click="reloadSavedDraft">Reload saved</button>
+          <button type="button" @click="applyViewDraft(true)">Apply anyway</button>
+        </div>
+        <footer class="view-config-footer">
+          <button type="button" :disabled="!state.draftDirtyCount" @click="resetViewDraft">Reset</button>
+          <button type="button" :disabled="!state.draftDirtyCount && !state.draftConflictCount" @click="discardViewDraft">Discard</button>
+          <button type="button" class="primary" :disabled="!state.draftDirtyCount || state.draftConflictCount > 0" @click="applyViewDraft()">Apply to view</button>
+        </footer>
       </motion.div>
     </AnimatePresence>
 
     <AnimatePresence>
-      <motion.div v-if="sortMenuOpen" key="sort-menu" class="popover sort-popover" v-bind="popoverMotion">
-      <p class="popover-title">Sorts</p>
-      <div class="form-row">
-        <select v-model="sortFieldId">
-          <option v-for="field in currentFieldOptions" :key="field.id" :value="field.id">{{ field.name }}</option>
-        </select>
-        <select v-model="sortDirection">
-          <option value="asc">Ascending</option>
-          <option value="desc">Descending</option>
-        </select>
-        <button type="button" @click="addSort">Add</button>
-      </div>
-      <ul v-if="state.sorts.length" class="rule-list">
-        <li v-for="sort in state.sorts" :key="sort.fieldId">
-          <span>{{ fieldName(sort.fieldId) }} · {{ sort.direction }}</span>
-          <button type="button" class="icon" aria-label="Remove sort" @click="removeSort(sort.fieldId)">
-            <Trash2 :size="13" :stroke-width="1.8" />
-          </button>
-        </li>
-      </ul>
-      <p v-else class="empty-note">No sorts yet.</p>
-      <button v-if="state.sorts.length" type="button" class="clear-line" @click="clearSorts">Clear all</button>
+      <motion.div
+        v-if="activeMenu === 'filter'"
+        key="filter-menu"
+        data-menu="filter"
+        class="popover filter-popover"
+        role="dialog"
+        aria-label="Filters"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">Filters · match {{ state.filters.op }}</p>
+        <button
+          v-if="state.filters.rules.length"
+          type="button"
+          :aria-label="`Join filters with ${state.filters.op.toUpperCase()}`"
+          :title="`Join filters with ${state.filters.op.toUpperCase()}`"
+          @click="toggleFilterJoin"
+        >
+          <span class="join-chip">Join with {{ state.filters.op.toUpperCase() }}</span>
+        </button>
+        <div class="form-row">
+          <select v-model="filterFieldId">
+            <option v-for="field in currentFieldOptions" :key="field.id" :value="field.id">{{ field.name }}</option>
+          </select>
+          <select v-model="filterOperator">
+            <option v-for="operator in operators" :key="operator" :value="operator">{{ operator }}</option>
+          </select>
+        </div>
+        <div class="form-row" v-if="filterField && filterOperator !== 'isEmpty' && filterOperator !== 'isNotEmpty'">
+          <select v-if="filterField.type === 'singleSelect' || filterField.type === 'multiSelect'" v-model="filterValue">
+            <option value="">Choose…</option>
+            <option v-for="option in filterField.config.options" :key="option.id" :value="option.id">{{ option.label }}</option>
+          </select>
+          <select v-else-if="filterField.type === 'checkbox'" v-model="filterValue">
+            <option value="true">Checked</option>
+            <option value="false">Unchecked</option>
+          </select>
+          <input v-else-if="filterField.type === 'date'" v-model="filterValue" type="date" />
+          <input v-else v-model="filterValue" :type="filterField.type === 'number' ? 'number' : 'text'" placeholder="Value" />
+          <button type="button" @click="addFilter"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add</button>
+        </div>
+        <button v-else-if="filterField" type="button" class="primary" @click="addFilter"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add rule</button>
+        <ul v-if="state.filters.rules.length" class="rule-list">
+          <li v-for="(rule, index) in state.filters.rules" :key="index">
+            <span>{{ "fieldId" in rule ? formatChip(rule) : "Group" }}</span>
+            <button type="button" class="icon" aria-label="Remove filter" @click="removeRule(index)">
+              <Trash2 :size="13" :stroke-width="1.8" />
+            </button>
+          </li>
+        </ul>
+        <p v-else class="empty-note">No filters yet.</p>
+        <button v-if="state.filters.rules.length" type="button" class="clear-line" @click="clearFilters"><X :size="12" :stroke-width="1.8" aria-hidden="true" /> Clear all</button>
+        <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
+          <span>Saved view changed: {{ state.draftConflictLabels.join(", ") }}</span>
+          <button type="button" @click="reloadSavedDraft">Reload saved</button>
+          <button type="button" @click="applyViewDraft(true)">Apply anyway</button>
+        </div>
+        <footer class="view-config-footer">
+          <button type="button" :disabled="!state.draftDirtyCount" @click="resetViewDraft">Reset</button>
+          <button type="button" :disabled="!state.draftDirtyCount && !state.draftConflictCount" @click="discardViewDraft">Discard</button>
+          <button type="button" class="primary" :disabled="!state.draftDirtyCount || state.draftConflictCount > 0" @click="applyViewDraft()">Apply to view</button>
+        </footer>
       </motion.div>
     </AnimatePresence>
 
-    <div v-if="cellMenu" class="cell-backdrop" @click="closeMenus" />
+    <AnimatePresence>
+      <motion.div
+        v-if="activeMenu === 'sort'"
+        key="sort-menu"
+        data-menu="sort"
+        class="popover sort-popover"
+        role="dialog"
+        aria-label="Sorts"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenu(true)"
+      >
+        <p class="popover-title">Sorts</p>
+        <div class="form-row">
+          <select v-model="sortFieldId">
+            <option v-for="field in currentFieldOptions" :key="field.id" :value="field.id">{{ field.name }}</option>
+          </select>
+          <select v-model="sortDirection">
+            <option value="asc">Ascending</option>
+            <option value="desc">Descending</option>
+          </select>
+          <button type="button" @click="addSort"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add</button>
+        </div>
+        <ul v-if="state.sorts.length" class="rule-list">
+          <li v-for="sort in state.sorts" :key="sort.fieldId">
+            <span>{{ fieldName(sort.fieldId) }} · {{ sort.direction }}</span>
+            <button type="button" class="icon" aria-label="Remove sort" @click="removeSort(sort.fieldId)">
+              <Trash2 :size="13" :stroke-width="1.8" />
+            </button>
+          </li>
+        </ul>
+        <p v-else class="empty-note">No sorts yet.</p>
+        <button v-if="state.sorts.length" type="button" class="clear-line" @click="clearSorts"><X :size="12" :stroke-width="1.8" aria-hidden="true" /> Clear all</button>
+        <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
+          <span>Saved view changed: {{ state.draftConflictLabels.join(", ") }}</span>
+          <button type="button" @click="reloadSavedDraft">Reload saved</button>
+          <button type="button" @click="applyViewDraft(true)">Apply anyway</button>
+        </div>
+        <footer class="view-config-footer">
+          <button type="button" :disabled="!state.draftDirtyCount" @click="resetViewDraft">Reset</button>
+          <button type="button" :disabled="!state.draftDirtyCount && !state.draftConflictCount" @click="discardViewDraft">Discard</button>
+          <button type="button" class="primary" :disabled="!state.draftDirtyCount || state.draftConflictCount > 0" @click="applyViewDraft()">Apply to view</button>
+        </footer>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="fieldMenu" class="cell-backdrop" @click="closeMenusAndRefocus" />
+    <AnimatePresence>
+      <motion.div
+        v-if="fieldMenu && fieldMenuField"
+        key="field-menu"
+        class="popover field-popover"
+        role="menu"
+        :style="{ left: `${Math.min(fieldMenu.x, viewportWidth - 260)}px`, top: `${Math.min(fieldMenu.y, viewportHeight - 280)}px` }"
+        v-bind="popoverMotion"
+        v-menu
+        @keydown.esc.stop.prevent="closeMenusAndRefocus"
+      >
+        <p class="popover-title">
+          {{ fieldMenuField.name }}
+          <small>{{ fieldTypeLabel(fieldMenuField.type) }}</small>
+        </p>
+        <button type="button" class="menu-line" @click="openFieldConfig(fieldMenuField.id)">
+          <Settings2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Edit field
+        </button>
+        <button type="button" class="menu-line" @click="renameField(fieldMenuField.id)">
+          <Pencil :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Rename field
+        </button>
+        <button type="button" class="menu-line" @click="startFieldFilter(fieldMenuField.id)">
+          <ListFilter :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Filter
+        </button>
+        <button type="button" class="menu-line" @click="sortField(fieldMenuField.id, 'asc')">
+          <ArrowUp :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Sort ascending
+        </button>
+        <button type="button" class="menu-line" @click="sortField(fieldMenuField.id, 'desc')">
+          <ArrowDown :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Sort descending
+        </button>
+        <button type="button" class="menu-line" @click="hideField(fieldMenuField.id)">
+          <EyeOff :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Hide field
+        </button>
+        <hr />
+        <button type="button" class="menu-line danger" :disabled="!state.canDeleteField" @click="deleteFieldFromMenu(fieldMenuField.id)">
+          <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Delete field
+        </button>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="fieldConfigField" class="cell-backdrop" @click="fieldConfigId = null" />
+    <AnimatePresence>
+      <motion.div
+        v-if="fieldConfigField"
+        key="field-config"
+        class="popover field-config-popover"
+        role="dialog"
+        aria-label="Field configuration"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="fieldConfigId = null"
+      >
+        <header class="field-config-head">
+          <div>
+            <p class="popover-title">Field configuration</p>
+            <h3>{{ fieldConfigField.name }}</h3>
+          </div>
+          <button type="button" class="icon" aria-label="Close field configuration" title="Close" @click="fieldConfigId = null">
+            <X :size="15" :stroke-width="1.8" />
+          </button>
+        </header>
+        <div v-if="fieldConfigField.type === 'number'" class="field-config-section">
+          <label class="config-row">
+            <span>Decimal precision</span>
+            <select :value="fieldConfigField.config.precision" @change="setPrecision(fieldConfigField, $event)">
+              <option v-for="precision in 7" :key="precision - 1" :value="precision - 1">{{ precision - 1 }}</option>
+            </select>
+          </label>
+        </div>
+        <div v-else-if="fieldConfigField.type === 'singleSelect' || fieldConfigField.type === 'multiSelect'" class="field-config-section">
+          <p class="config-note">Options define the values available in this field.</p>
+          <div v-for="option in fieldConfigOptions" :key="option.id" class="option-config-row">
+            <input
+              type="color"
+              :value="option.color"
+              aria-label="Option color"
+              @change="updateSelectOption(fieldConfigField, option.id, { color: ($event.target as HTMLInputElement).value })"
+            />
+            <input
+              type="text"
+              :value="option.label"
+              aria-label="Option label"
+              @change="updateSelectOption(fieldConfigField, option.id, { label: ($event.target as HTMLInputElement).value })"
+            />
+            <button type="button" class="icon danger" aria-label="Delete option" title="Delete option" @click="deleteSelectOption(fieldConfigField, option.id)">
+              <Trash2 :size="13" :stroke-width="1.8" />
+            </button>
+          </div>
+          <button type="button" class="config-add" @click="addSelectOption(fieldConfigField)">
+            <Plus :size="13" :stroke-width="1.8" aria-hidden="true" />
+            Add option
+          </button>
+        </div>
+        <div v-else class="field-config-section">
+          <p class="config-note">This field has no additional configuration.</p>
+        </div>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="cellMenu" class="cell-backdrop" @click="closeMenusAndRefocus" />
     <AnimatePresence>
     <motion.div
       v-if="cellMenu && cellField"
       key="cell-menu"
       class="popover cell-popover"
+      role="dialog"
+      aria-label="Cell value"
       :style="{ left: `${Math.min(cellMenu.x, viewportWidth - 260)}px`, top: `${Math.min(cellMenu.y, viewportHeight - 300)}px` }"
       v-bind="popoverMotion"
+      @keydown.esc.stop.prevent="closeMenusAndRefocus"
     >
       <p class="popover-title">
         {{ cellField.name }}
@@ -781,15 +2128,39 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           </span>
         </button>
         <div class="popover-actions">
-          <button type="button" @click="clearSelect">Clear</button>
-          <button v-if="cellMenu.multi" type="button" class="primary" @click="applyMulti">Apply</button>
+          <button type="button" @click="clearSelect"><X :size="13" :stroke-width="1.8" aria-hidden="true" /> Clear</button>
+          <button v-if="cellMenu.multi" type="button" class="primary" @click="applyMulti"><Check :size="13" :stroke-width="2.2" aria-hidden="true" /> Apply</button>
         </div>
       </template>
       <template v-else-if="cellMenu.kind === 'date' || cellMenu.kind === 'form-date'">
         <input v-model="dateValue" type="date" class="date-input" />
         <div class="popover-actions">
-          <button type="button" @click="clearDate">Clear</button>
-          <button type="button" class="primary" @click="applyDate">Apply</button>
+          <button type="button" @click="clearDate"><X :size="13" :stroke-width="1.8" aria-hidden="true" /> Clear</button>
+          <button type="button" class="primary" @click="applyDate"><Check :size="13" :stroke-width="2.2" aria-hidden="true" /> Apply</button>
+        </div>
+      </template>
+      <template v-else-if="cellMenu.kind === 'attachment'">
+        <p class="panel-note">Files stay as http(s) links.</p>
+        <ul v-if="attachmentFiles(cellMenu.value).length" class="attachment-list">
+          <li v-for="file in attachmentFiles(cellMenu.value)" :key="file.id">
+            <Paperclip :size="12" :stroke-width="1.8" aria-hidden="true" />
+            <span>{{ file.name }}</span>
+            <button
+              type="button"
+              class="icon"
+              aria-label="Remove attachment"
+              @click="removeAttachmentFile(cellMenu.rowId, cellMenu.fieldId, file.id)"
+            >
+              <X :size="13" :stroke-width="1.8" />
+            </button>
+          </li>
+        </ul>
+        <p v-else class="empty-note">No files attached.</p>
+        <div class="attachment-add">
+          <input v-model="attachmentUrl" type="url" placeholder="https://…" aria-label="Attachment URL" @keydown.enter.prevent="addAttachmentUrl(cellMenu.rowId, cellMenu.fieldId)" />
+          <button type="button" class="primary" @click="addAttachmentUrl(cellMenu.rowId, cellMenu.fieldId)">
+            <Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add
+          </button>
         </div>
       </template>
     </motion.div>
@@ -800,22 +2171,59 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 
     <AnimatePresence>
       <motion.aside
-        v-if="recordOpen && state.selectedRowId"
+        v-if="state.recordOpen && state.selectedRowId"
         key="record-panel"
         class="record-panel"
+        aria-label="Record details"
+        tabindex="-1"
         :initial="{ opacity: 0, x: 14 }"
         :animate="{ opacity: 1, x: 0 }"
         :exit="{ opacity: 0, x: 10 }"
         :transition="springSnappy"
+        @keydown.esc.stop.prevent="closeRecord"
       >
         <header class="record-head">
           <div>
             <p class="record-kicker">RECORD DETAILS</p>
             <h3>{{ recordTitle }}</h3>
           </div>
-          <button type="button" class="icon" aria-label="Close record details" title="Close" @click="recordOpen = false">
-            <X :size="15" :stroke-width="1.8" />
-          </button>
+          <div class="record-head-actions">
+            <div class="record-menu-wrap">
+              <button
+                type="button"
+                class="icon"
+                aria-label="Record actions"
+                title="Record actions"
+                aria-haspopup="menu"
+                :aria-expanded="recordMenuOpen"
+                @click="toggleRecordMenu"
+              >
+                <MoreHorizontal :size="15" :stroke-width="1.8" />
+              </button>
+              <AnimatePresence>
+                <motion.div
+                  v-if="recordMenuOpen"
+                  class="record-menu"
+                  role="menu"
+                  v-menu
+                  v-bind="popoverMotion"
+                  @keydown.esc.stop.prevent="recordMenuOpen = false"
+                >
+                  <button type="button" @click="duplicateRecord">
+                    <CopyPlus :size="14" :stroke-width="1.8" aria-hidden="true" />
+                    Duplicate record
+                  </button>
+                  <button type="button" class="danger" @click="deleteRecord">
+                    <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+                    Delete record
+                  </button>
+                </motion.div>
+              </AnimatePresence>
+            </div>
+            <button type="button" class="icon" aria-label="Close record details" title="Close" @click="closeRecord">
+              <X :size="15" :stroke-width="1.8" />
+            </button>
+          </div>
         </header>
         <ul class="record-fields">
           <li v-for="field in state.fields" :key="field.id">
@@ -823,24 +2231,129 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
               <component :is="fieldIcon(field.type)" :size="12" :stroke-width="1.8" aria-hidden="true" />
               {{ field.name }}
             </span>
-            <span class="record-value" :class="{ empty: !state.selectedRowCells[field.id] }">
-              {{ displayValue(field, state.selectedRowCells[field.id]) }}
+            <template v-if="field.type === 'text' || field.type === 'url'">
+              <input
+                class="record-input"
+                :type="field.type === 'url' ? 'url' : 'text'"
+                :value="recordTextValue(field)"
+                :aria-label="field.name"
+                @change="commitRecordText(field, $event)"
+                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              />
+            </template>
+            <template v-else-if="field.type === 'number'">
+              <input
+                class="record-input"
+                type="number"
+                step="any"
+                :value="recordTextValue(field)"
+                :aria-label="field.name"
+                @change="commitRecordText(field, $event)"
+                @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
+              />
+            </template>
+            <label v-else-if="field.type === 'checkbox'" class="record-check-wrap">
+              <input
+                class="record-check"
+                type="checkbox"
+                :checked="state.selectedRowCells[field.id] === true"
+                :aria-label="field.name"
+                @change="toggleRecordCheckbox(field, $event)"
+              />
+              <span>{{ state.selectedRowCells[field.id] === true ? "Checked" : "Unchecked" }}</span>
+            </label>
+            <button
+              v-else
+              type="button"
+              class="record-value-button"
+              :class="{ empty: !state.selectedRowCells[field.id] }"
+              :aria-label="`Edit ${field.name}`"
+              @click="openRecordFieldMenu(field, $event)"
+            >
+              <span>{{ displayValue(field, state.selectedRowCells[field.id]) }}</span>
+              <span class="record-edit-hint">Edit</span>
+            </button>
+            <span v-if="recordErrors[field.id]" class="record-error" role="alert">
+              {{ recordErrors[field.id] }}
             </span>
           </li>
         </ul>
       </motion.aside>
     </AnimatePresence>
 
+    <div v-if="rowMenu" class="cell-backdrop" @click="closeMenusAndRefocus" />
+    <AnimatePresence>
+      <motion.div
+        v-if="rowMenu"
+        key="row-menu"
+        class="popover row-menu"
+        role="menu"
+        :style="{ left: `${Math.min(rowMenu.x, viewportWidth - 230)}px`, top: `${Math.min(rowMenu.y, viewportHeight - 300)}px` }"
+        v-menu
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="closeMenusAndRefocus"
+      >
+        <p class="popover-title">Record</p>
+        <button type="button" class="menu-line" @click="runRowMenu('above')">
+          <ArrowUp :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Insert above
+        </button>
+        <button type="button" class="menu-line" @click="runRowMenu('below')">
+          <ArrowDown :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Insert below
+        </button>
+        <button type="button" class="menu-line" @click="runRowMenu('expand')">
+          <PanelRight :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Expand
+        </button>
+        <button type="button" class="menu-line" @click="runRowMenu('duplicate')">
+          <CopyPlus :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Duplicate
+        </button>
+        <hr />
+        <button type="button" class="menu-line danger" @click="runRowMenu('delete')">
+          <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Delete
+        </button>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="hasContextSelection" class="context-bar" role="toolbar" aria-label="Selection actions" v-toolbar>
+      <span class="context-count">
+        {{ state.selectedCellCount }} {{ state.selectedCellCount === 1 ? "cell" : "cells" }} ·
+        {{ state.selectedRowCount }} {{ state.selectedRowCount === 1 ? "row" : "rows" }}
+      </span>
+      <button type="button" @click="clearContextSelection">Clear</button>
+      <button type="button" @click="duplicateContextRows">Duplicate</button>
+      <button type="button" class="danger" @click="deleteContextRows">Delete</button>
+      <button type="button" @click="closeContextSelection">Close</button>
+    </div>
+
     <footer class="database-status" aria-live="off">
-      <span>{{ state.rowCount }} {{ state.rowCount === 1 ? "record" : "records" }}</span>
-      <span>{{ state.visibleFieldIds.length }} fields</span>
-      <span v-if="state.filters.rules.length">{{ state.filters.rules.length }} filters</span>
+      <span>
+        {{ state.projectedRowCount === state.rowCount ? `${state.rowCount} ${state.rowCount === 1 ? "record" : "records"}` : `${state.projectedRowCount} of ${state.rowCount} records` }}
+      </span>
+      <span>{{ shownFieldCount }} fields</span>
+      <span v-if="filterRuleCount">{{ filterRuleCount }} filters</span>
       <span v-if="state.sorts.length">{{ state.sorts.length }} sorts</span>
       <span class="database-status-spacer" />
       <span>{{ activeView?.name ?? viewTypeLabel[state.viewType ?? "grid"] }} · {{ state.rowHeight }}px rows</span>
     </footer>
 
-    <div v-if="viewMenuOpen || fieldsMenuOpen || filterMenuOpen || sortMenuOpen || rowHeightMenuOpen" class="menu-backdrop" @click="closeMenus" />
+    <div v-if="activeMenu || recordMenuOpen" class="menu-backdrop" @click="closeMenus()" />
+
+    <PromptDialog
+      v-model:open="promptState.open"
+      v-model:value="promptState.value"
+      :title="promptState.title"
+      :label="promptState.label"
+      :description="promptState.description"
+      :confirm-label="promptState.confirmLabel"
+      :danger="promptState.danger"
+      :requires-value="promptState.requiresValue"
+      @confirm="confirmPrompt"
+      @cancel="promptState.open = false"
+    />
   </div>
 </template>
 
@@ -901,6 +2414,83 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
   border-bottom: 1px solid var(--color-mist);
   z-index: 9;
 }
+.quick-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  min-width: 190px;
+  max-width: 280px;
+  padding: 0 10px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  background: var(--color-surface-glow);
+  color: var(--color-sage-gray);
+  flex: 1 1 220px;
+}
+.quick-search:focus-within {
+  border-color: var(--color-deep-teal);
+}
+.quick-search input {
+  min-width: 0;
+  flex: 1;
+  height: 100%;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color-forest-ink);
+  font-size: 12px;
+}
+.quick-search input::placeholder {
+  color: var(--color-sage-mist);
+}
+.quick-search kbd,
+.search-count {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--color-sage-mist);
+  letter-spacing: 0.03em;
+}
+.save-query {
+  border: 1px solid var(--color-mist) !important;
+  color: var(--color-deep-teal) !important;
+  background: var(--color-surface-glow) !important;
+}
+.state-chip {
+  flex: none;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--color-surface-glow);
+  color: var(--color-olive-press);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.state-chip:hover {
+  border-color: var(--color-lichen);
+  background: var(--color-bone);
+}
+.summary-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 2px 2px 8px;
+}
+.draft-badge {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--color-amber-pin);
+}
+
 .view-tabs {
   display: flex;
   align-items: center;
@@ -949,6 +2539,11 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 }
 .toolbar-actions.command-primary {
   min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.toolbar-actions.command-primary::-webkit-scrollbar {
+  display: none;
 }
 .toolbar-actions.command-secondary {
   flex: none;
@@ -977,15 +2572,6 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 .database-status-spacer {
   flex: 1;
 }
-.toolbar-menu {
-  position: relative;
-  display: flex;
-}
-.rowheight-popover {
-  top: 38px;
-  right: 0;
-  width: 180px;
-}
 .menu-icon-space {
   display: inline-block;
   width: 13px;
@@ -1011,6 +2597,10 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 .calendar-controls button:hover {
   background: #eff2e8;
   color: #0a1d08;
+}
+.toolbar-actions button.active {
+  background: var(--color-eucalyptus);
+  color: var(--color-forest-ink);
 }
 button.primary {
   background: var(--color-forest-ink);
@@ -1041,44 +2631,84 @@ button:disabled {
   background: #e1e6df;
   margin: 0 4px;
 }
-.search-hero {
-  position: absolute;
-  top: 194px;
-  left: 4.5%;
-  right: 4.5%;
-  z-index: 4;
-  height: 52px;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  padding: 0 16px;
-  border: 1px solid var(--color-mist);
-  border-radius: var(--radius-md);
-  background: var(--color-linen);
+.panel-note {
+  margin: 0 6px 9px;
+  color: var(--color-sage-gray);
+  font-size: 11px;
+  line-height: 1.45;
 }
-.search-hero:focus-within {
-  border-color: var(--color-deep-teal);
-}
-.search-label,
-.search-hint {
-  flex: none;
+.section-label {
+  margin: 4px 6px 8px;
   font-family: var(--font-mono);
   font-size: 9px;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
   color: var(--color-sage-mist);
 }
-.search-hero input {
+.display-section {
+  display: grid;
+  gap: 2px;
+}
+.rowheight-options {
+  display: flex;
+  gap: 4px;
+  padding: 0 4px;
+}
+.rowheight-options button {
+  width: auto;
   flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--color-forest-ink);
-  font: inherit;
-  font-size: 15px;
+  justify-content: center;
+  border: 1px solid transparent;
 }
-.search-hero input::placeholder {
-  color: var(--color-sage-mist);
+.rowheight-options button.selected {
+  border-color: var(--color-lichen);
+  background: var(--color-bone);
+}
+.view-config-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--color-mist);
+}
+.view-config-footer button {
+  width: auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.02em;
+}
+.view-config-footer button.primary {
+  border-color: var(--color-forest-ink);
+  background: var(--color-forest-ink);
+  color: var(--color-linen);
+}
+.draft-conflict {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--color-blush);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-blush) 18%, var(--color-surface-glow));
+  color: var(--color-crimson-specimen);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1.4;
+}
+.draft-conflict button {
+  width: auto;
+  padding: 4px 8px;
+  border: 1px solid currentColor;
+  border-radius: var(--radius-md);
+  font-size: 9px;
 }
 .calendar-controls {
   position: absolute;
@@ -1111,6 +2741,239 @@ button:disabled {
 .view-popover {
   top: 96px;
   left: 22px;
+}
+.view-settings-popover {
+  top: 46px;
+  left: 60px;
+  width: 260px;
+}
+.group-popover {
+  top: 96px;
+  left: 190px;
+  width: 250px;
+}
+.display-popover {
+  top: 96px;
+  right: 22px;
+  width: 420px;
+  max-height: min(660px, calc(100vh - 120px));
+  overflow-y: auto;
+}
+.summary-popover {
+  top: 46px;
+  right: 22px;
+  width: 390px;
+  max-height: min(560px, calc(100vh - 120px));
+  overflow-y: auto;
+}
+.menu-check {
+  margin-left: auto;
+  color: var(--color-deep-teal);
+}
+.color-form {
+  display: grid;
+  gap: 6px;
+}
+.color-form select,
+.color-form input[type="text"],
+.color-form input[type="number"],
+.color-form input[type="date"] {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 11px;
+}
+.color-pick-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.color-pick-row input[type="color"] {
+  width: 38px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+}
+.color-pick-row button {
+  flex: 1;
+}
+.color-rule-list {
+  list-style: none;
+  display: grid;
+  gap: 4px;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.color-rule-list li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 26px;
+  padding: 3px 4px 3px 7px;
+  border-bottom: 1px solid var(--color-mist);
+  color: var(--color-olive-press);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+.color-rule-list li > span:nth-child(2) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rule-color,
+.state-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  border: 1px solid rgb(10 29 8 / 20%);
+}
+.color-rule-list .icon {
+  margin-left: auto;
+}
+.field-config-popover {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 22;
+  width: min(420px, calc(100% - 40px));
+  max-height: min(600px, calc(100vh - 80px));
+  overflow-y: auto;
+  transform: translate(-50%, -50%);
+  padding: 16px;
+  box-shadow: 0 22px 60px rgb(10 29 8 / 20%);
+}
+.field-config-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.field-config-head .popover-title {
+  margin: 0 0 5px;
+}
+.field-config-head h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 400;
+  color: var(--color-forest-ink);
+}
+.field-config-head .icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+}
+.field-config-section {
+  display: grid;
+  gap: 8px;
+}
+.config-note {
+  margin: 0 0 2px;
+  color: var(--color-sage-gray);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.config-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+.config-row select {
+  width: 90px;
+  height: 30px;
+  padding: 0 7px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 11px;
+}
+.option-config-row {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 28px;
+  align-items: center;
+  gap: 7px;
+}
+.option-config-row input[type="color"] {
+  width: 34px;
+  height: 30px;
+  padding: 2px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+}
+.option-config-row input[type="text"] {
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 12px;
+}
+.option-config-row .icon {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+}
+.config-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 100%;
+  height: 30px;
+  margin-top: 3px;
+  border: 1px dashed var(--color-lichen);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--color-deep-teal);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.config-add:hover {
+  background: var(--color-bone);
+}
+.view-setting-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 7px 10px;
+  color: var(--color-deep-teal);
+}
+.view-setting-summary div {
+  display: grid;
+  gap: 2px;
+}
+.view-setting-summary strong {
+  color: var(--color-forest-ink);
+  font-size: 13px;
+  font-weight: 500;
+}
+.view-setting-summary small {
+  color: var(--color-sage-mist);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.02em;
 }
 .fields-popover {
   top: 96px;
@@ -1165,6 +3028,50 @@ button:disabled {
   font-family: var(--font-mono);
   font-size: 10px;
   letter-spacing: 0.03em;
+}
+.popover .view-config-footer button {
+  width: auto;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+.popover .view-config-footer button.primary {
+  border-color: var(--color-forest-ink);
+  background: var(--color-forest-ink);
+  color: var(--color-linen);
+}
+.popover .rowheight-options button {
+  width: auto;
+  border: 1px solid transparent;
+}
+.popover .rowheight-options button.selected {
+  border-color: var(--color-lichen);
+  background: var(--color-bone);
+}
+.popover .draft-conflict button {
+  width: auto;
+  border: 1px solid currentColor;
+}
+.popover .state-chip {
+  width: auto;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--color-surface-glow);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--color-olive-press);
+}
+.popover .state-chip:hover {
+  border-color: var(--color-lichen);
+  background: var(--color-bone);
 }
 .join-chip {
   font-family: var(--font-mono);
@@ -1228,6 +3135,51 @@ button:disabled {
   display: grid;
   place-items: center;
 }
+.record-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.record-menu-wrap {
+  position: relative;
+}
+.record-menu {
+  position: absolute;
+  top: 34px;
+  right: 0;
+  z-index: 2;
+  width: 188px;
+  padding: 6px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-glow);
+  box-shadow: 0 12px 30px rgb(10 29 8 / 12%);
+}
+.record-menu button {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  color: var(--color-olive-press);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.record-menu button:hover {
+  background: var(--color-bone);
+}
+.record-menu button.danger {
+  color: var(--color-crimson-specimen);
+}
+.record-panel:focus {
+  outline: none;
+}
 .record-fields {
   list-style: none;
   margin: 0;
@@ -1249,14 +3201,66 @@ button:disabled {
   text-transform: uppercase;
   color: var(--color-sage-mist);
 }
-.record-value {
+.record-input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
   color: var(--color-forest-ink);
+  font: inherit;
   font-size: 13px;
-  line-height: 1.45;
-  overflow-wrap: anywhere;
 }
-.record-value.empty {
+.record-input:focus {
+  border-color: var(--color-deep-teal);
+  outline: none;
+}
+.record-check-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--color-forest-ink);
+}
+.record-check-wrap input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+.record-value-button {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.record-value-button.empty {
   color: var(--color-sage-mist);
+}
+.record-edit-hint {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--color-sage-mist);
+}
+.record-error {
+  color: var(--color-crimson-specimen);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  line-height: 1.4;
 }
 .popover hr {
   border: 0;
@@ -1391,6 +3395,11 @@ button:disabled {
   z-index: 21;
   width: 230px;
 }
+.field-popover {
+  position: fixed;
+  z-index: 21;
+  width: 250px;
+}
 .option-row {
   display: flex !important;
   align-items: center;
@@ -1419,6 +3428,10 @@ button:disabled {
 .popover-actions button {
   width: auto;
   flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   text-align: center;
 }
 .date-input {
@@ -1430,5 +3443,97 @@ button:disabled {
   margin: 4px 0;
   font: inherit;
   font-size: 12px;
+}
+.row-menu {
+  position: fixed;
+  z-index: 21;
+  width: 210px;
+}
+.attachment-list {
+  list-style: none;
+  display: grid;
+  gap: 3px;
+  margin: 4px 0 8px;
+  padding: 0;
+}
+.attachment-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--color-olive-press);
+}
+.attachment-list li span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-list .icon {
+  margin-left: auto;
+}
+.attachment-add {
+  display: flex;
+  gap: 5px;
+  padding: 4px 0 0;
+}
+.attachment-add input {
+  min-width: 0;
+  flex: 1;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-linen);
+  color: var(--color-forest-ink);
+  font: inherit;
+  font-size: 11px;
+}
+.attachment-add button {
+  width: auto;
+  flex: none;
+  padding: 0 10px;
+}
+.context-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 38px;
+  transform: translateX(-50%);
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: 999px;
+  background: var(--color-surface-glow);
+  box-shadow: 0 10px 30px rgb(10 29 8 / 12%);
+}
+.context-count {
+  padding: 0 7px;
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+.context-bar button {
+  width: auto;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-olive-press);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.context-bar button:hover {
+  background: var(--color-bone);
+}
+.context-bar button.danger {
+  color: var(--color-crimson-specimen);
 }
 </style>

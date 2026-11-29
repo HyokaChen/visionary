@@ -223,32 +223,40 @@ use sans 26–30px. Metadata uses mono 9–10px uppercase. No shadow.
 
 ### Editor toolbar
 
-Bone background, 1px Mist border, 10px radius, compact 28px controls. It is a
-single docked command strip, not a second navigation bar and not a temporary
-floating pill over the canvas.
+Bone background, 1px Mist border, 10px radius, compact 28–36px controls. Toolbars
+are a single keyboard stop with arrow-key navigation. They are divided into a
+stable global header, a mode/view bar, contextual selection actions, and
+inspectors/status surfaces.
 
-- Idle: block type, insert, and history; everything else lives in a More menu.
-- Text selection: inline marks, link, color, history, and More; low-frequency
-  clipboard/alignment actions live in More.
-- Block selection: count, turn-into, indent/outdent, duplicate, delete, history,
-  More, and clear.
-- The same slot switches between these states without stacking another toolbar.
-- A single divider separates command groups from history.
+- Document: a persistent rich-text toolbar above the paper. It directly exposes
+  block type, Insert, bold/italic/underline/strikethrough/inline code, link,
+  color, left/center/right alignment, bulleted/numbered/to-do lists,
+  undo/redo and More.
+- Text selection: the same bar stays in place and its controls operate on the
+  selection; there is no second floating formatting bar. More contains only
+  secondary clipboard, delete and select-all actions.
+- Block selection: count, turn-into, indent/outdent, duplicate, delete, More and
+  clear. History is not duplicated in the selection bar.
+- Database: quick search, filter, sort, group, fields, display and new record.
+  Row height and color live in Display; active conditions use badges rather than
+  a permanent third row.
+- Presentation: Select/Hand, Text, Shape, Image, Media, history, More and
+  Present. Slide and object actions stay in their own context surfaces.
 
 ### Selection toolbar
 
-Same top dock as the editor toolbar: the bar swaps to selection controls instead
-of stacking a second floating toolbar over the document. Surface Glow pill,
-1px Mist border, 5px padding, 28px buttons. Contents: bold, italic, underline,
-strikethrough, inline code, link, color, alignment, clipboard, history and
-destructive actions as applicable. It never covers the selected text because it
-occupies the toolbar slot above the paper.
+Block selections use a contextual Surface Glow bar with a 1px Mist border and
+4px motion offset. It appears only for a valid block selection and flips rather
+than covering the target. Formatting toggles use `aria-pressed`; all icon-only
+actions have accessible names. Tab leaves the toolbar, arrows move within it,
+and closing a menu restores focus to the trigger or original editor selection.
 
 ### Menus and popovers
 
 Surface Glow background, 1px Mist border, 10px radius, 6–8px interior padding.
 Rows are 28–32px tall with 4px radius. Section labels are mono 9px uppercase.
-Menus animate with spring, translate 4–6px, and scale 0.97–1.
+Menus use 120–160ms opacity and at most 4px translation; drag/resize has no
+spring, and reduced-motion removes nonessential transitions.
 
 ### Slash menu
 
@@ -352,12 +360,13 @@ sans titles.
 - Document title in Newsreader 48/300.
 - Flow content in sans; headings use sans.
 - Hover block controls in the left gutter: add-block and drag handle.
-- Slash menu and block menu animate over the canvas; there is only one top
-  toolbar slot.
-- The top command strip keeps only block type, Insert, and History at rest.
-  Lists, quote, code and table move into the Insert menu, and document actions
-  into More. With a text or block selection it becomes the contextual strip in
-  place, never a second floating bar.
+- Slash menu and block menu animate over the canvas with short opacity/translate
+  transitions; reduced-motion users get immediate state changes.
+- Document has a persistent rich-text toolbar above the paper. It exposes block
+  type, insert, formatting, history and More; text/block selections swap the
+  same bar to contextual actions instead of stacking another toolbar.
+- The gutter `+` still opens Slash, and block actions remain in the
+  handle/context menus. Global Command, Export and More stay in the shell header.
 - Block menu exposes `Turn into` for the nine text-like block types, plus
   duplicate, move and delete actions.
 - Mark controls appear only with a text selection and use Lucide icons for
@@ -369,8 +378,8 @@ sans titles.
   the selected range summary, the current mode, and composition state. It never
   repeats the full palette or caret coordinate telemetry; those remain editor
   internals.
-- The editor chrome is one top toolbar slot plus the bottom status line. Hover
-  block controls live in the paper gutter.
+- The editor chrome is the global header, the persistent rich-text bar and the
+  bottom status line; hover block controls live in the paper gutter.
 - Click a page margin to select one block; drag the margin to marquee-select a
   range; Shift-click expands from the anchor and Mod-click toggles one block.
 - Double-click selects the word; triple-click selects the whole block text.
@@ -378,11 +387,10 @@ sans titles.
   Shift-click extends from the active text anchor to the target block.
   Drag-selection auto-scrolls while the pointer is within 52px of a viewport
   edge.
-- A block selection replaces the same top toolbar slot with edit, duplicate,
-  copy, cut, delete, alignment, indent/outdent, undo/redo and clear; `⌘A`,
-  arrows, `Tab`, `⇧Tab`, `⌘D`, clipboard keys, Backspace/Delete, Enter and
-  Escape operate on the set. Multi-block structural changes are single
-  transactions with one-step undo.
+- A block selection shows edit, duplicate, copy, cut, delete, alignment,
+  indent/outdent and clear; `⌘A`, arrows, `Tab`, `⇧Tab`, `⌘D`, clipboard keys,
+  Backspace/Delete, Enter and Escape operate on the set. Multi-block structural
+  changes are single transactions with one-step undo.
 - Dragging the grip of a block that belongs to a multi-selection moves the
   selected top-level blocks together, preserving their document order. The
   move is one Loro command, so a single undo restores every moved block.
@@ -618,8 +626,8 @@ Motion for Vue `motion-v` drives DOM chrome. Pixi drives canvas motion.
 - [ ] Active tabs are Eucalyptus, not black.
 - [ ] No cosmetic `box-shadow` or `backdrop-filter`.
 - [ ] Long lists and grids use hairline borders and hover washes.
-- [ ] Slash menu, selection toolbar, block menu, export menu, and inspector have
-      spring transitions and are keyboard-accessible.
+- [ ] Slash menu, selection toolbar, block menu, export menu, and inspector use
+      short reduced-motion-safe transitions and are keyboard-accessible.
 - [ ] Text selection is visible; the selection toolbar is positioned above it.
 - [ ] Block drag shows a before/after guide.
 - [ ] Database single-click selects and F2/double-click edits.

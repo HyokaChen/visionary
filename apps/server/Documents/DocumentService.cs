@@ -14,24 +14,30 @@ public sealed class DocumentService(
     DocumentStore store,
     SeedCatalog seeds,
     TimeProvider timeProvider,
-    ILogger<DocumentService> logger)
+    ILogger<DocumentService> logger
+)
 {
     public async Task<DocumentSummaryDto> CreateAsync(
         string kind,
         string? title,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         var seed = seeds.Load(kind);
         using var document = new LoroDoc();
         var importStatus = document.Import(seed);
         if (importStatus.Pending is { Count: > 0 })
         {
-            throw new InvalidOperationException($"Seed '{kind}' has pending updates and is not a complete snapshot.");
+            throw new InvalidOperationException(
+                $"Seed '{kind}' has pending updates and is not a complete snapshot."
+            );
         }
 
         ValidateSeed(document, kind);
 
-        var finalTitle = string.IsNullOrWhiteSpace(title) ? DocumentKinds.DefaultTitle(kind) : title;
+        var finalTitle = string.IsNullOrWhiteSpace(title)
+            ? DocumentKinds.DefaultTitle(kind)
+            : title;
         using var titleText = document.GetText("title".ToLoroContainerIdLike());
         titleText.SpliceUtf16(0, titleText.LenUtf16(), finalTitle);
         document.Commit();
@@ -63,24 +69,33 @@ public sealed class DocumentService(
             throw new InvalidOperationException($"Seed '{kind}' has no meta map.");
         }
 
-        if (!values.Value.TryGetValue("schemaVersion", out var schemaVersion) ||
-            ReadInteger(schemaVersion) != 1)
+        if (
+            !values.Value.TryGetValue("schemaVersion", out var schemaVersion)
+            || ReadInteger(schemaVersion) != 1
+        )
         {
-            throw new InvalidOperationException($"Seed '{kind}' must declare meta.schemaVersion = 1.");
+            throw new InvalidOperationException(
+                $"Seed '{kind}' must declare meta.schemaVersion = 1."
+            );
         }
 
-        if (!values.Value.TryGetValue("kind", out var metaKind) ||
-            metaKind is not LoroValue.String { Value: var metaKindValue } ||
-            !string.Equals(metaKindValue, kind, StringComparison.Ordinal))
+        if (
+            !values.Value.TryGetValue("kind", out var metaKind)
+            || metaKind is not LoroValue.String { Value: var metaKindValue }
+            || !string.Equals(metaKindValue, kind, StringComparison.Ordinal)
+        )
         {
-            throw new InvalidOperationException($"Seed '{kind}' must declare meta.kind = '{kind}'.");
+            throw new InvalidOperationException(
+                $"Seed '{kind}' must declare meta.kind = '{kind}'."
+            );
         }
     }
 
-    private static long? ReadInteger(LoroValue value) => value switch
-    {
-        LoroValue.I64 integer => integer.Value,
-        LoroValue.Double number when double.IsInteger(number.Value) => (long)number.Value,
-        _ => null,
-    };
+    private static long? ReadInteger(LoroValue value) =>
+        value switch
+        {
+            LoroValue.I64 integer => integer.Value,
+            LoroValue.Double number when double.IsInteger(number.Value) => (long)number.Value,
+            _ => null,
+        };
 }

@@ -9,7 +9,8 @@ public sealed record DocumentRoomState(
     string Kind,
     byte[] Snapshot,
     byte[]? Pending,
-    IReadOnlyList<byte[]> Updates);
+    IReadOnlyList<byte[]> Updates
+);
 
 /// <summary>
 /// All SQLite access for documents. Every method creates a short-lived context
@@ -17,51 +18,57 @@ public sealed record DocumentRoomState(
 /// </summary>
 public sealed class DocumentStore(IDbContextFactory<VisionaryDbContext> contextFactory)
 {
-    public async Task<IReadOnlyList<DocumentSummaryDto>> ListAsync(CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<DocumentSummaryDto>> ListAsync(
+        CancellationToken cancellationToken
+    )
     {
         await using var db = await contextFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Documents
-            .AsNoTracking()
+        return await db
+            .Documents.AsNoTracking()
             .OrderByDescending(document => document.UpdatedAt)
             .Select(document => new DocumentSummaryDto(
                 document.Id,
                 document.Title,
                 document.Kind,
-                document.UpdatedAt))
+                document.UpdatedAt
+            ))
             .ToListAsync(cancellationToken);
     }
 
     public async Task<DocumentSummaryDto?> GetSummaryAsync(
         string documentId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await using var db = await contextFactory.CreateDbContextAsync(cancellationToken);
-        return await db.Documents
-            .AsNoTracking()
+        return await db
+            .Documents.AsNoTracking()
             .Where(document => document.Id == documentId)
             .Select(document => new DocumentSummaryDto(
                 document.Id,
                 document.Title,
                 document.Kind,
-                document.UpdatedAt))
+                document.UpdatedAt
+            ))
             .SingleOrDefaultAsync(cancellationToken);
     }
 
     public async Task<DocumentRoomState?> LoadRoomStateAsync(
         string documentId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await using var db = await contextFactory.CreateDbContextAsync(cancellationToken);
-        var document = await db.Documents
-            .AsNoTracking()
+        var document = await db
+            .Documents.AsNoTracking()
             .SingleOrDefaultAsync(candidate => candidate.Id == documentId, cancellationToken);
         if (document is null)
         {
             return null;
         }
 
-        var updates = await db.DocumentUpdates
-            .AsNoTracking()
+        var updates = await db
+            .DocumentUpdates.AsNoTracking()
             .Where(update => update.DocumentId == documentId)
             .OrderBy(update => update.Id)
             .Select(update => update.Payload)
@@ -73,7 +80,8 @@ public sealed class DocumentStore(IDbContextFactory<VisionaryDbContext> contextF
             document.Kind,
             document.Snapshot,
             document.Pending,
-            updates);
+            updates
+        );
     }
 
     public async Task InsertAsync(DocumentEntity document, CancellationToken cancellationToken)
@@ -89,7 +97,8 @@ public sealed class DocumentStore(IDbContextFactory<VisionaryDbContext> contextF
         string title,
         string updatedAt,
         string receivedAt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         if (updates.Count == 0)
         {
@@ -113,13 +122,15 @@ public sealed class DocumentStore(IDbContextFactory<VisionaryDbContext> contextF
         db.DocumentUpdates.AddRange(entities);
         await db.SaveChangesAsync(cancellationToken);
 
-        var affected = await db.Documents
-            .Where(document => document.Id == documentId)
+        var affected = await db
+            .Documents.Where(document => document.Id == documentId)
             .ExecuteUpdateAsync(
-                setters => setters
-                    .SetProperty(document => document.Title, title)
-                    .SetProperty(document => document.UpdatedAt, updatedAt),
-                cancellationToken);
+                setters =>
+                    setters
+                        .SetProperty(document => document.Title, title)
+                        .SetProperty(document => document.UpdatedAt, updatedAt),
+                cancellationToken
+            );
         if (affected == 0)
         {
             throw new InvalidOperationException($"Document '{documentId}' no longer exists.");
@@ -132,25 +143,28 @@ public sealed class DocumentStore(IDbContextFactory<VisionaryDbContext> contextF
         string documentId,
         byte[] snapshot,
         byte[]? pending,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         await using var db = await contextFactory.CreateDbContextAsync(cancellationToken);
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
 
-        var affected = await db.Documents
-            .Where(document => document.Id == documentId)
+        var affected = await db
+            .Documents.Where(document => document.Id == documentId)
             .ExecuteUpdateAsync(
-                setters => setters
-                    .SetProperty(document => document.Snapshot, snapshot)
-                    .SetProperty(document => document.Pending, pending),
-                cancellationToken);
+                setters =>
+                    setters
+                        .SetProperty(document => document.Snapshot, snapshot)
+                        .SetProperty(document => document.Pending, pending),
+                cancellationToken
+            );
         if (affected == 0)
         {
             throw new InvalidOperationException($"Document '{documentId}' no longer exists.");
         }
 
-        await db.DocumentUpdates
-            .Where(update => update.DocumentId == documentId)
+        await db
+            .DocumentUpdates.Where(update => update.DocumentId == documentId)
             .ExecuteDeleteAsync(cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);

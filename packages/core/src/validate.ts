@@ -3,9 +3,11 @@ import type {
   BlockId,
   CanvasBlock,
   CanvasGroupBlock,
+  CanvasMediaBlock,
   CanvasStyle,
   CanvasTextBlock,
   CellValue,
+  ConditionalColorRule,
   DatabaseBlock,
   DatabaseData,
   DeltaOp,
@@ -522,6 +524,47 @@ export function checkSorts(value: unknown, fields: Field[], path: string): SortS
   });
 }
 
+function checkConditionalColors(
+  value: unknown,
+  fields: Field[],
+  path: string,
+): ConditionalColorRule[] {
+  const rules = checkArray(value, path);
+  if (rules.length > 50) fail(`${path} allows at most 50 rules`);
+  const fieldById = new Map(fields.map((field) => [field.id, field]));
+  const seen = new Set<string>();
+  return rules.map((value, index) => {
+    const rulePath = `${path}[${index}]`;
+    const rule = checkObject(value, rulePath);
+    forbidUnknownKeys(rule, ["id", "fieldId", "operator", "value", "color", "target"], rulePath);
+    const id = checkId(rule.id, `${rulePath}.id`);
+    if (seen.has(id)) fail(`${path} contains duplicate rule id ${id}`);
+    seen.add(id);
+    const fieldId = checkId(rule.fieldId, `${rulePath}.fieldId`);
+    const field = fieldById.get(fieldId);
+    if (!field) fail(`${rulePath} references unknown field ${fieldId}`);
+    const base = checkFilterRule(
+      {
+        fieldId: rule.fieldId,
+        operator: rule.operator,
+        ...(rule.value !== undefined ? { value: rule.value } : {}),
+      },
+      field,
+      rulePath,
+      0,
+    );
+    if (rule.target !== "row" && rule.target !== "cell") {
+      fail(`${rulePath}.target must be row or cell`);
+    }
+    return {
+      id,
+      ...base,
+      color: checkColor(rule.color, `${rulePath}.color`),
+      target: rule.target,
+    };
+  });
+}
+
 function checkViewConfig(
   view: { type: View["type"]; config: unknown },
   fields: Field[],
@@ -531,7 +574,20 @@ function checkViewConfig(
   const baseKeys = ["visibleFieldIds", "filters", "sorts", "searchText"];
   switch (view.type) {
     case "grid":
-      forbidUnknownKeys(config, [...baseKeys, "fieldWidths", "rowHeight"], `${path}.config`);
+      forbidUnknownKeys(
+        config,
+        [
+          ...baseKeys,
+          "fieldWidths",
+          "rowHeight",
+          "groupByFieldId",
+          "groupByFieldIds",
+          "collapsedGroupIds",
+          "conditionalColors",
+          "columnColors",
+        ],
+        `${path}.config`,
+      );
       requireKeys(config, ["fieldWidths"], `${path}.config`);
       {
         const widths = checkObject(config.fieldWidths, `${path}.config.fieldWidths`);
@@ -544,6 +600,53 @@ function checkViewConfig(
         if (config.rowHeight !== undefined) {
           const rowHeight = checkNumber(config.rowHeight, `${path}.config.rowHeight`);
           if (rowHeight < 28 || rowHeight > 96) fail(`${path} row height must be [28,96]`);
+        }
+        if (config.groupByFieldId !== undefined && config.groupByFieldId !== null) {
+          const groupByFieldId = checkId(config.groupByFieldId, `${path}.config.groupByFieldId`);
+          if (fieldById.get(groupByFieldId)?.type !== "singleSelect") {
+            fail(`${path} group field must be singleSelect`);
+          }
+        }
+        if (config.groupByFieldIds !== undefined) {
+          const ids = checkArray(config.groupByFieldIds, `${path}.config.groupByFieldIds`);
+          if (ids.length > 3) fail(`${path}.config.groupByFieldIds allows at most 3 fields`);
+          const seen = new Set<string>();
+          for (const value of ids) {
+            const id = checkId(value, `${path}.config.groupByFieldIds`);
+            if (seen.has(id)) fail(`${path}.config.groupByFieldIds contains duplicates`);
+            seen.add(id);
+            if (fieldById.get(id)?.type !== "singleSelect") {
+              fail(`${path} group field must be singleSelect`);
+            }
+          }
+        }
+        if (config.columnColors !== undefined) {
+          const colors = checkObject(config.columnColors, `${path}.config.columnColors`);
+          for (const [id, color] of Object.entries(colors)) {
+            if (!fieldById.has(id)) {
+              fail(`${path}.config.columnColors references unknown field ${id}`);
+            }
+            checkColor(color, `${path}.config.columnColors.${id}`);
+          }
+        }
+        if (config.collapsedGroupIds !== undefined) {
+          const ids = checkArray(config.collapsedGroupIds, `${path}.config.collapsedGroupIds`);
+          const seen = new Set<string>();
+          for (const value of ids) {
+            if (typeof value !== "string") {
+              fail(`${path}.config.collapsedGroupIds must contain strings`);
+            }
+            if (value.length === 0 || value.length > 2048) {
+              fail(`${path}.config.collapsedGroupIds contains an invalid group key`);
+            }
+            if (seen.has(value)) {
+              fail(`${path}.config.collapsedGroupIds contains duplicates`);
+            }
+            seen.add(value);
+          }
+        }
+        if (config.conditionalColors !== undefined) {
+          checkConditionalColors(config.conditionalColors, fields, `${path}.config.conditionalColors`);
         }
       }
       break;
@@ -664,6 +767,15 @@ function checkViewConfig(
   if (view.type === "grid") {
     result.fieldWidths = config.fieldWidths;
     if (config.rowHeight !== undefined) result.rowHeight = config.rowHeight;
+    if (config.groupByFieldId !== undefined) result.groupByFieldId = config.groupByFieldId;
+    if (config.groupByFieldIds !== undefined) result.groupByFieldIds = config.groupByFieldIds;
+    if (config.columnColors !== undefined) result.columnColors = config.columnColors;
+    if (config.collapsedGroupIds !== undefined) {
+      result.collapsedGroupIds = config.collapsedGroupIds;
+    }
+    if (config.conditionalColors !== undefined) {
+      result.conditionalColors = config.conditionalColors;
+    }
   }
   if (view.type === "gallery") result.coverFieldId = config.coverFieldId;
   if (view.type === "form") {
@@ -849,7 +961,7 @@ function checkCanvasBlock(
   const block = checkObject(value, path);
   forbidUnknownKeys(block, ["id", "type", "v", "props", "transform", "style", "text", "children"], path);
   const type = block.type;
-  if (type !== "text" && type !== "shape" && type !== "image" && type !== "group") {
+  if (type !== "text" && type !== "shape" && type !== "image" && type !== "media" && type !== "group") {
     fail(`${path}.type is invalid`);
   }
   const id = checkId(block.id, `${path}.id`);
@@ -959,6 +1071,53 @@ function checkCanvasBlock(
     };
   }
 
+  if (type === "media") {
+    const props = checkObject(block.props, `${path}.props`);
+    forbidUnknownKeys(
+      props,
+      ["src", "mediaKind", "fit", "loop", "autoplay", "muted", "controls", "poster"],
+      `${path}.props`,
+    );
+    if (typeof props.src !== "string" || !URL_PATTERN.test(props.src)) {
+      fail(`${path}.props.src must be an http(s) URL`);
+    }
+    if (
+      props.poster !== undefined &&
+      props.poster !== null &&
+      props.poster !== "" &&
+      (typeof props.poster !== "string" || !URL_PATTERN.test(props.poster))
+    ) {
+      fail(`${path}.props.poster must be an http(s) URL or empty`);
+    }
+    if (props.mediaKind !== "video" && props.mediaKind !== "audio") {
+      fail(`${path}.props.mediaKind is invalid`);
+    }
+    if (props.fit !== "contain" && props.fit !== "cover") {
+      fail(`${path}.props.fit is invalid`);
+    }
+    return {
+      id,
+      type: "media",
+      v: checkVersion(block.v, `${path}.v`),
+      props: {
+        src: props.src,
+        mediaKind: props.mediaKind,
+        fit: props.fit,
+        loop: checkBool(props.loop, `${path}.props.loop`),
+        autoplay: checkBool(props.autoplay, `${path}.props.autoplay`),
+        muted: checkBool(props.muted, `${path}.props.muted`),
+        controls: checkBool(props.controls, `${path}.props.controls`),
+        poster:
+          props.poster === undefined || props.poster === null
+            ? ""
+            : (props.poster as string),
+      },
+      transform,
+      style,
+      children: [],
+    } satisfies CanvasMediaBlock;
+  }
+
   const props = checkObject(block.props, `${path}.props`);
   forbidUnknownKeys(props, ["naturalWidth", "naturalHeight"], `${path}.props`);
   const naturalWidth = checkNumber(props.naturalWidth, `${path}.props.naturalWidth`);
@@ -1014,13 +1173,16 @@ function checkPage(value: unknown, index: number, path: string): Page {
   const page = checkObject(value, path);
   forbidUnknownKeys(page, ["id", "type", "v", "props", "children"], path);
   if (page.type !== "page") fail(`${path}.type must be page`);
-  const background = checkColor((page.props as Record<string, unknown>).background, `${path}.props.background`);
+  const props = checkObject(page.props, `${path}.props`);
+  forbidUnknownKeys(props, ["background", "notes"], `${path}.props`);
+  const background = checkColor(props.background, `${path}.props.background`);
+  const notes = props.notes === undefined ? undefined : checkString(props.notes, `${path}.props.notes`, false);
   const children = checkCanvasBlocks(page.children, `${path}.children`);
   return {
     id: checkId(page.id, `${path}.id`),
     type: "page",
     v: checkVersion(page.v, `${path}.v`),
-    props: { background },
+    props: { background, ...(notes !== undefined ? { notes } : {}) },
     children,
   };
 }

@@ -519,6 +519,126 @@ describe("database commands", () => {
     expect(updated?.type === "grid" ? updated.config.rowHeight : null).toBe(48);
   });
 
+  it("patches only supplied view keys and keeps one undo unit", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "210", createdAt: 1 });
+    const undo = new UndoManager(doc, { mergeInterval: 0 });
+    executeCommand(doc, {
+      kind: "updateViewConfig",
+      databaseId: "main",
+      viewId: "grid",
+      patch: {
+        fieldWidths: { name: 240, status: 220 },
+        filters: { op: "and", rules: [{ fieldId: "name", operator: "contains", value: "a" }] },
+      },
+    });
+    executeCommand(doc, {
+      kind: "updateViewConfig",
+      databaseId: "main",
+      viewId: "grid",
+      patch: { fieldWidths: { name: 200 }, rowHeight: 48, sorts: [] },
+    });
+    let snapshot = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (snapshot.type !== "database") throw new Error("expected database");
+    let grid = snapshot.props.views.find((view) => view.type === "grid");
+    if (!grid || grid.type !== "grid") throw new Error("expected grid view");
+    expect(grid.config.fieldWidths).toEqual({ name: 200, status: 220 });
+    expect(grid.config.rowHeight).toBe(48);
+    expect(grid.config.filters.rules).toHaveLength(1);
+
+    executeCommand(doc, {
+      kind: "updateViewConfig",
+      databaseId: "main",
+      viewId: "grid",
+      patch: {
+        rowHeight: 36,
+        fieldWidths: { name: 260 },
+      },
+    });
+    undo.undo();
+    snapshot = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (snapshot.type !== "database") throw new Error("expected database");
+    grid = snapshot.props.views.find((view) => view.type === "grid");
+    if (!grid || grid.type !== "grid") throw new Error("expected grid view");
+    expect(grid.config.rowHeight).toBe(48);
+    expect(grid.config.fieldWidths.name).toBe(200);
+    expect(grid.config.fieldWidths.status).toBe(220);
+  });
+
+  it("rejects invalid or wrong-type config patches without touching the view", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "211", createdAt: 1 });
+    const before = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (before.type !== "database") throw new Error("expected database");
+    expect(() =>
+      executeCommand(doc, {
+        kind: "updateViewConfig",
+        databaseId: "main",
+        viewId: "grid",
+        patch: { rowHeight: 999 },
+      }),
+    ).toThrow(BlockCommandError);
+    expect(() =>
+      executeCommand(doc, {
+        kind: "updateViewConfig",
+        databaseId: "main",
+        viewId: "grid",
+        patch: { coverFieldId: null },
+      }),
+    ).toThrow(BlockCommandError);
+    const after = materializeSnapshot(doc, documentId, "database").blocks[0];
+    expect(after).toEqual(before);
+  });
+
+  it("renames a view without rewriting its config", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "212", createdAt: 1 });
+    executeCommand(doc, {
+      kind: "updateViewConfig",
+      databaseId: "main",
+      viewId: "grid",
+      patch: { fieldWidths: { name: 180 }, rowHeight: 48 },
+    });
+    executeCommand(doc, {
+      kind: "renameView",
+      databaseId: "main",
+      viewId: "grid",
+      name: "  Tasks  ",
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (snapshot.type !== "database") throw new Error("expected database");
+    const grid = snapshot.props.views.find((view) => view.type === "grid");
+    if (!grid || grid.type !== "grid") throw new Error("expected grid view");
+    expect(grid.name).toBe("Tasks");
+    expect(grid.config.fieldWidths.name).toBe(180);
+    expect(grid.config.rowHeight).toBe(48);
+  });
+
+  it("inserts rows at the start or after a given row", () => {
+    const doc = new LoroDoc();
+    initializeDocument(doc, "database", { peerId: "213", createdAt: 1 });
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: "r1", createdAt: 2, cells: {} },
+    });
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: "r2", createdAt: 3, cells: {} },
+      afterId: null,
+    });
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: "r3", createdAt: 4, cells: {} },
+      afterId: "r1",
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (snapshot.type !== "database") throw new Error("expected database");
+    expect(snapshot.props.rows.map((row) => row.id)).toEqual(["r2", "r1", "r3"]);
+  });
+
   it("clones a database view with fresh ids", () => {
     const doc = new LoroDoc();
     initializeDocument(doc, "database", { peerId: "203", createdAt: 1 });

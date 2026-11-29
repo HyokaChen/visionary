@@ -28,7 +28,8 @@ public sealed class CollaborationSession
         ClientConnection connection,
         DocumentRoomRegistry documentRooms,
         EphemeralRoomRegistry ephemeralRooms,
-        ILogger<CollaborationSession> logger)
+        ILogger<CollaborationSession> logger
+    )
     {
         _connection = connection;
         _documentRooms = documentRooms;
@@ -40,7 +41,8 @@ public sealed class CollaborationSession
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
             applicationStopping,
-            _connection.ReadCancellationToken);
+            _connection.ReadCancellationToken
+        );
 
         try
         {
@@ -53,7 +55,10 @@ public sealed class CollaborationSession
                 }
                 catch (ProtocolMessageTooLargeException)
                 {
-                    _connection.RequestClose((int)WebSocketCloseStatus.MessageTooBig, "Message too big");
+                    _connection.RequestClose(
+                        (int)WebSocketCloseStatus.MessageTooBig,
+                        "Message too big"
+                    );
                     break;
                 }
 
@@ -82,8 +87,12 @@ public sealed class CollaborationSession
                     _logger.LogWarning(
                         exception,
                         "Protocol error on connection {ConnectionId}",
-                        _connection.Id);
-                    _connection.RequestClose((int)WebSocketCloseStatus.ProtocolError, "Protocol error");
+                        _connection.Id
+                    );
+                    _connection.RequestClose(
+                        (int)WebSocketCloseStatus.ProtocolError,
+                        "Protocol error"
+                    );
                     break;
                 }
 
@@ -100,10 +109,12 @@ public sealed class CollaborationSession
                     _logger.LogWarning(
                         exception,
                         "Closing connection {ConnectionId} after room failure",
-                        _connection.Id);
+                        _connection.Id
+                    );
                     _connection.RequestClose(
                         (int)WebSocketCloseStatus.InternalServerError,
-                        "Persistence failure");
+                        "Persistence failure"
+                    );
                     break;
                 }
                 catch (Exception exception)
@@ -111,10 +122,12 @@ public sealed class CollaborationSession
                     _logger.LogError(
                         exception,
                         "Unhandled error on connection {ConnectionId}",
-                        _connection.Id);
+                        _connection.Id
+                    );
                     _connection.RequestClose(
                         (int)WebSocketCloseStatus.InternalServerError,
-                        "Internal error");
+                        "Internal error"
+                    );
                     break;
                 }
             }
@@ -128,7 +141,8 @@ public sealed class CollaborationSession
 
     private async Task<bool> HandleTextAsync(
         IncomingWebSocketMessage incoming,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         if (incoming.Payload.Span.SequenceEqual("ping"u8))
         {
@@ -150,27 +164,34 @@ public sealed class CollaborationSession
 
         _connection.RequestClose(
             (int)WebSocketCloseStatus.InvalidMessageType,
-            "Text frames must be exactly ping or pong");
+            "Text frames must be exactly ping or pong"
+        );
         return false;
     }
 
-    private Task DispatchAsync(ProtocolMessage message, CancellationToken cancellationToken) => message switch
-    {
-        JoinRequestMessage joinRequest => HandleJoinAsync(joinRequest, cancellationToken),
-        DocUpdateMessage docUpdate => HandleDocUpdateAsync(docUpdate, cancellationToken),
-        DocUpdateFragmentHeaderMessage fragmentHeader => HandleFragmentHeaderAsync(fragmentHeader, cancellationToken),
-        DocUpdateFragmentMessage fragment => HandleFragmentAsync(fragment, cancellationToken),
-        LeaveMessage leave => HandleLeaveAsync(leave, cancellationToken),
-        AckMessage => Task.CompletedTask,
-        RoomErrorMessage => Task.CompletedTask,
-        JoinResponseOkMessage or JoinErrorMessage => throw new ProtocolException(
-            "Received a server-to-client message from a client."),
-        _ => throw new ProtocolException($"Unsupported message type: {message.Type}."),
-    };
+    private Task DispatchAsync(ProtocolMessage message, CancellationToken cancellationToken) =>
+        message switch
+        {
+            JoinRequestMessage joinRequest => HandleJoinAsync(joinRequest, cancellationToken),
+            DocUpdateMessage docUpdate => HandleDocUpdateAsync(docUpdate, cancellationToken),
+            DocUpdateFragmentHeaderMessage fragmentHeader => HandleFragmentHeaderAsync(
+                fragmentHeader,
+                cancellationToken
+            ),
+            DocUpdateFragmentMessage fragment => HandleFragmentAsync(fragment, cancellationToken),
+            LeaveMessage leave => HandleLeaveAsync(leave, cancellationToken),
+            AckMessage => Task.CompletedTask,
+            RoomErrorMessage => Task.CompletedTask,
+            JoinResponseOkMessage or JoinErrorMessage => throw new ProtocolException(
+                "Received a server-to-client message from a client."
+            ),
+            _ => throw new ProtocolException($"Unsupported message type: {message.Type}."),
+        };
 
     private async Task HandleJoinAsync(
         JoinRequestMessage message,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         if (message.Crdt is not (CrdtProtocolType.Loro or CrdtProtocolType.EphemeralStore))
         {
@@ -180,7 +201,8 @@ public sealed class CollaborationSession
                 JoinErrorCode.Unknown,
                 "Unsupported CRDT type",
                 receiverVersion: null,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -208,7 +230,8 @@ public sealed class CollaborationSession
                     JoinErrorCode.Unknown,
                     "Document not found",
                     receiverVersion: null,
-                    cancellationToken);
+                    cancellationToken
+                );
                 return;
             }
             catch (OperationCanceledException)
@@ -220,14 +243,16 @@ public sealed class CollaborationSession
                 _logger.LogWarning(
                     exception,
                     "Failed to load document room {DocumentId}",
-                    message.RoomId);
+                    message.RoomId
+                );
                 await _connection.SendJoinErrorAsync(
                     message.Crdt,
                     message.RoomId,
                     JoinErrorCode.Unknown,
                     "Failed to load document",
                     receiverVersion: null,
-                    cancellationToken);
+                    cancellationToken
+                );
                 return;
             }
         }
@@ -248,7 +273,8 @@ public sealed class CollaborationSession
                 JoinErrorCode.VersionUnknown,
                 "Unknown version; retry with an empty version",
                 exception.ServerVersion,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
         catch (OperationCanceledException)
@@ -265,14 +291,16 @@ public sealed class CollaborationSession
                 exception,
                 "Failed to join room {RoomId} ({Crdt})",
                 message.RoomId,
-                message.Crdt);
+                message.Crdt
+            );
             await _connection.SendJoinErrorAsync(
                 message.Crdt,
                 message.RoomId,
                 JoinErrorCode.Unknown,
                 "Failed to join room",
                 receiverVersion: null,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -281,7 +309,8 @@ public sealed class CollaborationSession
 
     private async Task HandleDocUpdateAsync(
         DocUpdateMessage message,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         var key = new RoomKey(message.Crdt, message.RoomId);
         if (!_joined.TryGetValue(key, out var joined))
@@ -291,7 +320,8 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.PermissionDenied,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -299,12 +329,14 @@ public sealed class CollaborationSession
             joined.Participant,
             message.Updates,
             message.BatchId,
-            cancellationToken);
+            cancellationToken
+        );
     }
 
     private async Task HandleFragmentHeaderAsync(
         DocUpdateFragmentHeaderMessage message,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         var roomKey = new RoomKey(message.Crdt, message.RoomId);
         if (!_joined.ContainsKey(roomKey))
@@ -314,32 +346,39 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.PermissionDenied,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
-        if (message.TotalSizeBytes > MaxReassembledUpdateBytes ||
-            message.FragmentCount > MaxFragmentCount)
+        if (
+            message.TotalSizeBytes > MaxReassembledUpdateBytes
+            || message.FragmentCount > MaxFragmentCount
+        )
         {
             await _connection.SendAckAsync(
                 message.Crdt,
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.PayloadTooLarge,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
-        if (message.FragmentCount == 0 ||
-            message.TotalSizeBytes == 0 ||
-            message.FragmentCount > message.TotalSizeBytes)
+        if (
+            message.FragmentCount == 0
+            || message.TotalSizeBytes == 0
+            || message.FragmentCount > message.TotalSizeBytes
+        )
         {
             await _connection.SendAckAsync(
                 message.Crdt,
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.InvalidUpdate,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -349,8 +388,10 @@ public sealed class CollaborationSession
         var tooManyBatches = false;
         lock (_fragmentLock)
         {
-            if (!_fragments.ContainsKey(fragmentKey) &&
-                _fragments.Count >= MaxConcurrentFragmentBatches)
+            if (
+                !_fragments.ContainsKey(fragmentKey)
+                && _fragments.Count >= MaxConcurrentFragmentBatches
+            )
             {
                 tooManyBatches = true;
             }
@@ -369,7 +410,8 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.RateLimited,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -379,7 +421,8 @@ public sealed class CollaborationSession
 
     private async Task HandleFragmentAsync(
         DocUpdateFragmentMessage message,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken
+    )
     {
         var roomKey = new RoomKey(message.Crdt, message.RoomId);
         if (!_joined.ContainsKey(roomKey))
@@ -389,7 +432,8 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.PermissionDenied,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -406,8 +450,10 @@ public sealed class CollaborationSession
             {
                 unknownBatch = true;
             }
-            else if (message.Index >= assembly.Header.FragmentCount ||
-                assembly.Parts[message.Index] is not null)
+            else if (
+                message.Index >= assembly.Header.FragmentCount
+                || assembly.Parts[message.Index] is not null
+            )
             {
                 _fragments.Remove(fragmentKey);
                 completed = assembly;
@@ -442,7 +488,8 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.FragmentTimeout,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -467,7 +514,8 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.InvalidUpdate,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -495,7 +543,8 @@ public sealed class CollaborationSession
                 message.RoomId,
                 message.BatchId,
                 UpdateStatusCode.PermissionDenied,
-                cancellationToken);
+                cancellationToken
+            );
             return;
         }
 
@@ -503,7 +552,8 @@ public sealed class CollaborationSession
             joined.Participant,
             [update],
             header.BatchId,
-            cancellationToken);
+            cancellationToken
+        );
     }
 
     private async Task HandleLeaveAsync(LeaveMessage message, CancellationToken cancellationToken)
@@ -527,10 +577,7 @@ public sealed class CollaborationSession
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            _logger.LogDebug(
-                exception,
-                "Failed to leave room {RoomId}",
-                joined.Participant.RoomId);
+            _logger.LogDebug(exception, "Failed to leave room {RoomId}", joined.Participant.RoomId);
         }
 
         if (joined.Room is EphemeralRoom ephemeral)
@@ -554,7 +601,8 @@ public sealed class CollaborationSession
                 _logger.LogDebug(
                     exception,
                     "Failed to leave room {RoomId} during connection cleanup",
-                    joined.Participant.RoomId);
+                    joined.Participant.RoomId
+                );
             }
 
             if (joined.Room is EphemeralRoom ephemeral)
@@ -568,7 +616,8 @@ public sealed class CollaborationSession
                     _logger.LogDebug(
                         exception,
                         "Failed to retire ephemeral room {RoomId}",
-                        ephemeral.RoomId);
+                        ephemeral.RoomId
+                    );
                 }
             }
         }
@@ -587,7 +636,9 @@ public sealed class CollaborationSession
 
         lock (_fragmentLock)
         {
-            if (!_fragments.TryGetValue(key, out var current) || !ReferenceEquals(current, assembly))
+            if (
+                !_fragments.TryGetValue(key, out var current) || !ReferenceEquals(current, assembly)
+            )
             {
                 return;
             }
@@ -603,7 +654,8 @@ public sealed class CollaborationSession
                 assembly.Header.RoomId,
                 assembly.Header.BatchId,
                 UpdateStatusCode.FragmentTimeout,
-                _connection.ReadCancellationToken);
+                _connection.ReadCancellationToken
+            );
         }
         catch (Exception exception)
         {
@@ -618,8 +670,10 @@ public sealed class CollaborationSession
         {
             foreach (var entry in _fragments.ToArray())
             {
-                if (entry.Key.Crdt == roomKey.Crdt &&
-                    string.Equals(entry.Key.RoomId, roomKey.RoomId, StringComparison.Ordinal))
+                if (
+                    entry.Key.Crdt == roomKey.Crdt
+                    && string.Equals(entry.Key.RoomId, roomKey.RoomId, StringComparison.Ordinal)
+                )
                 {
                     _fragments.Remove(entry.Key);
                     toDispose.Add(entry.Value);
@@ -650,10 +704,12 @@ public sealed class CollaborationSession
 
     private static byte[] OwnedBytes(ReadOnlyMemory<byte> memory)
     {
-        if (MemoryMarshal.TryGetArray(memory, out var segment) &&
-            segment.Array is { } array &&
-            segment.Offset == 0 &&
-            segment.Count == array.Length)
+        if (
+            MemoryMarshal.TryGetArray(memory, out var segment)
+            && segment.Array is { } array
+            && segment.Offset == 0
+            && segment.Count == array.Length
+        )
         {
             return array;
         }
@@ -666,7 +722,8 @@ public sealed class CollaborationSession
     private readonly record struct FragmentKey(
         CrdtProtocolType Crdt,
         string RoomId,
-        ProtocolBatchId BatchId);
+        ProtocolBatchId BatchId
+    );
 
     private sealed record JoinedRoom(ICollaborationRoom Room, RoomParticipant Participant);
 
@@ -695,9 +752,7 @@ public sealed class CollaborationSession
             {
                 Timeout.Cancel();
             }
-            catch (ObjectDisposedException)
-            {
-            }
+            catch (ObjectDisposedException) { }
 
             Timeout.Dispose();
         }

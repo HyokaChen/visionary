@@ -1,16 +1,22 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
 import { useRouter } from "vue-router";
 import {
+  ArrowLeft,
   Blocks,
   ChevronDown,
+  Command as CommandIcon,
+  Copy,
   Database,
   Download,
   FileJson,
   FileText,
+  Keyboard,
+  MoreHorizontal,
   MousePointer2,
   Package,
   Presentation,
+  RefreshCw,
   WholeWord,
   Wifi,
 } from "@lucide/vue";
@@ -26,6 +32,10 @@ import { getDocument, type DocumentSummary } from "@/api/documents";
 import { CollabSession, type ConnectionState, type PeerPresence } from "@/collab/session";
 import BrandMark from "@/components/BrandMark.vue";
 import EditorHost from "@/components/EditorHost.vue";
+import CommandPalette from "@/components/CommandPalette.vue";
+import ShortcutsDialog from "@/components/ShortcutsDialog.vue";
+import type { EditorCommand } from "@/interaction/commands";
+import { COMMAND_PALETTE_EVENT, restoreFocus, shouldUseGlobalShortcut } from "@/interaction/keyboard";
 import { AnimatePresence, motion } from "motion-v";
 import { springSnappy } from "@/motion";
 
@@ -41,6 +51,14 @@ const exportOpen = ref(false);
 const exporting = ref(false);
 const presenting = ref(false);
 const documentState = ref<DocumentUiState | null>(null);
+const paletteOpen = ref(false);
+const shortcutsOpen = ref(false);
+const moreOpen = ref(false);
+const moreTrigger = ref<HTMLButtonElement | null>(null);
+const commandTrigger = ref<HTMLButtonElement | null>(null);
+const headerNotice = ref("");
+let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+let shortcutsReturnFocus: Element | null = null;
 
 const kindLabel = computed(() => {
   if (metadata.value?.kind === "database") return "Database";
@@ -81,8 +99,8 @@ const statusMode = computed(() => {
   if (!state) return "Ready";
   if (state.composing) return "IME composing";
   if (state.selectionKind === "blocks") return "Block select";
+  if (state.editing) return "Editing";
   if (state.selectionKind === "text" || state.selectionKind === "title") return "Text select";
-  if (state.caret) return "Editing";
   return "Ready";
 });
 
@@ -92,10 +110,86 @@ const connectionLabel = computed(() => {
   return "Offline";
 });
 
+function showNotice(message: string): void {
+  headerNotice.value = message;
+  if (noticeTimer) clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { headerNotice.value = ""; }, 2400);
+}
+function openCommandPalette(): void {
+  exportOpen.value = false;
+  moreOpen.value = false;
+  paletteOpen.value = true;
+}
+function openShortcuts(): void {
+  const active = document.activeElement;
+  shortcutsReturnFocus = active?.closest("dialog") ? commandTrigger.value : active;
+  moreOpen.value = false;
+  paletteOpen.value = false;
+  shortcutsOpen.value = true;
+}
+watch(shortcutsOpen, (visible) => {
+  if (visible) return;
+  const target = shortcutsReturnFocus ?? commandTrigger.value;
+  shortcutsReturnFocus = null;
+  void nextTick(() => {
+    if (!document.querySelector("dialog[open]")) restoreFocus(target);
+  });
+});
+function toggleMoreMenu(event: MouseEvent): void {
+  const keyboard = event.detail === 0;
+  moreOpen.value = !moreOpen.value;
+  exportOpen.value = false;
+  if (moreOpen.value && keyboard) {
+    void nextTick(() => document.querySelector<HTMLButtonElement>(".more-menu button")?.focus());
+  }
+}
+async function copyDocumentLink(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(window.location.href);
+    showNotice("Document link copied");
+  } catch {
+    showNotice("Could not copy the document link");
+  }
+}
+const globalCommands = computed<EditorCommand<unknown>[]>(() => [
+  { id: "library", title: "Go to workspace library", keywords: ["home", "back"], run: () => goHome() },
+  { id: "copy-link", title: "Copy document link", keywords: ["share", "url"], run: () => copyDocumentLink() },
+  { id: "export-jsonl", title: "Export JSONL snapshot", keywords: ["download", "json"], run: () => download("json") },
+  { id: "export-pagepack", title: "Export PagePack .vspk", keywords: ["download", "pack"], run: () => download("pack") },
+  { id: "shortcuts", title: "Keyboard shortcuts", keywords: ["help", "keys"], shortcut: "?", run: () => openShortcuts() },
+]);
+
 let visibilityHandler: (() => void) | null = null;
 let titleUnsubscribe: (() => void) | null = null;
 
+function onGlobalKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || document.querySelector("dialog[open]")) return;
+  if (event.key === "Escape") {
+    if (moreOpen.value) {
+      event.preventDefault();
+      moreOpen.value = false;
+      restoreFocus(moreTrigger.value);
+    } else if (exportOpen.value) {
+      event.preventDefault();
+      exportOpen.value = false;
+    }
+    return;
+  }
+  if (!shouldUseGlobalShortcut(event)) return;
+  const key = event.key.toLowerCase();
+  if ((event.metaKey || event.ctrlKey) && key === "k") {
+    if (documentState.value?.selectionKind === "text" && documentState.value.selectedCharacters > 0) return;
+    event.preventDefault();
+    openCommandPalette();
+  } else if (event.key === "?" || (event.key === "/" && event.shiftKey)) {
+    event.preventDefault();
+    openShortcuts();
+  }
+}
+
 onMounted(async () => {
+  window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener(COMMAND_PALETTE_EVENT, openCommandPalette);
   try {
     metadata.value = await getDocument(props.id);
     const opened = await CollabSession.open({
@@ -128,6 +222,9 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener(COMMAND_PALETTE_EVENT, openCommandPalette);
+  if (noticeTimer) clearTimeout(noticeTimer);
   titleUnsubscribe?.();
   if (visibilityHandler) document.removeEventListener("visibilitychange", visibilityHandler);
   void session.value?.flush();
@@ -191,6 +288,11 @@ function avatarLabel(name: string) {
         <span class="title">{{ metadata?.title }}</span>
         <span class="id">{{ id.slice(0, 8) }}</span>
       </div>
+      <button ref="commandTrigger" type="button" class="command-trigger" aria-label="Open command palette" title="Command palette (⌘K / Ctrl+K)" @click="paletteOpen = true; moreOpen = false; exportOpen = false">
+        <CommandIcon :size="14" :stroke-width="1.8" />
+        <span>Command</span>
+        <kbd>⌘K</kbd>
+      </button>
       <div class="header-right">
         <div class="presence">
           <span
@@ -204,6 +306,7 @@ function avatarLabel(name: string) {
           </span>
           <span v-if="peers.length > 4" class="peer more">+{{ peers.length - 4 }}</span>
         </div>
+        <span v-if="headerNotice" class="header-notice" role="status">{{ headerNotice }}</span>
         <span class="connection" :data-state="connection">
           <Wifi :size="12" :stroke-width="1.8" />
           {{ connectionLabel }}
@@ -235,6 +338,22 @@ function avatarLabel(name: string) {
             </motion.div>
           </AnimatePresence>
         </div>
+        <div v-if="moreOpen" class="more-backdrop" @click="moreOpen = false" />
+        <div class="more-wrap">
+          <button ref="moreTrigger" type="button" class="more-trigger" aria-label="More document actions" aria-haspopup="menu" :aria-expanded="moreOpen" @click="toggleMoreMenu">
+            <MoreHorizontal :size="16" :stroke-width="1.8" />
+          </button>
+          <AnimatePresence>
+            <motion.div v-if="moreOpen" v-menu class="more-menu" @keydown.tab="moreOpen = false" @keydown.esc.stop.prevent="moreOpen = false; restoreFocus(moreTrigger)">
+              <button type="button" @click="moreOpen = false; void copyDocumentLink()">
+                <Copy :size="14" :stroke-width="1.8" /> Copy document link
+              </button>
+              <button type="button" @click="openShortcuts">
+                <Keyboard :size="14" :stroke-width="1.8" /> Keyboard shortcuts
+              </button>
+            </motion.div>
+          </AnimatePresence>
+        </div>
       </div>
     </header>
 
@@ -248,8 +367,8 @@ function avatarLabel(name: string) {
         <h2>This document could not be opened</h2>
         <p>{{ error }}</p>
         <div class="failure-actions">
-          <button type="button" @click="goHome">Back to library</button>
-          <button type="button" class="primary" @click="retry">Retry</button>
+          <button type="button" @click="goHome"><ArrowLeft :size="14" :stroke-width="1.8" /> Back to library</button>
+          <button type="button" class="primary" @click="retry"><RefreshCw :size="14" :stroke-width="1.8" /> Retry</button>
         </div>
       </div>
       <EditorHost
@@ -277,6 +396,8 @@ function avatarLabel(name: string) {
       <span v-if="documentState.composing" class="status-ime">IME composing</span>
       <span class="status-mode">{{ statusMode }}</span>
     </footer>
+    <CommandPalette v-model:open="paletteOpen" :commands="globalCommands" :context="null" />
+    <ShortcutsDialog v-if="metadata" v-model:open="shortcutsOpen" :kind="metadata.kind" />
   </div>
 </template>
 
@@ -560,6 +681,9 @@ function avatarLabel(name: string) {
   margin-top: 8px;
 }
 .failure-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   border: 1px solid #e1e6df;
   background: #fdfefb;
   border-radius: var(--radius-lg);
@@ -579,5 +703,32 @@ function avatarLabel(name: string) {
 }
 @keyframes pulse {
   50% { opacity: 0.35; }
+}
+.command-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--color-mist);
+  border-radius: var(--radius-md);
+  background: var(--color-bone);
+  color: var(--color-sage-gray);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.command-trigger kbd { font-family: var(--font-mono); font-size: 10px; color: var(--color-sage-mist); }
+.header-notice { max-width: 220px; color: var(--color-deep-teal); font-size: 11px; white-space: nowrap; }
+.more-wrap { position: relative; }
+.more-trigger { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--color-mist); border-radius: 50%; background: transparent; color: inherit; cursor: pointer; }
+.more-backdrop { position: fixed; inset: 0; z-index: 24; }
+.more-menu { position: absolute; top: 40px; right: 0; z-index: 25; display: grid; min-width: 210px; padding: 6px; border: 1px solid var(--color-mist); border-radius: var(--radius-lg); background: var(--color-surface-glow); box-shadow: 0 12px 30px rgb(10 29 8 / 10%); }
+.more-menu button { display: flex; align-items: center; gap: 9px; min-height: 34px; padding: 7px 9px; border: 0; border-radius: var(--radius-md); background: transparent; color: inherit; font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
+.more-menu button:hover { background: var(--color-bone); }
+@media (max-width: 900px) {
+  .command-trigger span, .command-trigger kbd, .crumb .id, .presence { display: none; }
+  .app-header { gap: 12px; padding: 0 12px; }
+  .header-right { gap: 9px; }
 }
 </style>

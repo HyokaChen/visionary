@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 using Visionary.Server;
 using Visionary.Server.Background;
@@ -8,8 +9,18 @@ using Visionary.Server.Dtos;
 using Visionary.Server.Persistence;
 
 var builder = WebApplication.CreateBuilder(args);
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = 100L * 1024 * 1024;
+});
+builder.Services.Configure<FormOptions>(options =>
+{
+    options.MultipartBodyLengthLimit = 100L * 1024 * 1024;
+});
 
-var serverProjectDirectory = ServerPaths.FindServerProjectDirectory(builder.Environment.ContentRootPath);
+var serverProjectDirectory = ServerPaths.FindServerProjectDirectory(
+    builder.Environment.ContentRootPath
+);
 var databasePath = builder.Configuration["Database:Path"] is { Length: > 0 } configuredDatabase
     ? Path.GetFullPath(configuredDatabase)
     : Path.Combine(serverProjectDirectory, "App_Data", "visionary.db");
@@ -26,11 +37,14 @@ if (!string.IsNullOrEmpty(dataDirectory))
 {
     Directory.CreateDirectory(dataDirectory);
 }
+var mediaDirectory = Path.Combine(serverProjectDirectory, "App_Data", "media");
+Directory.CreateDirectory(mediaDirectory);
 
 builder.Services.AddSingleton(new ServerOptions(databasePath, seedDirectory));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddDbContextFactory<VisionaryDbContext>(options =>
-    options.UseSqlite($"Data Source={databasePath};Default Timeout=30"));
+    options.UseSqlite($"Data Source={databasePath};Default Timeout=30")
+);
 builder.Services.AddSingleton<SeedCatalog>();
 builder.Services.AddSingleton<DocumentStore>();
 builder.Services.AddSingleton<DocumentService>();
@@ -52,88 +66,213 @@ await using (var scope = app.Services.CreateAsyncScope())
     await database.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL;");
 }
 
-app.UseWebSockets(new WebSocketOptions
-{
-    KeepAliveInterval = TimeSpan.FromSeconds(20),
-    KeepAliveTimeout = TimeSpan.FromSeconds(40),
-});
+app.UseWebSockets(
+    new WebSocketOptions
+    {
+        KeepAliveInterval = TimeSpan.FromSeconds(20),
+        KeepAliveTimeout = TimeSpan.FromSeconds(40),
+    }
+);
 
 app.MapGet("/api/documents", async (DocumentStore store, CancellationToken cancellationToken) =>
-    Results.Ok(await store.ListAsync(cancellationToken)));
+    Results.Ok(await store.ListAsync(cancellationToken))
+);
 
-app.MapPost("/api/documents", async (
-    CreateDocumentRequest request,
-    DocumentService documents,
-    CancellationToken cancellationToken) =>
-{
-    if (request.Kind is not { } kind || !DocumentKinds.IsValid(kind))
+app.MapPost(
+    "/api/documents",
+    async (
+        CreateDocumentRequest request,
+        DocumentService documents,
+        CancellationToken cancellationToken
+    ) =>
     {
-        return Results.BadRequest(new
+        if (request.Kind is not { } kind || !DocumentKinds.IsValid(kind))
         {
-            error = "kind must be one of: document, database, presentation",
-        });
-    }
+            return Results.BadRequest(
+                new { error = "kind must be one of: document, database, presentation" }
+            );
+        }
 
-    try
-    {
-        var document = await documents.CreateAsync(kind, request.Title, cancellationToken);
-        return Results.Created($"/api/documents/{document.Id}", document);
+        try
+        {
+            var document = await documents.CreateAsync(kind, request.Title, cancellationToken);
+            return Results.Created($"/api/documents/{document.Id}", document);
+        }
+        catch (Exception exception)
+            when (exception is FileNotFoundException or InvalidOperationException)
+        {
+            return Results.Problem(
+                title: "Document creation failed",
+                detail: exception.Message,
+                statusCode: StatusCodes.Status500InternalServerError
+            );
+        }
     }
-    catch (Exception exception) when (exception is FileNotFoundException or InvalidOperationException)
-    {
-        return Results.Problem(
-            title: "Document creation failed",
-            detail: exception.Message,
-            statusCode: StatusCodes.Status500InternalServerError);
-    }
-});
+);
 
-app.MapGet("/api/documents/{id}", async (
-    string id,
-    DocumentStore store,
-    CancellationToken cancellationToken) =>
+app.MapGet(
+    "/api/documents/{id}",
+    async (string id, DocumentStore store, CancellationToken cancellationToken) =>
+    {
+        var document = await store.GetSummaryAsync(id, cancellationToken);
+        return document is null ? Results.NotFound() : Results.Ok(document);
+    }
+);
+
+app.MapPost("/api/media", async (HttpRequest request, CancellationToken cancellationToken) =>
 {
-    var document = await store.GetSummaryAsync(id, cancellationToken);
-    return document is null ? Results.NotFound() : Results.Ok(document);
+    if (!request.HasFormContentType)
+    {
+        return Results.BadRequest(new { error = "multipart/form-data is required" });
+    }
+    var form = await request.ReadFormAsync(cancellationToken);
+    var file = form.Files.GetFile("file");
+    if (file is null || file.Length == 0)
+    {
+        return Results.BadRequest(new { error = "file is required" });
+    }
+    const long maxBytes = 100L * 1024 * 1024;
+    if (file.Length > maxBytes)
+    {
+        return Results.BadRequest(new { error = "file exceeds the 100 MB limit" });
+    }
+    var originalName = Path.GetFileName(file.FileName);
+    var extension = Path.GetExtension(originalName).ToLowerInvariant();
+    if (
+        extension
+        is not (
+            ".mp4"
+            or ".webm"
+            or ".ogv"
+            or ".ogg"
+            or ".mov"
+            or ".m4v"
+            or ".mp3"
+            or ".wav"
+            or ".m4a"
+            or ".aac"
+            or ".oga"
+            or ".png"
+            or ".jpg"
+            or ".jpeg"
+            or ".webp"
+            or ".gif"
+            or ".avif"
+        )
+    )
+    {
+        return Results.BadRequest(new { error = "unsupported media extension" });
+    }
+    var contentType = extension switch
+    {
+        ".mp4" or ".m4v" => "video/mp4",
+        ".webm" => "video/webm",
+        ".ogv" or ".ogg" => "video/ogg",
+        ".mov" => "video/quicktime",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".m4a" => "audio/mp4",
+        ".aac" => "audio/aac",
+        ".oga" => "audio/ogg",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".avif" => "image/avif",
+        _ => "application/octet-stream",
+    };
+    var storedName = $"{Guid.NewGuid():N}{extension}";
+    var destination = Path.Combine(mediaDirectory, storedName);
+    await using (var output = File.Create(destination))
+    {
+        await file.CopyToAsync(output, cancellationToken);
+    }
+    return Results.Ok(
+        new
+        {
+            url = $"/api/media/{storedName}",
+            name = originalName,
+            contentType,
+            size = file.Length,
+        }
+    );
 });
 
-app.MapGet("/ws", async (
-    HttpContext context,
-    DocumentRoomRegistry documentRooms,
-    EphemeralRoomRegistry ephemeralRooms,
-    ILoggerFactory loggerFactory) =>
+app.MapGet("/api/media/{fileName}", (string fileName) =>
 {
-    if (!context.WebSockets.IsWebSocketRequest)
+    if (Path.GetFileName(fileName) != fileName)
     {
-        context.Response.StatusCode = StatusCodes.Status400BadRequest;
-        return;
+        return Results.BadRequest();
     }
-
-    // Allowed browser origins. Non-browser clients (the official Node client and
-    // integration tests) do not send Origin and are accepted as trusted peers.
-    var origin = context.Request.Headers.Origin.ToString();
-    if (!string.IsNullOrEmpty(origin) &&
-        !string.Equals(origin, "http://localhost:5173", StringComparison.OrdinalIgnoreCase) &&
-        !string.Equals(origin, "http://127.0.0.1:5173", StringComparison.OrdinalIgnoreCase))
+    var path = Path.Combine(mediaDirectory, fileName);
+    if (!File.Exists(path))
     {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        return;
+        return Results.NotFound();
     }
-
-    using var socket = await context.WebSockets.AcceptWebSocketAsync();
-    await using var connection = new ClientConnection(
-        socket,
-        loggerFactory.CreateLogger<ClientConnection>());
-    var session = new CollaborationSession(
-        connection,
-        documentRooms,
-        ephemeralRooms,
-        loggerFactory.CreateLogger<CollaborationSession>());
-    await session.RunAsync(context.RequestAborted);
+    var contentType = Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".mp4" or ".m4v" => "video/mp4",
+        ".webm" => "video/webm",
+        ".ogv" or ".ogg" => "video/ogg",
+        ".mov" => "video/quicktime",
+        ".mp3" => "audio/mpeg",
+        ".wav" => "audio/wav",
+        ".m4a" => "audio/mp4",
+        ".aac" => "audio/aac",
+        ".oga" => "audio/ogg",
+        ".png" => "image/png",
+        ".jpg" or ".jpeg" => "image/jpeg",
+        ".webp" => "image/webp",
+        ".gif" => "image/gif",
+        ".avif" => "image/avif",
+        _ => "application/octet-stream",
+    };
+    return Results.File(path, contentType, enableRangeProcessing: true);
 });
+
+app.MapGet(
+    "/ws",
+    async (
+        HttpContext context,
+        DocumentRoomRegistry documentRooms,
+        EphemeralRoomRegistry ephemeralRooms,
+        ILoggerFactory loggerFactory
+    ) =>
+    {
+        if (!context.WebSockets.IsWebSocketRequest)
+        {
+            context.Response.StatusCode = StatusCodes.Status400BadRequest;
+            return;
+        }
+
+        // Allowed browser origins. Non-browser clients (the official Node client and
+        // integration tests) do not send Origin and are accepted as trusted peers.
+        var origin = context.Request.Headers.Origin.ToString();
+        if (
+            !string.IsNullOrEmpty(origin)
+            && !string.Equals(origin, "http://localhost:5173", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(origin, "http://127.0.0.1:5173", StringComparison.OrdinalIgnoreCase)
+        )
+        {
+            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            return;
+        }
+
+        using var socket = await context.WebSockets.AcceptWebSocketAsync();
+        await using var connection = new ClientConnection(
+            socket,
+            loggerFactory.CreateLogger<ClientConnection>()
+        );
+        var session = new CollaborationSession(
+            connection,
+            documentRooms,
+            ephemeralRooms,
+            loggerFactory.CreateLogger<CollaborationSession>()
+        );
+        await session.RunAsync(context.RequestAborted);
+    }
+);
 
 app.Run();
 
-public partial class Program
-{
-}
+public partial class Program { }

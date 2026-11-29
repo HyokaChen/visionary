@@ -83,7 +83,10 @@ public readonly record struct ProtocolBatchId(ulong Value)
     {
         if (destination.Length < 8)
         {
-            throw new ArgumentException("Destination must have at least 8 bytes.", nameof(destination));
+            throw new ArgumentException(
+                "Destination must have at least 8 bytes.",
+                nameof(destination)
+            );
         }
 
         BinaryPrimitives.WriteUInt64BigEndian(destination, Value);
@@ -101,7 +104,8 @@ public sealed record JoinRequestMessage(
     CrdtProtocolType Crdt,
     string RoomId,
     ReadOnlyMemory<byte> Auth,
-    ReadOnlyMemory<byte> Version) : ProtocolMessage(Crdt, RoomId)
+    ReadOnlyMemory<byte> Version
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.JoinRequest;
 }
@@ -111,7 +115,8 @@ public sealed record JoinResponseOkMessage(
     string RoomId,
     string Permission,
     ReadOnlyMemory<byte> Version,
-    ReadOnlyMemory<byte> Extra) : ProtocolMessage(Crdt, RoomId)
+    ReadOnlyMemory<byte> Extra
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.JoinResponseOk;
 }
@@ -122,7 +127,8 @@ public sealed record JoinErrorMessage(
     JoinErrorCode Code,
     string Message,
     ReadOnlyMemory<byte>? ReceiverVersion = null,
-    string? AppCode = null) : ProtocolMessage(Crdt, RoomId)
+    string? AppCode = null
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.JoinError;
 }
@@ -131,7 +137,8 @@ public sealed record DocUpdateMessage(
     CrdtProtocolType Crdt,
     string RoomId,
     IReadOnlyList<byte[]> Updates,
-    ProtocolBatchId BatchId) : ProtocolMessage(Crdt, RoomId)
+    ProtocolBatchId BatchId
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.DocUpdate;
 }
@@ -141,7 +148,8 @@ public sealed record DocUpdateFragmentHeaderMessage(
     string RoomId,
     ProtocolBatchId BatchId,
     uint FragmentCount,
-    uint TotalSizeBytes) : ProtocolMessage(Crdt, RoomId)
+    uint TotalSizeBytes
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.DocUpdateFragmentHeader;
 }
@@ -151,7 +159,8 @@ public sealed record DocUpdateFragmentMessage(
     string RoomId,
     ProtocolBatchId BatchId,
     uint Index,
-    ReadOnlyMemory<byte> Fragment) : ProtocolMessage(Crdt, RoomId)
+    ReadOnlyMemory<byte> Fragment
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.DocUpdateFragment;
 }
@@ -160,12 +169,14 @@ public sealed record RoomErrorMessage(
     CrdtProtocolType Crdt,
     string RoomId,
     RoomErrorCode Code,
-    string Message) : ProtocolMessage(Crdt, RoomId)
+    string Message
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.RoomError;
 }
 
-public sealed record LeaveMessage(CrdtProtocolType Crdt, string RoomId) : ProtocolMessage(Crdt, RoomId)
+public sealed record LeaveMessage(CrdtProtocolType Crdt, string RoomId)
+    : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.Leave;
 }
@@ -174,25 +185,23 @@ public sealed record AckMessage(
     CrdtProtocolType Crdt,
     string RoomId,
     ProtocolBatchId RefId,
-    UpdateStatusCode Status) : ProtocolMessage(Crdt, RoomId)
+    UpdateStatusCode Status
+) : ProtocolMessage(Crdt, RoomId)
 {
     public override ProtocolMessageType Type => ProtocolMessageType.Ack;
 }
 
 public class ProtocolException : Exception
 {
-    public ProtocolException(string message) : base(message)
-    {
-    }
+    public ProtocolException(string message)
+        : base(message) { }
 
-    public ProtocolException(string message, Exception innerException) : base(message, innerException)
-    {
-    }
+    public ProtocolException(string message, Exception innerException)
+        : base(message, innerException) { }
 }
 
 public sealed class ProtocolMessageTooLargeException : ProtocolException
 {
-    public ProtocolMessageTooLargeException(string message) : base(message)
-    {
-    }
+    public ProtocolMessageTooLargeException(string message)
+        : base(message) { }
 }

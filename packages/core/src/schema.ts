@@ -144,6 +144,14 @@ export interface SortSpec {
   direction: "asc" | "desc";
 }
 
+export type ConditionalColorTarget = "row" | "cell";
+
+export interface ConditionalColorRule extends FilterRule {
+  id: string;
+  color: string;
+  target: ConditionalColorTarget;
+}
+
 export interface ViewBaseConfig {
   visibleFieldIds: string[];
   filters: FilterGroup;
@@ -160,7 +168,16 @@ export interface ViewBase<T extends string, C> {
 
 export type GridView = ViewBase<
   "grid",
-  ViewBaseConfig & { fieldWidths: Record<string, number>; rowHeight?: number }
+  ViewBaseConfig & {
+    fieldWidths: Record<string, number>;
+    rowHeight?: number;
+    groupByFieldIds?: string[];
+    /** Legacy single-field grouping retained for reading older snapshots. */
+    groupByFieldId?: string | null;
+    collapsedGroupIds?: string[];
+    conditionalColors?: ConditionalColorRule[];
+    columnColors?: Record<string, string>;
+  }
 >;
 export type GalleryView = ViewBase<"gallery", ViewBaseConfig & { coverFieldId: string | null }>;
 export type FormView = ViewBase<
@@ -262,6 +279,23 @@ export interface CanvasImageBlock
   children: [];
 }
 
+export interface CanvasMediaBlock
+  extends CanvasBase<
+    "media",
+    {
+      src: string;
+      mediaKind: "video" | "audio";
+      fit: "contain" | "cover";
+      loop: boolean;
+      autoplay: boolean;
+      muted: boolean;
+      controls: boolean;
+      poster?: string;
+    }
+  > {
+  children: [];
+}
+
 export interface CanvasGroupBlock
   extends CanvasBase<"group", { naturalWidth: number; naturalHeight: number }> {
   children: CanvasBlock[];
@@ -271,9 +305,10 @@ export type CanvasBlock =
   | CanvasTextBlock
   | CanvasShapeBlock
   | CanvasImageBlock
+  | CanvasMediaBlock
   | CanvasGroupBlock;
 
-export interface SlideBlock extends BlockBase<"page", { background: string }> {
+export interface SlideBlock extends BlockBase<"page", { background: string; notes?: string }> {
   children: CanvasBlock[];
 }
 

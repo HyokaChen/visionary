@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { ArrowUpRight, Plus } from "@lucide/vue";
+import {
+  ArrowUpRight,
+  ChevronDown,
+  FileText,
+  LayoutGrid,
+  Plus,
+  Presentation,
+  RefreshCw,
+  Table2,
+} from "@lucide/vue";
 import BrandMark from "@/components/BrandMark.vue";
 import { motion } from "motion-v";
 import { springSoft } from "@/motion";
@@ -135,7 +144,8 @@ function relativeTime(value: string) {
       <nav>
         <span class="nav-tag">Canvas-native workspace</span>
         <button type="button" class="nav-jump" @click="scrollToLibrary">
-          Workspaces <span>{{ documents.length }}</span> ↓
+          Workspaces <span>{{ documents.length }}</span>
+          <ChevronDown :size="13" :stroke-width="1.8" aria-hidden="true" />
         </button>
         <span class="nav-status"><i /> Loro CRDT</span>
         <button type="button" class="nav-cta" @click="scrollToCreate">
@@ -161,7 +171,8 @@ function relativeTime(value: string) {
           </p>
           <div class="hero-meta">
             <button type="button" class="meta-link" @click="scrollToLibrary">
-              {{ documents.length }} workspaces ↓
+              {{ documents.length }} workspaces
+              <ChevronDown :size="12" :stroke-width="1.8" aria-hidden="true" />
             </button>
             <span class="sep">/</span>
             <span>Canvas-rendered</span>
@@ -233,15 +244,19 @@ function relativeTime(value: string) {
           </div>
           <div class="filters">
             <button type="button" :class="{ active: filter === 'all' }" @click="filter = 'all'">
+              <LayoutGrid :size="13" :stroke-width="1.8" aria-hidden="true" />
               All <span>{{ documents.length }}</span>
             </button>
             <button type="button" :class="{ active: filter === 'document' }" @click="filter = 'document'">
+              <FileText :size="13" :stroke-width="1.8" aria-hidden="true" />
               Documents <span>{{ counts.document }}</span>
             </button>
             <button type="button" :class="{ active: filter === 'database' }" @click="filter = 'database'">
+              <Table2 :size="13" :stroke-width="1.8" aria-hidden="true" />
               Databases <span>{{ counts.database }}</span>
             </button>
             <button type="button" :class="{ active: filter === 'presentation' }" @click="filter = 'presentation'">
+              <Presentation :size="13" :stroke-width="1.8" aria-hidden="true" />
               Presentations <span>{{ counts.presentation }}</span>
             </button>
           </div>
@@ -254,7 +269,7 @@ function relativeTime(value: string) {
           <span class="panel-label">SERVICE NOTE</span>
           <p>The workspace service is not reachable.</p>
           <code>{{ error }}</code>
-          <button type="button" @click="refresh">Try again</button>
+          <button type="button" @click="refresh"><RefreshCw :size="14" :stroke-width="1.8" aria-hidden="true" /> Try again</button>
         </div>
         <div v-else-if="filtered.length === 0" class="empty-library">
           <span class="panel-label">EMPTY SPECIMEN</span>
@@ -273,7 +288,7 @@ function relativeTime(value: string) {
             <span class="document-title">{{ document.title }}</span>
             <span class="document-kind">{{ kindLabel(document.kind) }}</span>
             <span class="document-time">{{ relativeTime(document.updatedAt) }}</span>
-            <span class="document-open">Open ↗</span>
+            <span class="document-open">Open <ArrowUpRight :size="12" :stroke-width="1.8" aria-hidden="true" /></span>
           </button>
         </div>
       </section>
@@ -337,6 +352,9 @@ nav {
   color: var(--color-sage-mist);
 }
 .nav-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid transparent;
   background: transparent;
   padding: 4px 0;
@@ -445,6 +463,9 @@ main {
   color: var(--color-lichen);
 }
 .meta-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   border: 0;
   padding: 0;
   background: transparent;
@@ -675,6 +696,9 @@ main {
   gap: 4px;
 }
 .filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid transparent;
   background: transparent;
   font-family: var(--font-mono);
@@ -747,6 +771,10 @@ main {
   color: var(--color-sage-mist);
 }
 .document-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
   font-family: var(--font-mono);
   font-size: 10px;
   text-align: right;
@@ -798,6 +826,9 @@ main {
 }
 .error-panel button,
 .empty-library button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   border: 1px solid var(--color-lichen);
   background: transparent;
   border-radius: 999px;

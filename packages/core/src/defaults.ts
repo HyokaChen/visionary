@@ -5,6 +5,7 @@ import type {
   CanvasShapeBlock,
   CanvasTextBlock,
   CanvasImageBlock,
+  CanvasMediaBlock,
   DatabaseData,
   DatabaseBlock,
   DeltaOp,
@@ -214,6 +215,39 @@ export function defaultCanvasImageBlock(): CanvasImageBlock {
     },
     style: { opacity: 1 },
     props: { src: "", fit: "contain" },
+    children: [],
+  };
+}
+
+export function defaultCanvasMediaBlock(
+  mediaKind: "video" | "audio",
+  src: string,
+): CanvasMediaBlock {
+  const audio = mediaKind === "audio";
+  return {
+    id: newBlockId(),
+    type: "media",
+    v: 1,
+    transform: {
+      x: audio ? 260 : 240,
+      y: audio ? 520 : 120,
+      width: audio ? 560 : 640,
+      height: audio ? 120 : 360,
+      rotation: 0,
+      flipX: false,
+      flipY: false,
+    },
+    style: { fill: "#eff2e8", stroke: "#c5ccb6", strokeWidth: 1, opacity: 1 },
+    props: {
+      src,
+      mediaKind,
+      fit: "contain",
+      loop: false,
+      autoplay: false,
+      muted: true,
+      controls: true,
+      poster: "",
+    },
     children: [],
   };
 }

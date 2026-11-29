@@ -8,7 +8,8 @@ namespace Visionary.Server.Background;
 /// </summary>
 public sealed class CheckpointBackgroundService(
     DocumentRoomRegistry rooms,
-    ILogger<CheckpointBackgroundService> logger) : BackgroundService
+    ILogger<CheckpointBackgroundService> logger
+) : BackgroundService
 {
     private static readonly TimeSpan SweepInterval = TimeSpan.FromSeconds(60);
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(30);
@@ -34,9 +35,7 @@ public sealed class CheckpointBackgroundService(
                 }
             }
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
@@ -49,7 +48,10 @@ public sealed class CheckpointBackgroundService(
         }
         catch (OperationCanceledException)
         {
-            logger.LogWarning("Shutdown checkpoint did not complete within {Timeout}", ShutdownTimeout);
+            logger.LogWarning(
+                "Shutdown checkpoint did not complete within {Timeout}",
+                ShutdownTimeout
+            );
         }
         catch (Exception exception)
         {

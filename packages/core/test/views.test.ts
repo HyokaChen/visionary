@@ -206,3 +206,58 @@ describe("seven view projections", () => {
     ]);
   });
 });
+
+describe("local quick query", () => {
+  it("filters every layout by all fields without mutating snapshots", () => {
+    const snapshot = structuredClone(database);
+    for (const type of ["grid", "gallery", "form", "gantt", "kanban", "search", "calendar"] as const) {
+      const view = makeView(type);
+      const projection = projectRows(database, view, { query: "ALPHA" });
+      expect(projection.rows.map((item) => item.row.id)).toEqual(["row-1", "row-3"]);
+      if (type !== "search") {
+        expect(projection.rows.every((item) => item.score === 0 && item.matches.length === 0)).toBe(
+          true,
+        );
+      }
+      expect(view).toEqual(makeView(type));
+    }
+    expect(database).toEqual(snapshot);
+  });
+
+  it("applies filters, then the query, then explicit sorts", () => {
+    const view = makeView("grid", {
+      filters: {
+        op: "and",
+        rules: [{ fieldId: "name", operator: "contains", value: "a" }],
+      },
+      sorts: [{ fieldId: "name", direction: "desc" }],
+    });
+    const projection = projectRows(database, view, { query: "alpha" });
+    expect(projection.rows.map((item) => item.row.id)).toEqual(["row-3", "row-1"]);
+  });
+
+  it("keeps relevance and snippets only in search layouts", () => {
+    const projection = projectRows(database, makeView("search"), { query: "alpha" });
+    expect(projection.rows.map((item) => [item.row.id, item.score])).toEqual([
+      ["row-1", 150],
+      ["row-3", 50],
+    ]);
+    expect(projection.rows[0].matches[0]?.snippet.toLowerCase()).toContain("alpha");
+  });
+
+  it("uses saved search text only when no query option is provided", () => {
+    const search = makeView("search", { searchText: "alpha" });
+    expect(projectRows(database, search).rows.map((item) => item.row.id)).toEqual([
+      "row-1",
+      "row-3",
+    ]);
+    expect(projectRows(database, search, { query: "" }).rows.map((item) => item.row.id)).toEqual([
+      "row-1",
+      "row-2",
+      "row-3",
+    ]);
+    const grid = makeView("grid", { searchText: "alpha" });
+    expect(projectRows(database, grid).rows).toHaveLength(3);
+    expect(projectRows(database, grid, { query: "" }).rows).toHaveLength(3);
+  });
+});
