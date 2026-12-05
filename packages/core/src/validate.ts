@@ -128,6 +128,7 @@ function checkTextMarks(value: unknown, path: string): TextMarks | undefined {
     "code",
     "link",
     "color",
+    "fontSize",
   ] as const;
   for (const key of Object.keys(marks)) {
     if (!allowed.includes(key as (typeof allowed)[number])) {
@@ -162,6 +163,13 @@ function checkTextMarks(value: unknown, path: string): TextMarks | undefined {
     result.link = marks.link;
   }
   if (marks.color !== undefined) result.color = checkColor(marks.color, `${path}.color`);
+  if (marks.fontSize !== undefined) {
+    const size = marks.fontSize;
+    if (typeof size !== "number" || !Number.isInteger(size) || size < 8 || size > 256) {
+      fail(`${path}.fontSize must be an integer 8..256`);
+    }
+    result.fontSize = size;
+  }
   return Object.keys(result).length === 0 ? undefined : result;
 }
 

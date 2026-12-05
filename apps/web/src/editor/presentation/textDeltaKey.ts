@@ -19,6 +19,7 @@ export function textDeltaKey(delta: CanvasTextBlock["text"]): string {
     key += `${op.insert.length}:${op.insert}`;
     if (marks) {
       key += `|${marks.bold ? 1 : 0}${marks.italic ? 1 : 0}${marks.underline ? 1 : 0}${marks.strike ? 1 : 0}${marks.code ? 1 : 0}`;
+      if (marks.fontSize !== undefined) key += `|fs${marks.fontSize}`;
       if (marks.link !== undefined) key += `|${marks.link}`;
       if (marks.color !== undefined) key += `|${marks.color}`;
     }

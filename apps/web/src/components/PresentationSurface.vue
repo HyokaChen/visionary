@@ -1008,6 +1008,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
       role="toolbar"
       aria-label="Selection actions"
       :style="{ left: `${state.selectionBar.x}px`, top: `${state.selectionBar.y}px` }"
+      @mousedown.prevent
     >
       <span class="selection-count">
         <MousePointer2 :size="13" :stroke-width="1.8" aria-hidden="true" />
@@ -1118,7 +1119,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
           :class="{ active: state.selectedBold }"
           :aria-pressed="state.selectedBold"
           aria-label="Bold"
-          title="Bold entire text block"
+          title="Bold selection or block (⌘B)"
           @click="toggleMark('bold')"
         >
           <Bold :size="14" :stroke-width="2" />
@@ -1129,7 +1130,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
           :class="{ active: state.selectedItalic }"
           :aria-pressed="state.selectedItalic"
           aria-label="Italic"
-          title="Italic entire text block"
+          title="Italic selection or block (⌘I)"
           @click="toggleMark('italic')"
         >
           <Italic :size="14" :stroke-width="2" />
@@ -1140,7 +1141,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
           :class="{ active: state.selectedUnderline }"
           :aria-pressed="state.selectedUnderline"
           aria-label="Underline"
-          title="Underline entire text block"
+          title="Underline selection or block (⌘U)"
           @click="toggleMark('underline')"
         >
           <Underline :size="14" :stroke-width="2" />

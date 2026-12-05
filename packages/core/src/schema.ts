@@ -17,6 +17,8 @@ export interface TextMarks {
   code?: true;
   link?: string;
   color?: string;
+  /** Inline font size in px; overrides the block-level size for this run. */
+  fontSize?: number;
 }
 
 export interface DeltaOp {

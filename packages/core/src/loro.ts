@@ -64,6 +64,7 @@ const TEXT_STYLE_CONFIG: Record<string, { expand: "before" | "after" | "none" | 
   code: { expand: "after" },
   link: { expand: "before" },
   color: { expand: "after" },
+  fontSize: { expand: "after" },
 };
 
 export function configureDocument(doc: LoroDoc): void {

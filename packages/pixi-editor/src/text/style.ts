@@ -136,13 +136,21 @@ export function flowTextStyle(
 
 export function withMarks(
   style: BlockTextStyle,
-  marks: { bold?: boolean; italic?: boolean; code?: boolean; color?: string; link?: string } | undefined,
+  marks: {
+    bold?: boolean;
+    italic?: boolean;
+    code?: boolean;
+    color?: string;
+    link?: string;
+    fontSize?: number;
+  } | undefined,
 ): BlockTextStyle {
   if (!marks) return style;
   return {
     ...style,
     fontFamily: marks.code ? "mono" : style.fontFamily,
-    fontSize: marks.code ? Math.max(12, style.fontSize - 2) : style.fontSize,
+    fontSize:
+      marks.fontSize ?? (marks.code ? Math.max(12, style.fontSize - 2) : style.fontSize),
     fontWeight: marks.bold ? 700 : style.fontWeight,
     italic: marks.italic === true,
     textColor: marks.color ?? style.textColor,

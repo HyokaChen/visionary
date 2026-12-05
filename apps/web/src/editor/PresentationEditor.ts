@@ -14,6 +14,7 @@ import type {
 } from "@visionary/core";
 import {
   applyTextDeltaDiff,
+  cloneCanvasBlock,
   defaultCanvasImageBlock,
   defaultCanvasMediaBlock,
   defaultCanvasShapeBlock,
@@ -159,6 +160,33 @@ const SLIDE_HEIGHT = 720;
 const TEXT_PADDING_X = 12;
 const TEXT_PADDING_Y = 8;
 
+type SelectionMark = "bold" | "italic" | "underline";
+
+const SELECTION_MARKS: Record<SelectionMark, TextMarks> = {
+  bold: { bold: true },
+  italic: { italic: true },
+  underline: { underline: true },
+};
+
+/** Blocks copied from any presentation, kept for the lifetime of the tab. */
+let canvasClipboard: CanvasBlock[] | null = null;
+
+function plainTextOf(block: CanvasBlock): string {
+  if (block.type === "text") return block.text.map((op) => op.insert).join("");
+  if (block.type === "group") return block.children.map(plainTextOf).join("");
+  return "";
+}
+
+function clipboardBounds(blocks: CanvasBlock[]): { maxX: number; maxY: number } {
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const block of blocks) {
+    maxX = Math.max(maxX, block.transform.x + block.transform.width);
+    maxY = Math.max(maxY, block.transform.y + block.transform.height);
+  }
+  return { maxX, maxY };
+}
+
 export class PresentationEditor implements TextInputHost {
   private readonly stage: PixiStage;
   private readonly doc: LoroDoc;
@@ -194,6 +222,14 @@ export class PresentationEditor implements TextInputHost {
   private railLabel: Text | null = null;
   private railSlides = new Map<string, { root: Container; key: string }>();
   private railNumbers = new Map<string, Text>();
+  private railDropLine: Graphics | null = null;
+  private railDrag: {
+    slideId: string;
+    fromIndex: number;
+    toIndex: number;
+    startY: number;
+    active: boolean;
+  } | null = null;
   private readonly blockViews = new Map<string, Container>();
   private readonly textures = new Map<string, Texture>();
   private readonly pendingImages = new Set<string>();
@@ -500,6 +536,68 @@ export class PresentationEditor implements TextInputHost {
       this.videoElement(block.props.src)?.pause();
     }
     this.refresh();
+  }
+
+  copySelected(): boolean {
+    const blocks = this.selectedTopLevelBlocks();
+    if (blocks.length === 0) return false;
+    canvasClipboard = blocks;
+    const text = blocks.map(plainTextOf).join("\n").trim();
+    if (text && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => undefined);
+    }
+    return true;
+  }
+
+  cutSelected(): void {
+    if (!this.copySelected()) return;
+    this.deleteSelected();
+  }
+
+  pasteBlocks(): void {
+    if (!canvasClipboard || canvasClipboard.length === 0) return;
+    if (this.activeText) this.blurText();
+    const slideId = this.requireSlideId();
+    const bounds = clipboardBounds(canvasClipboard);
+    const offset =
+      bounds.maxX + 16 <= SLIDE_WIDTH && bounds.maxY + 16 <= SLIDE_HEIGHT
+        ? { x: 16, y: 16 }
+        : { x: 16, y: -16 };
+    const commands: DocumentCommand[] = [];
+    const ids: string[] = [];
+    for (const source of canvasClipboard) {
+      const clone = cloneCanvasBlock(source, offset);
+      ids.push(clone.id);
+      commands.push({ kind: "insertCanvasBlock", slideId, block: clone });
+    }
+    // Cascade successive pastes from the same clipboard so they never stack.
+    canvasClipboard = canvasClipboard.map((block) => ({
+      ...block,
+      transform: {
+        ...block.transform,
+        x: block.transform.x + offset.x,
+        y: block.transform.y + offset.y,
+      },
+    }));
+    executeCommand(this.doc, { kind: "batch", commands });
+    this.selectedIds = ids;
+    this.contextMenu = null;
+    this.refresh();
+  }
+
+  /** Selected blocks reduced to their outermost ancestors, in paint order. */
+  private selectedTopLevelBlocks(): CanvasBlock[] {
+    const seen = new Set<string>();
+    const blocks: CanvasBlock[] = [];
+    for (const id of this.selectedIds) {
+      const entry = this.flatById.get(id);
+      if (!entry) continue;
+      const top = this.topLevelEntry(entry);
+      if (!top || seen.has(top.block.id)) continue;
+      seen.add(top.block.id);
+      blocks.push(structuredClone(top.block));
+    }
+    return blocks;
   }
 
   deleteSelected(): void {
@@ -809,34 +907,53 @@ export class PresentationEditor implements TextInputHost {
     this.refresh();
   }
 
-  toggleSelectedMark(mark: "bold" | "italic" | "underline"): void {
+  toggleSelectedMark(mark: SelectionMark): void {
     const block = this.selectedBlock();
-    if (!block || block.type !== "text" || this.selectedIds.length !== 1) return;
-    const length = this.textLength(block);
-    if (length === 0) return;
-    const marks: TextMarks =
-      mark === "bold" ? { bold: true } : mark === "italic" ? { italic: true } : { underline: true };
-    executeCommand(this.doc, this.blockHasMark(block, mark)
-      ? {
-          kind: "unmarkText",
-          target: { kind: "canvasText", slideId: this.requireSlideId(), blockId: block.id },
-          start: 0,
-          end: length,
-          marks: [mark],
-        }
-      : {
-          kind: "markText",
-          target: { kind: "canvasText", slideId: this.requireSlideId(), blockId: block.id },
-          start: 0,
-          end: length,
-          marks,
-        });
+    if (!block || block.type !== "text") return;
+    const range = this.currentTextRange(block);
+    if (range.start >= range.end) return;
+    const target = { kind: "canvasText" as const, slideId: this.requireSlideId(), blockId: block.id };
+    executeCommand(
+      this.doc,
+      this.rangeHasMark(block, mark, range.start, range.end)
+        ? {
+            kind: "unmarkText",
+            target,
+            start: range.start,
+            end: range.end,
+            marks: [mark],
+          }
+        : {
+            kind: "markText",
+            target,
+            start: range.start,
+            end: range.end,
+            marks: SELECTION_MARKS[mark],
+          },
+    );
     this.refresh();
   }
 
   adjustSelectedFontSize(delta: number): void {
     const block = this.selectedBlock();
     if (!block || block.type !== "text") return;
+    const active = this.activeText;
+    if (active && active.blockId === block.id) {
+      const start = Math.min(active.anchor, active.focus);
+      const end = Math.max(active.anchor, active.focus);
+      if (start < end) {
+        const size = clamp(Math.round(this.fontSizeAt(block, start) + delta), 8, 256);
+        executeCommand(this.doc, {
+          kind: "markText",
+          target: { kind: "canvasText", slideId: this.requireSlideId(), blockId: block.id },
+          start,
+          end,
+          marks: { fontSize: size },
+        });
+        this.refresh();
+        return;
+      }
+    }
     this.setFontSize(block.props.fontSize + delta);
   }
 
@@ -1031,6 +1148,22 @@ export class PresentationEditor implements TextInputHost {
 
   handleKey(event: KeyboardEvent): boolean {
     if (!this.activeText) return false;
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod) {
+      const key = event.key.toLowerCase();
+      if (key === "b" || key === "i" || key === "u") {
+        this.toggleSelectedMark(key === "b" ? "bold" : key === "i" ? "italic" : "underline");
+        return true;
+      }
+      if (key === "a") {
+        const block = this.selectedBlock();
+        if (block?.type === "text") {
+          this.activeText = { ...this.activeText, anchor: 0, focus: this.textLength(block) };
+          this.refresh();
+          return true;
+        }
+      }
+    }
     if (event.key === "Escape") {
       this.editing = false;
       this.input.blur();
@@ -1042,20 +1175,27 @@ export class PresentationEditor implements TextInputHost {
       this.replaceRange(this.activeText.focus, this.activeText.focus, "\n");
       return true;
     }
-    if (event.key === "ArrowLeft") {
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const block = this.selectedBlock();
+      const length = block?.type === "text" ? this.textLength(block) : 0;
+      const delta = event.key === "ArrowLeft" ? -1 : 1;
+      const focus = clamp(this.activeText.focus + delta, 0, length);
       this.activeText = {
         ...this.activeText,
-        focus: Math.max(0, this.activeText.focus - 1),
+        focus,
+        anchor: event.shiftKey ? this.activeText.anchor : focus,
       };
       this.refresh();
       return true;
     }
-    if (event.key === "ArrowRight") {
+    if (event.key === "Home" || event.key === "End") {
       const block = this.selectedBlock();
-      const length = block && block.type === "text" ? block.text.map((op) => op.insert).join("").length : 0;
+      const length = block?.type === "text" ? this.textLength(block) : 0;
+      const focus = event.key === "Home" ? 0 : length;
       this.activeText = {
         ...this.activeText,
-        focus: Math.min(length, this.activeText.focus + 1),
+        focus,
+        anchor: event.shiftKey ? this.activeText.anchor : focus,
       };
       this.refresh();
       return true;
@@ -1176,9 +1316,72 @@ export class PresentationEditor implements TextInputHost {
     return block.text.reduce((length, op) => length + op.insert.length, 0);
   }
 
-  private blockHasMark(block: CanvasTextBlock, mark: keyof TextMarks): boolean {
-    const content = block.text.filter((op) => op.insert.replace(/\n/g, "").length > 0);
-    return content.length > 0 && content.every((op) => Boolean(op.attributes?.[mark]));
+  private blockHasMark(block: CanvasTextBlock, mark: SelectionMark): boolean {
+    const range = this.currentTextRange(block);
+    return range.start < range.end && this.rangeHasMark(block, mark, range.start, range.end);
+  }
+
+  /**
+   * Marks and inline sizes target the active text selection; with no selection
+   * (or a collapsed caret) the whole block is the unit, matching the toolbar's
+   * block-level state.
+   */
+  private currentTextRange(block: CanvasTextBlock): { start: number; end: number } {
+    const length = this.textLength(block);
+    const active = this.activeText;
+    if (!active || active.blockId !== block.id) return { start: 0, end: length };
+    const start = Math.min(active.anchor, active.focus);
+    const end = Math.max(active.anchor, active.focus);
+    return start === end ? { start: 0, end: length } : { start, end };
+  }
+
+  private rangeHasMark(
+    block: CanvasTextBlock,
+    mark: SelectionMark,
+    start: number,
+    end: number,
+  ): boolean {
+    let offset = 0;
+    let covered = false;
+    for (const op of block.text) {
+      const opStart = offset;
+      const opEnd = offset + op.insert.length;
+      offset = opEnd;
+      if (opEnd <= start || opStart >= end) continue;
+      if (opStart >= start && opEnd <= end) {
+        // Whole op inside the range: its attributes decide in O(1) instead of
+        // rescanning every character (selection state is emitted per keystroke).
+        covered = true;
+        if (!op.attributes?.[mark]) return false;
+        continue;
+      }
+      const from = Math.max(start, opStart);
+      const to = Math.min(end, opEnd);
+      for (let index = from; index < to; index += 1) {
+        if (op.insert[index - opStart] === "\n") continue;
+        covered = true;
+        if (!op.attributes?.[mark]) return false;
+      }
+    }
+    return covered;
+  }
+
+  private fontSizeAt(block: CanvasTextBlock, offset: number): number {
+    let cursor = 0;
+    for (const op of block.text) {
+      if (offset < cursor + op.insert.length) {
+        return op.attributes?.fontSize ?? block.props.fontSize;
+      }
+      cursor += op.insert.length;
+    }
+    return block.props.fontSize;
+  }
+
+  /** Size shown by the toolbar: the selection's own size while editing, else the block default. */
+  private selectionFontSize(block: CanvasTextBlock): number {
+    const active = this.activeText;
+    if (!active || active.blockId !== block.id) return block.props.fontSize;
+    return this.fontSizeAt(block, Math.min(active.anchor, active.focus));
   }
 
   private placeBlockAtSlideCenter(block: CanvasBlock): void {
@@ -1921,6 +2124,7 @@ export class PresentationEditor implements TextInputHost {
     }
     for (const entry of this.railSlides.values()) {
       entry.root.visible = false;
+      entry.root.alpha = 1;
     }
     const scale = RAIL_CARD_WIDTH / SLIDE_WIDTH;
     this.slides.forEach((slide, index) => {
@@ -2006,6 +2210,21 @@ export class PresentationEditor implements TextInputHost {
       entry.root.destroy({ children: true });
       this.railSlides.delete(id);
       this.railNumbers.delete(id);
+    }
+    if (!this.railDropLine) {
+      this.railDropLine = new Graphics();
+      this.rail.addChild(this.railDropLine);
+    }
+    const drop = this.railDropLine;
+    drop.clear();
+    if (this.railDrag?.active) {
+      const dragged = this.railSlides.get(this.railDrag.slideId);
+      if (dragged) dragged.root.alpha = 0.45;
+      const y = RAIL_CARD_TOP + this.railDrag.toIndex * RAIL_CARD_PITCH - 7;
+      drop
+        .roundRect(20, y - 1, RAIL_CARD_WIDTH, 3, 1.5)
+        .fill({ color: 0x2b6b5e });
+      this.rail.setChildIndex(drop, this.rail.children.length - 1);
     }
   }
 
@@ -2194,7 +2413,7 @@ export class PresentationEditor implements TextInputHost {
       selectedIds: [...this.selectedIds],
       selectedKind: selected?.type ?? null,
       selectedVariant: selected?.type === "text" ? selected.props.variant : null,
-      selectedFontSize: selected?.type === "text" ? selected.props.fontSize : 0,
+      selectedFontSize: selected?.type === "text" ? this.selectionFontSize(selected) : 0,
       selectedFontFamily: selected?.type === "text" ? selected.props.fontFamily : null,
       selectedHorizontalAlign: selected?.type === "text" ? selected.props.horizontalAlign : null,
       selectedVerticalAlign: selected?.type === "text" ? selected.props.verticalAlign : null,
@@ -2404,6 +2623,22 @@ export class PresentationEditor implements TextInputHost {
         if (this.selectedIds.length === 0) return;
         event.preventDefault();
         this.deleteSelected();
+      } else if (isMod && (event.key.toLowerCase() === "c" || event.key.toLowerCase() === "x")) {
+        if (this.selectedIds.length === 0) return;
+        event.preventDefault();
+        if (event.key.toLowerCase() === "c") this.copySelected();
+        else this.cutSelected();
+      } else if (isMod && event.key.toLowerCase() === "v") {
+        event.preventDefault();
+        this.pasteBlocks();
+      } else if (
+        isMod &&
+        ["b", "i", "u"].includes(event.key.toLowerCase()) &&
+        this.selectedBlock()?.type === "text"
+      ) {
+        event.preventDefault();
+        const key = event.key.toLowerCase();
+        this.toggleSelectedMark(key === "b" ? "bold" : key === "i" ? "italic" : "underline");
       } else if (event.key.startsWith("Arrow") && this.selectedIds.length > 0) {
         if (this.gesture) return;
         event.preventDefault();
@@ -2435,6 +2670,12 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private cancelInteraction(): boolean {
+    if (this.railDrag) {
+      this.railDrag = null;
+      this.renderRail();
+      this.stage.render();
+      return true;
+    }
     if (this.gesture) {
       const gesture = this.gesture;
       if (gesture.kind === "pan" && gesture.startView) {
@@ -2510,9 +2751,22 @@ export class PresentationEditor implements TextInputHost {
     if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
       if (event.button !== 0) return;
       event.preventDefault();
-      const index = clamp(Math.floor((screen.y - 46) / 86), 0, this.slides.length - 1);
+      const index = clamp(
+        Math.floor((screen.y - RAIL_CARD_TOP) / RAIL_CARD_PITCH),
+        0,
+        this.slides.length - 1,
+      );
       const slide = this.slides[index];
-      if (slide) this.setActiveSlide(slide.id);
+      if (slide) {
+        this.setActiveSlide(slide.id);
+        this.railDrag = {
+          slideId: slide.id,
+          fromIndex: index,
+          toIndex: index,
+          startY: screen.y,
+          active: false,
+        };
+      }
       return;
     }
     if (event.button === 1 || this.spaceDown || this.activeTool.kind === "hand") {
@@ -2650,6 +2904,23 @@ export class PresentationEditor implements TextInputHost {
   private pointerMove(event: PointerEvent): void {
     const screen = screenToLocal(this.stage.app.canvas, event);
     if (this.presenting) return;
+    if (this.railDrag) {
+      if (!this.railDrag.active) {
+        if (Math.abs(screen.y - this.railDrag.startY) < DRAG_THRESHOLD) return;
+        this.railDrag.active = true;
+      }
+      const index = clamp(
+        Math.round((screen.y - RAIL_CARD_TOP) / RAIL_CARD_PITCH),
+        0,
+        this.slides.length - 1,
+      );
+      if (index !== this.railDrag.toIndex) {
+        this.railDrag.toIndex = index;
+        this.renderRail();
+        this.stage.render();
+      }
+      return;
+    }
     if (this.pendingInsert) {
       const point = this.screenToSlide(screen);
       this.pendingInsert.currentSlide = {
@@ -2741,6 +3012,19 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private pointerUp(): void {
+    if (this.railDrag) {
+      const drag = this.railDrag;
+      this.railDrag = null;
+      if (drag.active && drag.toIndex !== drag.fromIndex) {
+        executeCommand(this.doc, {
+          kind: "moveSlide",
+          slideId: drag.slideId,
+          toIndex: drag.toIndex,
+        });
+      }
+      this.refresh();
+      return;
+    }
     if (this.pendingInsert) {
       this.finishInsertion();
       return;

@@ -469,7 +469,7 @@ export function layoutRichTextIncremental(
 function sameAttributes(left: TextMarks | undefined, right: TextMarks | undefined): boolean {
   if (left === right) return true;
   if (!left || !right) return false;
-  const keys = ["bold", "italic", "underline", "strike", "code", "link", "color"] as const;
+  const keys = ["bold", "italic", "underline", "strike", "code", "link", "color", "fontSize"] as const;
   return keys.every((key) => left[key] === right[key]);
 }
 
