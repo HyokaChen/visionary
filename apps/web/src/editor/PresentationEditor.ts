@@ -51,6 +51,7 @@ import {
   type Point,
   type ViewportRect,
 } from "./presentation/viewport.js";
+import { textDeltaKey } from "./presentation/textDeltaKey.js";
 
 export type PresentationTool =
   | { kind: "select" }
@@ -1458,7 +1459,7 @@ export class PresentationEditor implements TextInputHost {
     const geometry = `${block.transform.width}\u0000${block.transform.height}`;
     switch (block.type) {
       case "text":
-        return `text\u0000${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.props.verticalAlign}\u0000${block.props.bulletLevel}\u0000${block.style.fill ?? ""}\u0000${geometry}\u0000${JSON.stringify(block.text)}`;
+        return `text\u0000${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.props.verticalAlign}\u0000${block.props.bulletLevel}\u0000${block.style.fill ?? ""}\u0000${geometry}\u0000${textDeltaKey(block.text)}`;
       case "shape":
         return `shape\u0000${block.props.shapeKind}\u0000${block.style.fill ?? ""}\u0000${block.style.stroke ?? ""}\u0000${block.style.strokeWidth ?? 0}\u0000${block.style.opacity}\u0000${geometry}`;
       case "image":
@@ -1556,7 +1557,7 @@ export class PresentationEditor implements TextInputHost {
         maxWidth,
       );
       if (block.style.fill) style.textColor = block.style.fill;
-      const key = `${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.style.fill ?? ""}\u0000${maxWidth}\u0000${JSON.stringify(block.text)}`;
+      const key = `${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.style.fill ?? ""}\u0000${maxWidth}\u0000${textDeltaKey(block.text)}`;
       const cached = this.textLayoutCache.get(block.id);
       const layout = layoutRichTextIncremental(
         block.text,
