@@ -224,7 +224,6 @@ export class PresentationEditor implements TextInputHost {
   private selectionBar: PresentationSelectionBar | null = null;
   private previews = new Map<string, Transform>();
   private hoveredId: string | null = null;
-  private flat: FlatCanvas[] = [];
   private readonly flatById = new Map<string, FlatCanvas>();
   private readonly sceneIndex = new CanvasSceneIndex();
   private blockLayouts = new Map<string, RichTextLayout>();
@@ -1375,7 +1374,6 @@ export class PresentationEditor implements TextInputHost {
     if (geometryDirty) {
       this.renderedGeometryRevision = this.geometryRevision;
       this.renderedFlatSlideId = slide?.id ?? "";
-      this.flat = [];
       this.flatById.clear();
       this.sceneIndex.clear();
     }
@@ -1844,6 +1842,9 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private buildFlat(slide: Page): void {
+    // `z` is just the depth-first paint order; a counter replaces the old
+    // `flat` array, which existed only to hand out `flat.length`.
+    let z = 0;
     const walk = (blocks: CanvasBlock[], parentWorld: Matrix2D, parentId: string | null, topLevelId: string, depth: number) => {
       for (const block of blocks) {
         const transform = this.transformOf(block);
@@ -1857,12 +1858,12 @@ export class PresentationEditor implements TextInputHost {
           parentId,
           topLevelId: top,
           depth,
-          z: this.flat.length,
+          z,
           world,
           width: naturalWidth,
           height: naturalHeight,
         };
-        this.flat.push(entry);
+        z += 1;
         this.flatById.set(block.id, entry);
         const bounds = transformedAabb(world, naturalWidth, naturalHeight);
         this.sceneIndex.insert({

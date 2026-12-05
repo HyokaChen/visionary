@@ -396,6 +396,9 @@ export class DatabaseEditor implements TextInputHost {
     width: number;
     height: number;
   }[] = [];
+  // Hit-test slots are rewritten in place and truncated after the frame, so a
+  // redraw allocates no per-cell descriptor objects.
+  private renderedCellsCount = 0;
   private formCells: Record<string, CellValue> = {};
   private activeFormField: string | null = null;
   private formAnchor = 0;
@@ -2064,6 +2067,29 @@ export class DatabaseEditor implements TextInputHost {
     ].join("\u001f");
   }
 
+  private pushRenderedCell(
+    rowId: string,
+    fieldId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+  ): void {
+    const index = this.renderedCellsCount;
+    const cell = this.renderedCells[index];
+    if (cell) {
+      cell.rowId = rowId;
+      cell.fieldId = fieldId;
+      cell.x = x;
+      cell.y = y;
+      cell.width = width;
+      cell.height = height;
+    } else {
+      this.renderedCells.push({ rowId, fieldId, x, y, width, height });
+    }
+    this.renderedCellsCount += 1;
+  }
+
   private render(): void {
     const view = this.activeView();
     // The six non-grid views paint hundreds of Text/Graphics objects. When
@@ -2096,7 +2122,7 @@ export class DatabaseEditor implements TextInputHost {
     // not need a fresh allocation each time.
     this.renderedRows.length = 0;
     this.renderedGroups.length = 0;
-    this.renderedCells.length = 0;
+    this.renderedCellsCount = 0;
     this.renderedRecordHandles.length = 0;
     this.renderedRowHeaders.length = 0;
     this.background.clear();
@@ -2164,6 +2190,7 @@ export class DatabaseEditor implements TextInputHost {
       else if (view.type === "search") this.renderSearch(view);
       else this.renderCalendar(view);
     }
+    this.renderedCells.length = this.renderedCellsCount;
     this.releaseCellPools();
     this.renderOverlay();
     this.stage.render();
@@ -2446,15 +2473,7 @@ export class DatabaseEditor implements TextInputHost {
       columns.forEach((column) => {
         const { field, x, width: columnWidth } = column;
         const value = row.row.cells[field.id] ?? null;
-        const cellRect = {
-          rowId: row.row.id,
-          fieldId: field.id,
-          x,
-          y,
-          width: columnWidth,
-          height: this.rowHeight,
-        };
-        this.renderedCells.push(cellRect);
+        this.pushRenderedCell(row.row.id, field.id, x, y, columnWidth, this.rowHeight);
         const columnColor = columnColors[field.id];
         if (columnColor) {
           this.takeCellRule()
@@ -2770,7 +2789,7 @@ export class DatabaseEditor implements TextInputHost {
         meta.y = y + 210;
         this.content.addChild(meta);
       }
-      this.renderedCells.push({ rowId: projected.row.id, fieldId: "", x, y, width: cardWidth, height: cardHeight });
+      this.pushRenderedCell(projected.row.id, "", x, y, cardWidth, cardHeight);
     });
     if (rows.length === 0) this.drawEmpty("No cards yet", this.layout.panelX + 24, top);
   }
@@ -2869,14 +2888,7 @@ export class DatabaseEditor implements TextInputHost {
       valueText.x = position.x + 14;
       valueText.y = y + 38;
       this.content.addChild(valueText);
-      this.renderedCells.push({
-        rowId: "",
-        fieldId: field.id,
-        x: position.x,
-        y: y + 20,
-        width,
-        height: 52,
-      });
+      this.pushRenderedCell("", field.id, position.x, y + 20, width, 52);
     }
     const lastFieldY = positions.reduce((max, position) => Math.max(max, position.y), top);
     const buttonY = Math.min(lastFieldY + fieldHeight + 4, this.layout.panelY + this.layout.panelHeight - 58);
@@ -2995,14 +3007,14 @@ export class DatabaseEditor implements TextInputHost {
           noteText.y = cardY + 44;
           this.content.addChild(noteText);
         }
-        this.renderedCells.push({
-          rowId: projected.row.id,
-          fieldId: IMPORTANT,
-          x: x + 10,
-          y: cardY,
-          width: columnWidth - 20,
-          height: 112,
-        });
+        this.pushRenderedCell(
+          projected.row.id,
+          IMPORTANT,
+          x + 10,
+          cardY,
+          columnWidth - 20,
+          112,
+        );
         cardY += 122;
       });
     });
@@ -3095,14 +3107,14 @@ export class DatabaseEditor implements TextInputHost {
             .fill({ color: 0x4a6d47 }),
         );
       }
-      this.renderedCells.push({
-        rowId: bar.row.id,
-        fieldId: byId.has(bar.row.id) ? "gantt" : "",
-        x: barX,
-        y: barY,
-        width: barWidth,
-        height: 22,
-      });
+      this.pushRenderedCell(
+        bar.row.id,
+        byId.has(bar.row.id) ? "gantt" : "",
+        barX,
+        barY,
+        barWidth,
+        22,
+      );
     });
     gantt.unscheduled.forEach((projected, index) => {
       const rowY = top + 30 + (gantt.bars.length + index) * rowHeight;
@@ -3215,14 +3227,14 @@ export class DatabaseEditor implements TextInputHost {
       open.x = this.layout.panelX + this.layout.panelWidth - 56;
       open.y = y + 18;
       this.content.addChild(open);
-      this.renderedCells.push({
-        rowId: projected.row.id,
-        fieldId: "",
-        x: this.layout.panelX + 24,
+      this.pushRenderedCell(
+        projected.row.id,
+        "",
+        this.layout.panelX + 24,
         y,
-        width: this.layout.panelWidth - 48,
-        height: 88,
-      });
+        this.layout.panelWidth - 48,
+        88,
+      );
     });
   }
 
@@ -3302,14 +3314,7 @@ export class DatabaseEditor implements TextInputHost {
         text.x = x + 9;
         text.y = eventY + 3;
         this.content.addChild(text);
-        this.renderedCells.push({
-          rowId: projected.row.id,
-          fieldId: dateField.id,
-          x: x + 5,
-          y: eventY,
-          width: cellWidth - 10,
-          height: 17,
-        });
+        this.pushRenderedCell(projected.row.id, dateField.id, x + 5, eventY, cellWidth - 10, 17);
       });
       if (day.rows.length > 3) {
         const more = createText({
@@ -3320,14 +3325,7 @@ export class DatabaseEditor implements TextInputHost {
         more.y = y + 24 + 3 * 20;
         this.content.addChild(more);
       }
-      this.renderedCells.push({
-        rowId: "",
-        fieldId: `date:${day.date}`,
-        x,
-        y,
-        width: cellWidth,
-        height: cellHeight,
-      });
+      this.pushRenderedCell("", `date:${day.date}`, x, y, cellWidth, cellHeight);
     });
   }
 
