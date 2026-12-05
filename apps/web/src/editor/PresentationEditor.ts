@@ -1202,8 +1202,11 @@ export class PresentationEditor implements TextInputHost {
     this.activeText = { blockId, anchor: offset, focus: offset };
     this.editing = true;
     this.caretVisible = true;
-    this.focusTextInput();
+    // Render first: focusTextInput() needs this block's caret geometry, which
+    // only exists once render() has built flat/layout for it. Focusing before
+    // the refresh silently bailed for freshly inserted blocks.
     this.refresh();
+    this.focusTextInput();
   }
 
   private handleLoroBatch(batch: LoroEventBatch): void {
@@ -1266,7 +1269,10 @@ export class PresentationEditor implements TextInputHost {
     if (!this.activeSlideId || !this.slides.some((slide) => slide.id === this.activeSlideId)) {
       this.activeSlideId = this.slides[0]?.id ?? null;
     }
-    if (this.activeText && !this.selectedBlock()) {
+    // Validate against the freshly materialized slide, not the derived index:
+    // flatById is only rebuilt inside render(), so a block inserted this frame
+    // would otherwise look missing and cancel the edit we just started.
+    if (this.activeText && !this.flatBlockExistsBeforeRender(this.activeText.blockId)) {
       this.activeText = null;
       this.editing = false;
     }
@@ -1500,6 +1506,14 @@ export class PresentationEditor implements TextInputHost {
       return { container: cached, rebuilt: false };
     }
     const container = new Container();
+    if (cached) {
+      // The block's content changed: replace its view instead of leaving the
+      // stale container in the display list (it would keep rendering, e.g. an
+      // empty-state placeholder under real text, and leak one view per edit).
+      this.blockViewIds.delete(cached);
+      cached.removeFromParent();
+      cached.destroy({ children: true });
+    }
     this.blockViews.set(block.id, container);
     this.blockViewIds.set(container, block.id);
     this.blockSignatures.set(block.id, signature);
@@ -1528,6 +1542,13 @@ export class PresentationEditor implements TextInputHost {
       return;
     }
     if (rebuilt) this.buildBlockContent(container, block);
+    else if (block.type === "text") {
+      // blockLayouts is cleared every render, so a reused view must re-register
+      // its layout: hit testing, caret and selection all read this map, and an
+      // idle frame would otherwise report "no text geometry" for every block.
+      const cached = this.textLayoutCache.get(block.id);
+      if (cached) this.blockLayouts.set(block.id, cached.layout);
+    }
   }
 
   /** Drops cached children that no longer belong to `parent`. */
@@ -1570,13 +1591,7 @@ export class PresentationEditor implements TextInputHost {
         this.textLayoutCache.set(block.id, { key, layout });
       }
       this.blockLayouts.set(block.id, layout);
-      const contentHeight = Math.max(1, block.transform.height - TEXT_PADDING_Y * 2);
-      const offsetY =
-        block.props.verticalAlign === "middle"
-          ? Math.max(0, (contentHeight - layout.height) / 2)
-          : block.props.verticalAlign === "bottom"
-            ? Math.max(0, contentHeight - layout.height)
-            : 0;
+      const offsetY = this.textOffsetY(block, layout.height);
       const display = createRichTextDisplay(layout, {
         resolution: this.stage.app.renderer.resolution,
       });
@@ -2099,6 +2114,14 @@ export class PresentationEditor implements TextInputHost {
     };
   }
 
+  /** Vertical inset of the text content inside a text block, shared by draw, hit test, caret and selection. */
+  private textOffsetY(block: CanvasTextBlock, layoutHeight: number): number {
+    const contentHeight = Math.max(1, block.transform.height - TEXT_PADDING_Y * 2);
+    if (block.props.verticalAlign === "middle") return Math.max(0, (contentHeight - layoutHeight) / 2);
+    if (block.props.verticalAlign === "bottom") return Math.max(0, contentHeight - layoutHeight);
+    return 0;
+  }
+
   private renderEditingOverlay(): void {
     if (!this.activeText) return;
     const entry = this.flatById.get(this.activeText.blockId);
@@ -2108,11 +2131,7 @@ export class PresentationEditor implements TextInputHost {
     const start = Math.min(this.activeText.anchor, this.activeText.focus);
     const end = Math.max(this.activeText.anchor, this.activeText.focus);
     const block = entry.block;
-    const contentTop = TEXT_PADDING_Y + (block.props.verticalAlign === "middle"
-      ? Math.max(0, (block.transform.height - TEXT_PADDING_Y * 2 - layout.height) / 2)
-      : block.props.verticalAlign === "bottom"
-        ? Math.max(0, block.transform.height - TEXT_PADDING_Y * 2 - layout.height)
-        : 0);
+    const contentTop = TEXT_PADDING_Y + this.textOffsetY(block, layout.height);
     if (start !== end) {
       for (const rect of layout.selectionRects(start, end)) {
         const from = this.slideToScreen(
@@ -2370,6 +2389,14 @@ export class PresentationEditor implements TextInputHost {
             kind: "shape",
             shapeKind: key === "r" ? "rect" : key === "o" ? "ellipse" : "line",
           });
+          return;
+        }
+      }
+      if (event.key === "Enter" && !isMod && !event.shiftKey && this.selectedIds.length === 1) {
+        const selected = this.selectedBlock();
+        if (selected?.type === "text") {
+          event.preventDefault();
+          this.beginTextEditing(selected.id, this.textLength(selected));
           return;
         }
       }
@@ -2936,12 +2963,12 @@ export class PresentationEditor implements TextInputHost {
 
   private textOffsetAt(entry: FlatCanvas, screen: { x: number; y: number }): number {
     const layout = this.blockLayouts.get(entry.block.id);
-    if (!layout) return 0;
+    if (!layout || entry.block.type !== "text") return 0;
     const point = this.screenToSlide(screen);
     const local = applyMatrix(invert(entry.world), point);
     return layout.hitTest({
       x: local.x - TEXT_PADDING_X,
-      y: local.y - TEXT_PADDING_Y,
+      y: local.y - TEXT_PADDING_Y - this.textOffsetY(entry.block, layout.height),
     });
   }
 
@@ -2956,20 +2983,25 @@ export class PresentationEditor implements TextInputHost {
     if (!this.activeText) return;
     const entry = this.flatById.get(this.activeText.blockId);
     const layout = entry ? this.blockLayouts.get(entry.block.id) : null;
-    if (!entry || !layout) return;
-    const caret = layout.caretRect(this.activeText.focus);
-    const point = this.slideToScreen(
-      applyMatrix(entry.world, {
-        x: TEXT_PADDING_X + caret.x,
-        y: TEXT_PADDING_Y + caret.y,
-      }),
-    );
+    const caret = entry && layout ? layout.caretRect(this.activeText.focus) : null;
+    const point =
+      entry && entry.block.type === "text" && caret && layout
+        ? this.slideToScreen(
+            applyMatrix(entry.world, {
+              x: TEXT_PADDING_X + caret.x,
+              y: TEXT_PADDING_Y + this.textOffsetY(entry.block, layout.height) + caret.y,
+            }),
+          )
+        : { x: this.stage.width / 2, y: this.stage.height / 2 };
     const canvasRect = this.stage.app.canvas.getBoundingClientRect();
+    // Always focus, even when this frame has no geometry for the block yet:
+    // bailing here silently dropped every keystroke after inserting a text box.
+    // The next refresh re-positions the caret once the layout exists.
     this.input.focus(
       {
         x: canvasRect.left + point.x,
         y: canvasRect.top + point.y,
-        height: caret.height * this.scale * (entry.block.transform.width / Math.max(1, entry.block.transform.width)),
+        height: caret ? Math.max(16, caret.height * this.scale) : 20,
       },
       { start: this.activeText.anchor, end: this.activeText.focus },
     );
