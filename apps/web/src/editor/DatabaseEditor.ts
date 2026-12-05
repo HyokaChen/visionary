@@ -328,6 +328,10 @@ export class DatabaseEditor implements TextInputHost {
   private quickQueries = new Map<string, string>();
   private projectionCache: ProjectedRow[] | null = null;
   private gridItemsRevision = 0;
+  // Bumped on every snapshot change (not just view-affecting ones), because
+  // the non-grid views paint every visible field's cell value.
+  private dataRevision = 0;
+  private viewSignature = "";
   // Caches the whole flattened grid item list, not just its height: rebuilding
   // it per scroll frame allocates one object per row (10k rows = 10k/frame).
   private gridItemsCache: {
@@ -1760,6 +1764,9 @@ export class DatabaseEditor implements TextInputHost {
       if (this.cellFieldIds(event).some((fieldId) => this.fieldAffectsView(fieldId))) affectsView = true;
     }
     if (cellOnly) {
+      // Any cell edit changes what the non-grid views paint, even when the
+      // field is not part of the current grid projection.
+      this.dataRevision += 1;
       if (affectsView) {
         this.projectionCache = null;
         this.gridItemsRevision += 1;
@@ -1907,6 +1914,7 @@ export class DatabaseEditor implements TextInputHost {
     }
     this.reconcileDrafts(props.views, props.fields);
     this.projectionCache = null;
+    this.dataRevision += 1;
     this.gridItemsRevision += 1;
     this.gridItemsCache = null;
 
@@ -1995,7 +2003,54 @@ export class DatabaseEditor implements TextInputHost {
     };
   }
 
+  /**
+   * Everything the six non-grid views read while painting. Grid has its own
+   * cell pooling; these views are rebuilt as a whole, so an unchanged
+   * signature means the previous frame is still pixel-identical.
+   */
+  private nonGridViewSignature(view: View): string {
+    const query =
+      this.quickQueries.get(view.id) ??
+      (view.type === "search" ? view.config.searchText : "");
+    return [
+      view.type,
+      view.id,
+      view.name,
+      JSON.stringify(view.config),
+      this.layout.panelX,
+      this.layout.panelY,
+      this.layout.panelWidth,
+      this.layout.panelHeight,
+      this.dataRevision,
+      this.selectedRowId ?? "",
+      this.month,
+      query,
+      this.activeFormField ?? "",
+      this.formError ?? "",
+      JSON.stringify(this.formCells),
+      this.textures.size,
+    ].join("\u001f");
+  }
+
   private render(): void {
+    const view = this.activeView();
+    // The six non-grid views paint hundreds of Text/Graphics objects. When
+    // nothing they read has changed, keep the previous frame (including the
+    // hit-test arrays) instead of destroying and rebuilding it.
+    if (view && view.type !== "grid") {
+      const signature = this.nonGridViewSignature(view);
+      if (signature === this.viewSignature) {
+        this.renderOverlay();
+        this.stage.render();
+        return;
+      }
+      this.viewSignature = signature;
+    } else {
+      // Any grid frame replaces the content, so a later non-grid frame must
+      // not be able to match an older signature.
+      this.viewSignature = "";
+    }
+
     // panelTitle and gridHeader are cached across frames; detach them so the
     // per-view redraw starts clean, but never destroy them here.
     this.content.removeChildren().forEach((child) => {
@@ -2015,7 +2070,6 @@ export class DatabaseEditor implements TextInputHost {
     this.background.clear();
     this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0xf8f9f5 });
     if (!this.snapshot) return;
-    const view = this.activeView();
     if (!view) return;
     const selected = this.snapshot;
     this.background
