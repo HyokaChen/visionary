@@ -29,6 +29,9 @@ public sealed class RoomParticipant
         CancellationToken cancellationToken
     ) => Connection.SendDocUpdateAsync(Crdt, RoomId, update, batchId, cancellationToken);
 
+    public ValueTask SendEncodedAsync(byte[] payload, CancellationToken cancellationToken) =>
+        Connection.SendEncodedAsync(payload, cancellationToken);
+
     public ValueTask SendAckAsync(
         ProtocolBatchId refId,
         UpdateStatusCode status,

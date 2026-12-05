@@ -535,6 +535,27 @@ public static class DocUpdateFragmentation
 {
     public const int FragmentPayloadBytes = 128 * 1024;
 
+    /// <summary>
+    /// Splits an update into protocol frames and encodes each one. Used for
+    /// fan-out, where the same encoded bytes go to every recipient.
+    /// </summary>
+    public static byte[][] EncodeFrames(
+        CrdtProtocolType crdt,
+        string roomId,
+        byte[] update,
+        ProtocolBatchId batchId
+    )
+    {
+        var messages = Split(crdt, roomId, update, batchId);
+        var payloads = new byte[messages.Count][];
+        for (var index = 0; index < payloads.Length; index += 1)
+        {
+            payloads[index] = LoroProtocolCodec.Encode(messages[index]);
+        }
+
+        return payloads;
+    }
+
     public static IReadOnlyList<ProtocolMessage> Split(
         CrdtProtocolType crdt,
         string roomId,

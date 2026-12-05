@@ -68,6 +68,14 @@ public sealed class ClientConnection : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Enqueues an already-encoded protocol frame. Used for fan-out, where one
+    /// encoding is shared by every recipient instead of being repeated per
+    /// connection. The payload must be treated as immutable once passed here.
+    /// </summary>
+    public ValueTask SendEncodedAsync(byte[] payload, CancellationToken cancellationToken) =>
+        _outbound.Writer.WriteAsync(OutboundFrame.FromBinary(payload), cancellationToken);
+
     public ValueTask SendTextAsync(string text, CancellationToken cancellationToken) =>
         _outbound.Writer.WriteAsync(OutboundFrame.FromText(text), cancellationToken);
 

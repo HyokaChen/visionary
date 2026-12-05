@@ -236,6 +236,10 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
         foreach (var update in updates)
         {
             var broadcastBatchId = ProtocolBatchId.Random();
+            // Ephemeral rooms carry presence frames; encode once per update and
+            // share the bytes with every recipient, keyed by CRDT namespace.
+            CrdtProtocolType? encodedCrdt = null;
+            byte[][] payloads = [];
             foreach (var recipient in recipients)
             {
                 if (!_participants.ContainsKey(recipient.Id))
@@ -243,9 +247,23 @@ public sealed class EphemeralRoom : ICollaborationRoom, IAsyncDisposable
                     continue;
                 }
 
+                if (encodedCrdt != recipient.Crdt)
+                {
+                    payloads = DocUpdateFragmentation.EncodeFrames(
+                        recipient.Crdt,
+                        RoomId,
+                        update,
+                        broadcastBatchId
+                    );
+                    encodedCrdt = recipient.Crdt;
+                }
+
                 try
                 {
-                    await recipient.SendDocUpdateAsync(update, broadcastBatchId, cancellationToken);
+                    foreach (var payload in payloads)
+                    {
+                        await recipient.SendEncodedAsync(payload, cancellationToken);
+                    }
                 }
                 catch (Exception exception)
                 {

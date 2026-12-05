@@ -384,10 +384,21 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
         var recipients = _participants
             .Values.Where(participant => participant.Id != sender.Id)
             .ToArray();
+        if (recipients.Length == 0)
+        {
+            return;
+        }
 
         foreach (var update in updates)
         {
             var broadcastBatchId = ProtocolBatchId.Random();
+            // Every recipient in a room receives byte-identical frames, so
+            // encode once per update instead of re-encoding inside each
+            // connection's send (that repeated the whole payload copy N times).
+            // The cache is kept per CRDT namespace because the magic prefix
+            // differs; a room normally holds a single namespace.
+            CrdtProtocolType? encodedCrdt = null;
+            byte[][] payloads = [];
             foreach (var recipient in recipients)
             {
                 if (!_participants.ContainsKey(recipient.Id))
@@ -395,9 +406,23 @@ public sealed class DocumentRoom : ICollaborationRoom, IAsyncDisposable
                     continue;
                 }
 
+                if (encodedCrdt != recipient.Crdt)
+                {
+                    payloads = DocUpdateFragmentation.EncodeFrames(
+                        recipient.Crdt,
+                        DocumentId,
+                        update,
+                        broadcastBatchId
+                    );
+                    encodedCrdt = recipient.Crdt;
+                }
+
                 try
                 {
-                    await recipient.SendDocUpdateAsync(update, broadcastBatchId, cancellationToken);
+                    foreach (var payload in payloads)
+                    {
+                        await recipient.SendEncodedAsync(payload, cancellationToken);
+                    }
                 }
                 catch (Exception exception)
                 {

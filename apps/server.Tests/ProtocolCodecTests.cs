@@ -267,6 +267,60 @@ public sealed class ProtocolCodecTests
         Assert.Single(docUpdate.Updates);
     }
 
+    [Fact]
+    public void EncodesFanOutFramesOnceAndReusesThemByteForByte()
+    {
+        // BroadcastAsync encodes one frame set per update and hands the same
+        // bytes to every recipient. That is only correct if encoding the same
+        // message twice is byte-identical, and if the frames still decode to
+        // the original update.
+        var update = new byte[300_000];
+        for (var index = 0; index < update.Length; index++)
+        {
+            update[index] = (byte)(index % 251);
+        }
+
+        var batchId = ProtocolBatchId.FromBytes([1, 2, 3, 4, 5, 6, 7, 8]);
+        var first = DocUpdateFragmentation.EncodeFrames(
+            CrdtProtocolType.Loro,
+            "doc1",
+            update,
+            batchId
+        );
+        var second = DocUpdateFragmentation.EncodeFrames(
+            CrdtProtocolType.Loro,
+            "doc1",
+            update,
+            batchId
+        );
+
+        Assert.Equal(4, first.Length);
+        for (var index = 0; index < first.Length; index += 1)
+        {
+            Assert.Equal(first[index], second[index]);
+        }
+
+        var header = Assert.IsType<DocUpdateFragmentHeaderMessage>(
+            LoroProtocolCodec.Decode(first[0])
+        );
+        Assert.Equal(batchId, header.BatchId);
+        Assert.Equal(3u, header.FragmentCount);
+
+        var reassembled = new byte[update.Length];
+        var offset = 0;
+        for (var index = 1; index < first.Length; index += 1)
+        {
+            var fragment = Assert.IsType<DocUpdateFragmentMessage>(
+                LoroProtocolCodec.Decode(first[index])
+            );
+            Assert.Equal(batchId, fragment.BatchId);
+            fragment.Fragment.Span.CopyTo(reassembled.AsSpan(offset));
+            offset += fragment.Fragment.Length;
+        }
+
+        Assert.Equal(update, reassembled);
+    }
+
     private static ProtocolMessage Decode(string hex) =>
         LoroProtocolCodec.Decode(Convert.FromHexString(hex));
 }
