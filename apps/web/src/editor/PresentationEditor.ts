@@ -182,6 +182,12 @@ export class PresentationEditor implements TextInputHost {
   private blockSignatures = new Map<string, string>();
   private blockViewIds = new Map<Container, string>();
   private activeRenderIds = new Set<string>();
+  // The flat/scene index is derived geometry. It only needs rebuilding when
+  // the slide's block tree or transforms change; previews are folded in
+  // incrementally by applyPreviewTransform.
+  private geometryRevision = 0;
+  private renderedGeometryRevision = -1;
+  private renderedFlatSlideId = "";
   // Rail cards only depend on each slide's simplified layout, so they are
   // cached by slide id and redrawn only when that layout changes.
   private railLabel: Text | null = null;
@@ -1252,6 +1258,9 @@ export class PresentationEditor implements TextInputHost {
 
   private refresh(): void {
     if (this.destroyed) return;
+    // A fresh snapshot replaces the block objects, so every derived geometry
+    // entry must be rebuilt.
+    this.geometryRevision += 1;
     this.snapshot = materializeSnapshot(this.doc, this.documentId, "presentation");
     this.slides = this.snapshot.blocks.filter((block): block is Page => block.type === "page");
     if (!this.activeSlideId || !this.slides.some((slide) => slide.id === this.activeSlideId)) {
@@ -1356,9 +1365,20 @@ export class PresentationEditor implements TextInputHost {
     slideContainer.scale.set(this.scale);
     slideContainer.visible = true;
     this.overlay.clear();
-    this.flat = [];
-    this.flatById.clear();
-    this.sceneIndex.clear();
+    // flat/flatById/sceneIndex are a derived geometry index. Rebuilding them
+    // costs a matrix multiply plus an RBush insert per block, so only do it
+    // when the scene geometry can actually have changed. Viewport, chrome,
+    // focus and asynchronous texture loads leave it untouched.
+    const geometryDirty =
+      this.renderedGeometryRevision !== this.geometryRevision ||
+      this.renderedFlatSlideId !== (slide?.id ?? "");
+    if (geometryDirty) {
+      this.renderedGeometryRevision = this.geometryRevision;
+      this.renderedFlatSlideId = slide?.id ?? "";
+      this.flat = [];
+      this.flatById.clear();
+      this.sceneIndex.clear();
+    }
     this.blockLayouts.clear();
     this.activeRenderIds = new Set<string>();
     if (!slide) {
@@ -1409,7 +1429,7 @@ export class PresentationEditor implements TextInputHost {
       this.drawBlock(slideContainer, block, null, slide.id, 0, undefined, index);
     });
 
-    this.buildFlat(slide);
+    if (geometryDirty) this.buildFlat(slide);
     this.recycleInactiveBlockViews();
     if (!this.presenting) this.renderSelection();
     this.renderEditingOverlay();
@@ -2397,6 +2417,10 @@ export class PresentationEditor implements TextInputHost {
       this.gesture = null;
       this.gestureMoved = false;
       this.previews.clear();
+      // Preview worlds were folded into the cached entries; dropping the
+      // previews means the index must be rebuilt from the committed
+      // transforms.
+      this.geometryRevision += 1;
       this.updateCursor();
       this.render();
       this.emitState();
