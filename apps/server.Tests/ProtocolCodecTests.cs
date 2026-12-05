@@ -138,6 +138,28 @@ public sealed class ProtocolCodecTests
     }
 
     [Fact]
+    public void RoundTripsNonAsciiRoomIdAndMessage()
+    {
+        // Guards the direct-to-buffer UTF-8 writer: a mismatch between
+        // GetByteCount and GetBytes only shows up on multi-byte text.
+        var roomId = "文档-协作-房间-αβγ";
+        var message = new RoomErrorMessage(
+            CrdtProtocolType.EphemeralStore,
+            roomId,
+            RoomErrorCode.Evicted,
+            "房间错误：无法加入"
+        );
+
+        var decoded = Assert.IsType<RoomErrorMessage>(
+            LoroProtocolCodec.Decode(LoroProtocolCodec.Encode(message))
+        );
+
+        Assert.Equal(roomId, decoded.RoomId);
+        Assert.Equal(RoomErrorCode.Evicted, decoded.Code);
+        Assert.Equal("房间错误：无法加入", decoded.Message);
+    }
+
+    [Fact]
     public void RoundTripsMaxUleb128()
     {
         var message = new DocUpdateFragmentHeaderMessage(

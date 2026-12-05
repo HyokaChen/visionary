@@ -27,15 +27,16 @@ public static class LoroProtocolCodec
 
     public static byte[] Encode(ProtocolMessage message)
     {
-        var roomIdBytes = Encoding.UTF8.GetBytes(message.RoomId);
-        if (roomIdBytes.Length > MaxRoomIdLength)
+        // Validate the room id without materializing its UTF-8 bytes; the
+        // writer encodes straight into its buffer below.
+        if (Encoding.UTF8.GetByteCount(message.RoomId) > MaxRoomIdLength)
         {
             throw new ProtocolException($"Room id exceeds {MaxRoomIdLength} bytes.");
         }
 
         var writer = new Writer();
         writer.WriteBytes(Magic(message.Crdt));
-        writer.WriteVarBytes(roomIdBytes);
+        writer.WriteVarString(message.RoomId);
         writer.WriteByte((byte)message.Type);
 
         switch (message)
@@ -122,20 +123,20 @@ public static class LoroProtocolCodec
 
         var reader = new Reader(data);
         var crdt = ReadCrdtType(ref reader);
-        var roomIdBytes = reader.ReadVarBytes();
+        var roomIdBytes = reader.ReadVarBytesSpan();
         if (roomIdBytes.Length > MaxRoomIdLength)
         {
             throw new ProtocolException($"Room id exceeds {MaxRoomIdLength} bytes.");
         }
 
+        // Decode straight from the slice: going through byte[] first would
+        // allocate a throwaway array on every inbound message.
         var roomId = Encoding.UTF8.GetString(roomIdBytes);
-        var typeByte = reader.ReadByte();
-        if (!Enum.IsDefined(typeof(ProtocolMessageType), typeByte))
+        var type = (ProtocolMessageType)reader.ReadByte();
+        if (!Enum.IsDefined(type))
         {
-            throw new ProtocolException($"Invalid message type: {typeByte}.");
+            throw new ProtocolException($"Invalid message type: {(byte)type}.");
         }
-
-        var type = (ProtocolMessageType)typeByte;
         switch (type)
         {
             case ProtocolMessageType.JoinRequest:
@@ -165,10 +166,11 @@ public static class LoroProtocolCodec
 
             case ProtocolMessageType.JoinError:
             {
-                var codeByte = reader.ReadByte();
-                var code = Enum.IsDefined(typeof(JoinErrorCode), codeByte)
-                    ? (JoinErrorCode)codeByte
-                    : JoinErrorCode.Unknown;
+                var code = (JoinErrorCode)reader.ReadByte();
+                if (!Enum.IsDefined(code))
+                {
+                    code = JoinErrorCode.Unknown;
+                }
                 var errorMessage = reader.ReadVarString();
                 ReadOnlyMemory<byte>? receiverVersion = null;
                 string? appCode = null;
@@ -239,10 +241,11 @@ public static class LoroProtocolCodec
 
             case ProtocolMessageType.RoomError:
             {
-                var codeByte = reader.ReadByte();
-                var code = Enum.IsDefined(typeof(RoomErrorCode), codeByte)
-                    ? (RoomErrorCode)codeByte
-                    : RoomErrorCode.Unknown;
+                var code = (RoomErrorCode)reader.ReadByte();
+                if (!Enum.IsDefined(code))
+                {
+                    code = RoomErrorCode.Unknown;
+                }
                 return new RoomErrorMessage(crdt, roomId, code, reader.ReadVarString());
             }
 
@@ -252,10 +255,11 @@ public static class LoroProtocolCodec
             case ProtocolMessageType.Ack:
             {
                 var refId = ReadBatchId(ref reader);
-                var statusByte = reader.ReadByte();
-                var status = Enum.IsDefined(typeof(UpdateStatusCode), statusByte)
-                    ? (UpdateStatusCode)statusByte
-                    : UpdateStatusCode.Unknown;
+                var status = (UpdateStatusCode)reader.ReadByte();
+                if (!Enum.IsDefined(status))
+                {
+                    status = UpdateStatusCode.Unknown;
+                }
                 EnsureFullyConsumed(ref reader, "Ack");
                 return new AckMessage(crdt, roomId, refId, status);
             }
@@ -338,13 +342,42 @@ public static class LoroProtocolCodec
 
     private static CrdtProtocolType ReadCrdtType(ref Reader reader)
     {
+        // Compare the wire magic directly: enumerating the enum per message
+        // either allocates or depends on runtime caching we do not control.
         var magic = reader.ReadBytes(4);
-        foreach (var crdt in Enum.GetValues<CrdtProtocolType>())
+        if (magic.SequenceEqual("%LOR"u8))
         {
-            if (magic.SequenceEqual(Magic(crdt)))
-            {
-                return crdt;
-            }
+            return CrdtProtocolType.Loro;
+        }
+
+        if (magic.SequenceEqual("%EPH"u8))
+        {
+            return CrdtProtocolType.EphemeralStore;
+        }
+
+        if (magic.SequenceEqual("%EPS"u8))
+        {
+            return CrdtProtocolType.EphemeralStorePersisted;
+        }
+
+        if (magic.SequenceEqual("%YJS"u8))
+        {
+            return CrdtProtocolType.Yjs;
+        }
+
+        if (magic.SequenceEqual("%YAW"u8))
+        {
+            return CrdtProtocolType.YjsAwareness;
+        }
+
+        if (magic.SequenceEqual("%ELO"u8))
+        {
+            return CrdtProtocolType.Elo;
+        }
+
+        if (magic.SequenceEqual("%FLO"u8))
+        {
+            return CrdtProtocolType.Flock;
         }
 
         throw new ProtocolException($"Invalid CRDT type: {Encoding.ASCII.GetString(magic)}.");
@@ -403,7 +436,13 @@ public static class LoroProtocolCodec
 
         public void WriteVarString(string value)
         {
-            WriteVarBytes(Encoding.UTF8.GetBytes(value));
+            // Encode straight into the buffer: Encoding.UTF8.GetBytes(string)
+            // would allocate a throwaway array for every message.
+            var byteCount = Encoding.UTF8.GetByteCount(value);
+            WriteUleb128((uint)byteCount);
+            EnsureCapacity(byteCount);
+            var written = Encoding.UTF8.GetBytes(value, _buffer.GetSpan(byteCount));
+            _buffer.Advance(written);
         }
 
         public byte[] ToArray() => _buffer.WrittenSpan.ToArray();
@@ -450,7 +489,7 @@ public static class LoroProtocolCodec
             return result;
         }
 
-        public byte[] ReadVarBytes()
+        public ReadOnlySpan<byte> ReadVarBytesSpan()
         {
             var length = ReadUleb128();
             if (length > int.MaxValue || length > (uint)Remaining)
@@ -458,10 +497,12 @@ public static class LoroProtocolCodec
                 throw new ProtocolException("Invalid varbytes length.");
             }
 
-            return ReadBytes((int)length).ToArray();
+            return ReadBytes((int)length);
         }
 
-        public string ReadVarString() => Encoding.UTF8.GetString(ReadVarBytes());
+        public byte[] ReadVarBytes() => ReadVarBytesSpan().ToArray();
+
+        public string ReadVarString() => Encoding.UTF8.GetString(ReadVarBytesSpan());
 
         public uint ReadUleb128()
         {
