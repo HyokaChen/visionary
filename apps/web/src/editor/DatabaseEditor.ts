@@ -325,6 +325,14 @@ export class DatabaseEditor implements TextInputHost {
   private unsubscribe: (() => void) | null = null;
   private cleanups: (() => void)[] = [];
   private drafts = new Map<string, ViewConfigDraft>();
+  // Caches the cloned effective view; invalidated whenever a draft is edited.
+  private viewCache: {
+    saved: View;
+    draft: ViewConfigDraft;
+    revision: number;
+    view: View;
+  } | null = null;
+  private draftRevision = 0;
   private quickQueries = new Map<string, string>();
   private projectionCache: ProjectedRow[] | null = null;
   private gridItemsRevision = 0;
@@ -741,15 +749,33 @@ export class DatabaseEditor implements TextInputHost {
     );
   }
 
+  /**
+   * The active view with any local draft config applied. Callers get a cloned
+   * config so they cannot mutate the shared draft, but the clone is cached per
+   * draft revision: cloning on every call meant several deep clones per frame
+   * (render, projection and quick-search all ask for the view). The returned
+   * view must still be treated as read-only.
+   */
   private activeView(): View | null {
     const saved = this.savedView();
     if (!saved) return null;
     const draft = this.drafts.get(saved.id);
     if (!draft) return saved;
-    return {
+    const cached = this.viewCache;
+    if (
+      cached &&
+      cached.saved === saved &&
+      cached.draft === draft &&
+      cached.revision === this.draftRevision
+    ) {
+      return cached.view;
+    }
+    const view = {
       ...saved,
       config: structuredClone(draft.draft) as unknown as View["config"],
     } as View;
+    this.viewCache = { saved, draft, revision: this.draftRevision, view };
+    return view;
   }
 
   beginDraft(): ViewConfigDraft | null {
@@ -767,6 +793,9 @@ export class DatabaseEditor implements TextInputHost {
     const draft = this.beginDraft();
     if (!draft) return;
     applyPatchToDraft(draft, patch);
+    // The draft is edited in place, so the cached effective view (and any
+    // signature derived from it) is stale from here on.
+    this.draftRevision += 1;
     this.projectionCache = null;
     this.refresh();
   }
@@ -856,6 +885,9 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   private reconcileDrafts(views: View[], fields: Field[]): void {
+    // reconcileViewDraft edits drafts in place, so anything derived from them
+    // (the cloned effective view, view signatures) must be rebuilt.
+    this.draftRevision += 1;
     for (const [viewId, draft] of this.drafts) {
       const latest = views.find((view) => view.id === viewId);
       if (!latest || latest.type !== draft.viewType) {
