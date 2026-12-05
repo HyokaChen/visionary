@@ -1,6 +1,13 @@
-import { Assets, Container, Graphics, Sprite, Text, Texture } from "pixi.js";
+import { Assets, Container, Graphics, Sprite, Text, Texture, type TextStyleFontWeight } from "pixi.js";
 import { createText } from "./pixiText.js";
-import { LoroDoc, UndoManager, type LoroEventBatch, type LoroMap } from "loro-crdt";
+import {
+  LoroDoc,
+  UndoManager,
+  type LoroEventBatch,
+  type LoroMap,
+  type LoroMovableList,
+  type LoroText,
+} from "loro-crdt";
 import type {
   Attachment,
   CellValue,
@@ -204,6 +211,7 @@ const GROUP_HEADER_HEIGHT = 36;
 const HEADER_HEIGHT = 40;
 const ROW_NUMBER_WIDTH = 48;
 const TABLE_TOP = 104;
+const TRUNCATE_CACHE_LIMIT = 4_000;
 
 function buildView(type: ViewType, fields: Field[]): View {
   const ids = fields.map((field) => field.id);
@@ -287,9 +295,22 @@ export class DatabaseEditor implements TextInputHost {
   private readonly input = new TextInputController();
   private readonly undoManager: UndoManager;
   private readonly measure = createCanvasMeasure();
+  private readonly truncateCache = new Map<string, string>();
   private readonly root = new Container();
   private readonly background = new Graphics();
   private readonly content = new Container();
+  // Grid rule rectangles and cell labels live in dedicated layers so Pixi
+  // batches all Graphics first, then all Text, instead of interleaving them
+  // and breaking the sprite/graphic batch on every row.
+  private readonly ruleLayer = new Container();
+  private readonly textLayer = new Container();
+  // The grid header is identical on every scroll frame; rebuild it only when
+  // the column set, order or widths change.
+  private gridHeader: Container | null = null;
+  private gridHeaderKey = "";
+  // Title + counter line is unchanged on scroll frames.
+  private panelTitle: Container | null = null;
+  private panelTitleKey = "";
   private readonly overlay = new Graphics();
   private snapshot: DatabaseBlock | null = null;
   private activeViewId: string | null = null;
@@ -298,6 +319,7 @@ export class DatabaseEditor implements TextInputHost {
   private activeCell: ActiveCell | null = null;
   private selectedRowId: string | null = null;
   private gridScrollY = 0;
+  private gridMaxScroll = 0;
   private sidePanelWidth = 0;
   private month = formatDate(new Date()).slice(0, 7);
   private unsubscribe: (() => void) | null = null;
@@ -305,6 +327,17 @@ export class DatabaseEditor implements TextInputHost {
   private drafts = new Map<string, ViewConfigDraft>();
   private quickQueries = new Map<string, string>();
   private projectionCache: ProjectedRow[] | null = null;
+  private gridItemsRevision = 0;
+  // Caches the whole flattened grid item list, not just its height: rebuilding
+  // it per scroll frame allocates one object per row (10k rows = 10k/frame).
+  private gridItemsCache: {
+    viewId: string;
+    revision: number;
+    rows: ProjectedRow[];
+    rowHeight: number;
+    items: GridDisplayItem[];
+    totalHeight: number;
+  } | null = null;
   private queryTimer: number | null = null;
   private lastProjectionCount = 0;
   private collapsedGroupsByView = new Map<string, Set<string>>();
@@ -336,6 +369,13 @@ export class DatabaseEditor implements TextInputHost {
   private fieldsById = new Map<string, Field>();
   private renderedRows: { row: Row; y: number; height: number }[] = [];
   private renderedGroups: { key: string; y: number; height: number }[] = [];
+  // Grid cells are re-drawn on every scroll/edit frame. Pooling one Text and
+  // one rule per visible cell turns destroy+recreate into property updates.
+  private cellTextPool: Text[] = [];
+  private cellTextStyleKeys: string[] = [];
+  private cellRulePool: Graphics[] = [];
+  private cellTextCursor = 0;
+  private cellRuleCursor = 0;
   private renderedCells: {
     rowId: string;
     fieldId: string;
@@ -394,7 +434,7 @@ export class DatabaseEditor implements TextInputHost {
     stage.app.canvas.setAttribute("aria-label", "Database canvas");
     this.input.attach(this);
     stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.content, this.overlay);
+    this.root.addChild(this.background, this.content, this.ruleLayer, this.textLayer, this.overlay);
     this.bindPointer();
     this.bindSelectionClipboard();
     this.unsubscribe = doc.subscribe((batch) => this.handleLoroBatch(batch));
@@ -638,6 +678,8 @@ export class DatabaseEditor implements TextInputHost {
     if (collapsed.has(key)) collapsed.delete(key);
     else collapsed.add(key);
     this.collapsedGroupsByView.set(view.id, collapsed);
+    this.gridItemsRevision += 1;
+    this.gridItemsCache = null;
     this.computeLayout();
     this.render();
     this.emitState();
@@ -1298,11 +1340,31 @@ export class DatabaseEditor implements TextInputHost {
 
   replaceRange(start: number, end: number, text: string): void {
     if (this.activeCell) {
-      const current = this.cellText(this.activeCell.rowId, this.activeCell.fieldId);
-      const next = `${current.slice(0, start)}${text}${current.slice(end)}`;
-      this.scheduleCellValue(next);
-      this.activeCell.anchor = start + text.length;
-      this.activeCell.focus = start + text.length;
+      const cell = this.activeCell;
+      const field = this.fieldsById.get(cell.fieldId);
+      if (
+        this.snapshot &&
+        (field?.type === "text" || field?.type === "url")
+      ) {
+        executeCommand(this.doc, {
+          kind: "replaceText",
+          target: {
+            kind: "cell",
+            databaseId: this.snapshot.props.id,
+            rowId: cell.rowId,
+            fieldId: cell.fieldId,
+          },
+          start,
+          end,
+          insert: text,
+        });
+      } else {
+        const current = this.cellText(cell.rowId, cell.fieldId);
+        const next = `${current.slice(0, start)}${text}${current.slice(end)}`;
+        this.scheduleCellValue(next);
+      }
+      cell.anchor = start + text.length;
+      cell.focus = start + text.length;
       this.renderOverlay();
       this.stage.render();
       this.focusCellInput();
@@ -1683,9 +1745,30 @@ export class DatabaseEditor implements TextInputHost {
     }
   }
 
-  private handleLoroBatch(_batch: LoroEventBatch): void {
+  private handleLoroBatch(batch: LoroEventBatch): void {
     if (!this.snapshot) {
       this.refresh();
+      return;
+    }
+    let cellOnly = batch.events.length > 0;
+    let affectsView = false;
+    for (const event of batch.events) {
+      if (!this.applyDatabaseCellChange(event)) {
+        cellOnly = false;
+        break;
+      }
+      if (this.cellFieldIds(event).some((fieldId) => this.fieldAffectsView(fieldId))) affectsView = true;
+    }
+    if (cellOnly) {
+      if (affectsView) {
+        this.projectionCache = null;
+        this.gridItemsRevision += 1;
+        this.gridItemsCache = null;
+      }
+      this.render();
+      this.emitState();
+      if (this.activeCell?.editing) this.focusCellInput();
+      if (this.activeFormField) this.focusFormInput();
       return;
     }
     this.syncDatabase();
@@ -1693,6 +1776,114 @@ export class DatabaseEditor implements TextInputHost {
     this.emitState();
     if (this.activeCell?.editing) this.focusCellInput();
     if (this.activeFormField) this.focusFormInput();
+  }
+
+  private applyTextCellChange(event: LoroEventBatch["events"][number]): boolean {
+    const path = event.path as (string | number)[];
+    if (
+      event.diff.type !== "text" ||
+      path.length !== 6 ||
+      path[0] !== "databases" ||
+      path[1] !== "main" ||
+      path[2] !== "rows" ||
+      typeof path[3] !== "number" ||
+      path[4] !== "cells" ||
+      typeof path[5] !== "string"
+    ) {
+      return false;
+    }
+    const snapshot = this.snapshot;
+    if (!snapshot) return false;
+    const index = path[3];
+    const fieldId = path[5];
+    const row = snapshot.props.rows[index];
+    const field = this.fieldsById.get(fieldId);
+    if (!row || !field || (field.type !== "text" && field.type !== "url")) {
+      return false;
+    }
+    const main = this.doc.getMap("databases").get("main") as LoroMap | undefined;
+    const rows = main?.get("rows") as LoroMovableList | undefined;
+    const rowMap = rows?.get(index) as LoroMap | undefined;
+    if (!rowMap || String(rowMap.get("id")) !== row.id) return false;
+    const cells = rowMap.get("cells") as LoroMap | undefined;
+    const text = cells?.get(fieldId) as LoroText | undefined;
+    if (!text) return false;
+    const value = text.toString();
+    row.cells[fieldId] = value.length > 0 ? value : null;
+    return true;
+  }
+
+  private applyDatabaseCellChange(event: LoroEventBatch["events"][number]): boolean {
+    if (this.applyTextCellChange(event)) return true;
+    const path = event.path as (string | number)[];
+    if (
+      event.diff.type !== "map" ||
+      path.length !== 5 ||
+      path[0] !== "databases" ||
+      path[1] !== "main" ||
+      path[2] !== "rows" ||
+      typeof path[3] !== "number" ||
+      path[4] !== "cells"
+    ) {
+      return false;
+    }
+    const snapshot = this.snapshot;
+    if (!snapshot) return false;
+    const row = snapshot.props.rows[path[3]];
+    if (!row) return false;
+    const main = this.doc.getMap("databases").get("main") as LoroMap | undefined;
+    const rows = main?.get("rows") as LoroMovableList | undefined;
+    const rowMap = rows?.get(path[3]) as LoroMap | undefined;
+    if (!rowMap || String(rowMap.get("id")) !== row.id) return false;
+    const updated = event.diff.updated as Record<string, unknown>;
+    for (const [fieldId, value] of Object.entries(updated)) {
+      if (value === undefined || value === null) delete row.cells[fieldId];
+      else row.cells[fieldId] = value as CellValue;
+    }
+    return true;
+  }
+
+  private cellFieldIds(event: LoroEventBatch["events"][number]): string[] {
+    const path = event.path as (string | number)[];
+    if (event.diff.type === "text" && path.length === 6 && typeof path[5] === "string") {
+      return [path[5]];
+    }
+    if (event.diff.type === "map" && path.length === 5) {
+      return Object.keys(event.diff.updated);
+    }
+    return [];
+  }
+
+  private fieldAffectsView(fieldId: string): boolean {
+    const view = this.activeView();
+    if (!view) return false;
+    if (view.type === "search") return true;
+    const ids = new Set<string>(view.config.visibleFieldIds ?? []);
+    if (view.type === "form") {
+      for (const id of view.config.formFieldIds ?? []) ids.add(id);
+      for (const id of view.config.requiredFieldIds ?? []) ids.add(id);
+    }
+    for (const sort of view.config.sorts ?? []) ids.add(sort.fieldId);
+    const addFilterFieldIds = (group: FilterGroup | undefined): void => {
+      if (!group) return;
+      for (const rule of group.rules ?? []) {
+        if ("fieldId" in rule) ids.add(rule.fieldId);
+        else addFilterFieldIds(rule);
+      }
+    };
+    addFilterFieldIds(view.config.filters);
+    if (view.type === "grid") {
+      for (const id of resolveGroupFieldIds(view)) ids.add(id);
+    }
+    if (view.type === "gallery" && view.config.coverFieldId) ids.add(view.config.coverFieldId);
+    if (view.type === "gantt") {
+      if (view.config.startFieldId) ids.add(view.config.startFieldId);
+      if (view.config.endFieldId) ids.add(view.config.endFieldId);
+      if (view.config.progressFieldId) ids.add(view.config.progressFieldId);
+    }
+    if (view.type === "kanban" && view.config.groupByFieldId) ids.add(view.config.groupByFieldId);
+    if (view.type === "calendar" && view.config.dateFieldId) ids.add(view.config.dateFieldId);
+    return ids.has(fieldId);
   }
 
   private syncDatabase(): void {
@@ -1716,6 +1907,8 @@ export class DatabaseEditor implements TextInputHost {
     }
     this.reconcileDrafts(props.views, props.fields);
     this.projectionCache = null;
+    this.gridItemsRevision += 1;
+    this.gridItemsCache = null;
 
     const rowExists = (id: string | null) =>
       Boolean(id && props.rows.some((row) => row.id === id));
@@ -1803,13 +1996,22 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   private render(): void {
-    this.content.removeChildren().forEach((child) => child.destroy({ children: true }));
+    // panelTitle and gridHeader are cached across frames; detach them so the
+    // per-view redraw starts clean, but never destroy them here.
+    this.content.removeChildren().forEach((child) => {
+      if (child !== this.panelTitle && child !== this.gridHeader) {
+        child.destroy({ children: true });
+      }
+    });
+    this.beginCellPools();
     this.overlay.clear();
-    this.renderedRows = [];
-    this.renderedGroups = [];
-    this.renderedCells = [];
-    this.renderedRecordHandles = [];
-    this.renderedRowHeaders = [];
+    // Clear in place: these hit-test arrays are rebuilt every frame and do
+    // not need a fresh allocation each time.
+    this.renderedRows.length = 0;
+    this.renderedGroups.length = 0;
+    this.renderedCells.length = 0;
+    this.renderedRecordHandles.length = 0;
+    this.renderedRowHeaders.length = 0;
     this.background.clear();
     this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0xf8f9f5 });
     if (!this.snapshot) return;
@@ -1827,34 +2029,56 @@ export class DatabaseEditor implements TextInputHost {
       .fill({ color: 0xfdfefb })
       .stroke({ color: 0xe1e6df, width: 1 });
 
-    const title = createText({
-      text: this.rootTitle(),
-      style: {
-        fontFamily: CELL_FONT,
-        fontSize: 30,
-        fontWeight: 400,
-        letterSpacing: -0.6,
-        fill: 0x0a1d08,
-      },
-    });
-    title.x = this.layout.panelX + 20;
-    title.y = this.layout.panelY + 12;
-    this.content.addChild(title);
-    const subtitle = createText({
-      text: `${selected.props.rows.length} ROWS / ${selected.props.fields.length} FIELDS / ${view.name.toUpperCase()}`,
-      style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.8 },
-    });
-    subtitle.x = this.layout.panelX + 20 + title.width + 16;
-    subtitle.y = this.layout.panelY + 30;
-    this.content.addChild(subtitle);
+    const titleLabel = this.rootTitle();
+    const subtitleLabel = `${selected.props.rows.length} ROWS / ${selected.props.fields.length} FIELDS / ${view.name.toUpperCase()}`;
+    const titleKey = `${titleLabel}\u0000${this.layout.panelX}\u0000${subtitleLabel}`;
+    if (!this.panelTitle || this.panelTitleKey !== titleKey) {
+      if (this.panelTitle) {
+        this.content.removeChild(this.panelTitle);
+        this.panelTitle.destroy({ children: true });
+      }
+      const wrapper = new Container();
+      const title = createText({
+        text: titleLabel,
+        style: {
+          fontFamily: CELL_FONT,
+          fontSize: 30,
+          fontWeight: 400,
+          letterSpacing: -0.6,
+          fill: 0x0a1d08,
+        },
+      });
+      title.x = this.layout.panelX + 20;
+      title.y = this.layout.panelY + 12;
+      wrapper.addChild(title);
+      const subtitle = createText({
+        text: subtitleLabel,
+        style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.8 },
+      });
+      subtitle.x = title.x + title.width + 16;
+      subtitle.y = this.layout.panelY + 30;
+      wrapper.addChild(subtitle);
+      this.panelTitle = wrapper;
+      this.panelTitleKey = titleKey;
+    }
+    if (this.panelTitle.parent !== this.content) this.content.addChild(this.panelTitle);
 
     if (view.type === "grid") this.renderGrid(view);
-    else if (view.type === "gallery") this.renderGallery(view);
-    else if (view.type === "form") this.renderForm(view);
-    else if (view.type === "kanban") this.renderKanban(view);
-    else if (view.type === "gantt") this.renderGantt(view);
-    else if (view.type === "search") this.renderSearch(view);
-    else this.renderCalendar(view);
+    else {
+      this.ruleLayer.visible = false;
+      this.textLayer.visible = false;
+      if (this.gridHeader) {
+        this.content.removeChild(this.gridHeader);
+        this.gridHeader.visible = false;
+      }
+      if (view.type === "gallery") this.renderGallery(view);
+      else if (view.type === "form") this.renderForm(view);
+      else if (view.type === "kanban") this.renderKanban(view);
+      else if (view.type === "gantt") this.renderGantt(view);
+      else if (view.type === "search") this.renderSearch(view);
+      else this.renderCalendar(view);
+    }
+    this.releaseCellPools();
     this.renderOverlay();
     this.stage.render();
   }
@@ -1881,8 +2105,35 @@ export class DatabaseEditor implements TextInputHost {
     return new Set(view.config.collapsedGroupIds ?? []);
   }
 
+  private gridDisplay(view: Extract<View, { type: "grid" }>): {
+    items: GridDisplayItem[];
+    totalHeight: number;
+  } {
+    const rows = this.projectionRows();
+    const cache = this.gridItemsCache;
+    if (
+      cache &&
+      cache.viewId === view.id &&
+      cache.revision === this.gridItemsRevision &&
+      cache.rows === rows &&
+      cache.rowHeight === this.rowHeight
+    ) {
+      return cache;
+    }
+    const { items, totalHeight } = this.gridDisplayItems(view, rows);
+    this.gridItemsCache = {
+      viewId: view.id,
+      revision: this.gridItemsRevision,
+      rows,
+      rowHeight: this.rowHeight,
+      items,
+      totalHeight,
+    };
+    return this.gridItemsCache;
+  }
+
   private gridContentHeight(view: Extract<View, { type: "grid" }>): number {
-    return this.gridDisplayItems(view, this.projectionRows()).totalHeight;
+    return this.gridDisplay(view).totalHeight;
   }
 
   private gridDisplayItems(
@@ -1976,100 +2227,115 @@ export class DatabaseEditor implements TextInputHost {
 
   private renderGrid(view: Extract<View, { type: "grid" }>): void {
     if (!this.snapshot) return;
+    this.ruleLayer.visible = true;
+    this.textLayer.visible = true;
+    if (this.gridHeader) this.gridHeader.visible = true;
     const fields = view.config.visibleFieldIds
       .map((id) => this.fieldsById.get(id))
       .filter((field): field is Field => Boolean(field));
-    const rows = this.projectionRows();
     const tableX = this.layout.panelX;
     const headerY = this.layout.panelY + 58;
     const width = this.layout.panelWidth;
     const columns = this.gridColumns(view, fields);
     const bodyHeight = this.layout.panelHeight - 58 - HEADER_HEIGHT - 10;
 
-    const header = new Graphics()
-      .rect(tableX, headerY, width - 24, HEADER_HEIGHT)
-      .fill({ color: 0xeff2e8 });
-    this.content.addChild(header);
-    const corner = createText({
-      text: "#",
-      style: { fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f },
-    });
-    corner.x = tableX + 16;
-    corner.y = headerY + 14;
-    this.content.addChild(corner);
-
-    columns.forEach((column) => {
-      const { field, x, width: columnWidth } = column;
-      this.content.addChild(
-        new Graphics().rect(x, headerY, 1, this.layout.panelHeight - 58).fill({ color: 0xe1e6df }),
-      );
-      const label = this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 34);
-      const text = createText({
-        text: label,
-        style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
-      });
-      text.x = x + 10;
-      text.y = headerY + 14;
-      this.content.addChild(text);
-      this.content.addChild(
+    const headerKey = columns
+      .map((column) => `${column.field.id}\u0000${column.x}\u0000${column.width}`)
+      .join("|");
+    if (!this.gridHeader || this.gridHeaderKey !== headerKey) {
+      if (this.gridHeader) {
+        this.content.removeChild(this.gridHeader);
+        this.gridHeader.destroy({ children: true });
+      }
+      const header = new Container();
+      header.addChild(
         new Graphics()
-          .moveTo(x + columnWidth - 18, headerY + 17)
-          .lineTo(x + columnWidth - 14, headerY + 21)
-          .lineTo(x + columnWidth - 10, headerY + 17)
-          .stroke({ color: 0xa5ac9f, width: 1.3, cap: "round" }),
+          .rect(tableX, headerY, width - 24, HEADER_HEIGHT)
+          .fill({ color: 0xeff2e8 }),
       );
-      const chip = createText({
-        text:
-          field.type === "singleSelect"
-            ? "SINGLE SELECT"
-            : field.type === "multiSelect"
-              ? "MULTI SELECT"
-              : field.type.toUpperCase(),
-        style: { fontFamily: MONO_FONT, fontSize: 8, fill: 0xa5ac9f, letterSpacing: 0.8 },
+      const corner = createText({
+        text: "#",
+        style: { fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f },
       });
-      chip.x = x + 10;
-      chip.y = headerY + 28;
-      this.content.addChild(chip);
-    });
+      corner.x = tableX + 16;
+      corner.y = headerY + 14;
+      header.addChild(corner);
+      columns.forEach((column) => {
+        const { field, x, width: columnWidth } = column;
+        header.addChild(
+          new Graphics().rect(x, headerY, 1, this.layout.panelHeight - 58).fill({ color: 0xe1e6df }),
+        );
+        const label = createText({
+          text: this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 34),
+          style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
+        });
+        label.x = x + 10;
+        label.y = headerY + 14;
+        header.addChild(label);
+        header.addChild(
+          new Graphics()
+            .moveTo(x + columnWidth - 18, headerY + 17)
+            .lineTo(x + columnWidth - 14, headerY + 21)
+            .lineTo(x + columnWidth - 10, headerY + 17)
+            .stroke({ color: 0xa5ac9f, width: 1.3, cap: "round" }),
+        );
+        const chip = createText({
+          text:
+            field.type === "singleSelect"
+              ? "SINGLE SELECT"
+              : field.type === "multiSelect"
+                ? "MULTI SELECT"
+                : field.type.toUpperCase(),
+          style: { fontFamily: MONO_FONT, fontSize: 8, fill: 0xa5ac9f, letterSpacing: 0.8 },
+        });
+        chip.x = x + 10;
+        chip.y = headerY + 28;
+        header.addChild(chip);
+      });
+      this.gridHeader = header;
+      this.gridHeaderKey = headerKey;
+    }
+    // Header children are drawn with absolute coordinates, so the wrapper
+    // stays at the origin; nothing to reposition on scroll.
+    if (this.gridHeader.parent !== this.content) this.content.addChild(this.gridHeader);
 
     const selection = this.gridSelectionRange();
     const selectedRowIds = new Set(selection?.rows.map((row) => row.id) ?? []);
     const selectedFieldIds = new Set(selection?.fields.map((field) => field.id) ?? []);
     const conditionalColors = view.config.conditionalColors ?? [];
+    // Split the rule list once per frame instead of re-filtering it for every
+    // visible cell (that was one array allocation per cell per frame).
+    const rowRules = conditionalColors.filter((rule) => rule.target === "row");
+    const cellRulesByField = new Map<string, typeof conditionalColors>();
+    for (const rule of conditionalColors) {
+      if (rule.target !== "cell") continue;
+      const bucket = cellRulesByField.get(rule.fieldId);
+      if (bucket) bucket.push(rule);
+      else cellRulesByField.set(rule.fieldId, [rule]);
+    }
     const columnColors = view.config.columnColors ?? {};
     const collapsedGroups = this.collapsedGroups(view);
-    const { items, totalHeight } = this.gridDisplayItems(view, rows);
-    this.gridScrollY = Math.max(
-      0,
-      Math.min(this.gridScrollY, Math.max(0, totalHeight - bodyHeight)),
-    );
+    const { items, totalHeight } = this.gridDisplay(view);
+    this.gridMaxScroll = Math.max(0, totalHeight - bodyHeight);
+    this.gridScrollY = Math.min(this.gridScrollY, this.gridMaxScroll);
 
     const drawRow = (row: ProjectedRow, rowIndex: number, y: number) => {
       this.renderedRows.push({ row: row.row, y, height: this.rowHeight });
-      const rowRule = matchingConditionalColor(
-        row.row,
-        conditionalColors.filter((rule) => rule.target === "row"),
-        this.fieldsById,
-      );
+      const rowRule = matchingConditionalColor(row.row, rowRules, this.fieldsById);
       const rowColor = rowRule ? parseInt(rowRule.color.slice(1), 16) : null;
       if (rowColor !== null) {
-        this.content.addChild(
-          new Graphics()
-            .rect(tableX, y, width - 24, this.rowHeight)
-            .fill({ color: rowColor, alpha: 0.16 }),
-        );
+        this.takeCellRule()
+          .rect(tableX, y, width - 24, this.rowHeight)
+          .fill({ color: rowColor, alpha: 0.16 });
       } else if (rowIndex % 2 === 1) {
-        this.content.addChild(
-          new Graphics().rect(tableX, y, width - 24, this.rowHeight).fill({ color: 0xf8f9f5 }),
-        );
+        this.takeCellRule()
+          .rect(tableX, y, width - 24, this.rowHeight)
+          .fill({ color: 0xf8f9f5 });
       }
-      const number = createText({
-        text: String(rowIndex + 1),
-        style: { fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f },
-      });
+      const number = this.takeCellText({ fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f });
+      number.text = String(rowIndex + 1);
       number.x = tableX + 10;
       number.y = y + 12;
-      this.content.addChild(number);
       this.renderedRowHeaders.push({
         rowId: row.row.id,
         x: tableX,
@@ -2086,13 +2352,11 @@ export class DatabaseEditor implements TextInputHost {
         width: 18,
         height: this.rowHeight,
       });
-      this.content.addChild(
-        new Graphics()
-          .moveTo(handleX, handleY - 4)
-          .lineTo(handleX + 4, handleY)
-          .lineTo(handleX, handleY + 4)
-          .stroke({ color: 0xa5ac9f, width: 1.2, cap: "round" }),
-      );
+      this.takeCellRule()
+        .moveTo(handleX, handleY - 4)
+        .lineTo(handleX + 4, handleY)
+        .lineTo(handleX, handleY + 4)
+        .stroke({ color: 0xa5ac9f, width: 1.2, cap: "round" });
       columns.forEach((column) => {
         const { field, x, width: columnWidth } = column;
         const value = row.row.cells[field.id] ?? null;
@@ -2107,51 +2371,40 @@ export class DatabaseEditor implements TextInputHost {
         this.renderedCells.push(cellRect);
         const columnColor = columnColors[field.id];
         if (columnColor) {
-          this.content.addChild(
-            new Graphics()
-              .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-              .fill({ color: parseInt(columnColor.slice(1), 16), alpha: 0.14 }),
-          );
+          this.takeCellRule()
+            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+            .fill({ color: parseInt(columnColor.slice(1), 16), alpha: 0.14 });
         }
-        const cellRule = matchingConditionalColor(
-          row.row,
-          conditionalColors.filter(
-            (rule) => rule.target === "cell" && rule.fieldId === field.id,
-          ),
-          this.fieldsById,
-        );
+        const cellRules = cellRulesByField.get(field.id);
+        const cellRule = cellRules
+          ? matchingConditionalColor(row.row, cellRules, this.fieldsById)
+          : undefined;
         if (cellRule) {
-          this.content.addChild(
-            new Graphics()
-              .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-              .fill({ color: parseInt(cellRule.color.slice(1), 16), alpha: 0.24 }),
-          );
+          this.takeCellRule()
+            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+            .fill({ color: parseInt(cellRule.color.slice(1), 16), alpha: 0.24 });
         }
         const isSelected = selectedRowIds.has(row.row.id) && selectedFieldIds.has(field.id);
         const isFocus =
           this.selectedCell?.rowId === row.row.id && this.selectedCell.fieldId === field.id;
         if (isSelected) {
-          this.content.addChild(
-            new Graphics()
-              .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-              .fill({ color: 0xc9d5c5, alpha: 0.5 }),
-          );
+          this.takeCellRule()
+            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+            .fill({ color: 0xc9d5c5, alpha: 0.5 });
         }
         if (isFocus) {
-          this.content.addChild(
-            new Graphics()
-              .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-              .stroke({ color: 0x2b6b5e, width: 1 }),
-          );
+          this.takeCellRule()
+            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+            .stroke({ color: 0x2b6b5e, width: 1 });
         }
         this.drawCellValue(field, value, x + 10, y + 10, columnWidth - 20);
-        this.content.addChild(
-          new Graphics().rect(x, y + this.rowHeight, columnWidth, 1).fill({ color: 0xe1e6df }),
-        );
+        this.takeCellRule()
+          .rect(x, y + this.rowHeight, columnWidth, 1)
+          .fill({ color: 0xe1e6df });
       });
-      this.content.addChild(
-        new Graphics().rect(tableX, y + this.rowHeight, width - 24, 1).fill({ color: 0xe1e6df }),
-      );
+      this.takeCellRule()
+        .rect(tableX, y + this.rowHeight, width - 24, 1)
+        .fill({ color: 0xe1e6df });
     };
 
     let firstItem = 0;
@@ -2218,65 +2471,115 @@ export class DatabaseEditor implements TextInputHost {
     this.drawScrollbar(bodyHeight, totalHeight, headerY + HEADER_HEIGHT, this.gridScrollY);
   }
 
+  private takeCellRule(): Graphics {
+    const cursor = this.cellRuleCursor;
+    let rule = this.cellRulePool[cursor];
+    if (!rule) {
+      rule = new Graphics();
+      this.cellRulePool.push(rule);
+    } else {
+      rule.clear();
+    }
+    this.cellRuleCursor = cursor + 1;
+    if (rule.parent !== this.ruleLayer) this.ruleLayer.addChild(rule);
+    rule.visible = true;
+    return rule;
+  }
+
+  private takeCellText(style: {
+    fontFamily: string;
+    fontSize: number;
+    fill: number;
+    fontWeight?: number;
+  }): Text {
+    const cursor = this.cellTextCursor;
+    let label = this.cellTextPool[cursor];
+    if (!label) {
+      label = new Text();
+      this.cellTextPool.push(label);
+      this.cellTextStyleKeys.push("");
+    }
+    this.cellTextCursor = cursor + 1;
+    if (label.parent !== this.textLayer) this.textLayer.addChild(label);
+    // Assigning a fresh style object marks the Text dirty and re-rasterizes
+    // it every frame. Only touch .style when the resolved style actually
+    // changed, so scrolling keeps the cached glyph texture.
+    const styleKey = `${style.fontFamily}\u0000${style.fontSize}\u0000${style.fill}\u0000${style.fontWeight ?? 400}`;
+    if (this.cellTextStyleKeys[cursor] !== styleKey) {
+      label.style = {
+        fontFamily: style.fontFamily,
+        fontSize: style.fontSize,
+        fill: style.fill,
+        fontWeight: String(style.fontWeight ?? 400) as TextStyleFontWeight,
+      };
+      this.cellTextStyleKeys[cursor] = styleKey;
+    }
+    label.visible = true;
+    return label;
+  }
+
+  private beginCellPools(): void {
+    this.cellRuleCursor = 0;
+    this.cellTextCursor = 0;
+  }
+
+  private releaseCellPools(): void {
+    for (let index = this.cellTextCursor; index < this.cellTextPool.length; index += 1) {
+      this.cellTextPool[index].visible = false;
+    }
+    for (let index = this.cellRuleCursor; index < this.cellRulePool.length; index += 1) {
+      this.cellRulePool[index].visible = false;
+    }
+    this.cellRuleCursor = 0;
+    this.cellTextCursor = 0;
+  }
+
   private drawCellValue(field: Field, value: CellValue | undefined, x: number, y: number, width: number): void {
     if (field.type === "checkbox") {
       const checked = value === true;
-      this.content.addChild(
-        new Graphics()
-          .roundRect(x, y + 1, 16, 16, 4)
-          .fill({ color: checked ? 0x2b6b5e : 0xfdfefb })
-          .stroke({ color: checked ? 0x2b6b5e : 0xa5ac9f, width: 1 }),
-      );
+      this.takeCellRule()
+        .roundRect(x, y + 1, 16, 16, 4)
+        .fill({ color: checked ? 0x2b6b5e : 0xfdfefb })
+        .stroke({ color: checked ? 0x2b6b5e : 0xa5ac9f, width: 1 });
       if (checked) {
-        this.content.addChild(
-          new Graphics()
-            .moveTo(x + 4, y + 9)
-            .lineTo(x + 7, y + 12)
-            .lineTo(x + 13, y + 5)
-            .stroke({ color: 0xfdfefb, width: 2 }),
-        );
+        this.takeCellRule()
+          .moveTo(x + 4, y + 9)
+          .lineTo(x + 7, y + 12)
+          .lineTo(x + 13, y + 5)
+          .stroke({ color: 0xfdfefb, width: 2 });
       }
       return;
     }
     if (field.type === "singleSelect") {
       const option = field.config.options.find((item) => item.id === value);
       if (option) {
-        this.content.addChild(
-          new Graphics().roundRect(x, y + 2, 7, 7, 3.5).fill({ color: parseInt(option.color.slice(1), 16) }),
-        );
-        const text = createText({
-          text: this.truncate(option.label, `${CELL_FONT}|400|13`, width - 12),
-          style: { fontFamily: CELL_FONT, fontSize: 13, fill: 0x2b390a },
-        });
-        text.x = x + 13;
-        text.y = y;
-        this.content.addChild(text);
+        this.takeCellRule()
+          .roundRect(x, y + 2, 7, 7, 3.5)
+          .fill({ color: parseInt(option.color.slice(1), 16) });
+        const label = this.takeCellText({ fontFamily: CELL_FONT, fontSize: 13, fill: 0x2b390a });
+        label.text = this.truncate(option.label, `${CELL_FONT}|400|13`, width - 12);
+        label.x = x + 13;
+        label.y = y;
         return;
       }
-      const placeholder = createText({
-        text: "—",
-        style: { fontFamily: CELL_FONT, fontSize: 13, fill: 0xa5ac9f },
-      });
+      const placeholder = this.takeCellText({ fontFamily: CELL_FONT, fontSize: 13, fill: 0xa5ac9f });
+      placeholder.text = "—";
       placeholder.x = x;
       placeholder.y = y;
-      this.content.addChild(placeholder);
       return;
     }
     const textValue =
       field.type === "number" && typeof value === "number"
         ? value.toFixed(field.config.precision)
         : cellText(field, value ?? null);
-    const text = createText({
-      text: this.truncate(textValue, `${CELL_FONT}|400|13`, width),
-      style: {
-        fontFamily: field.type === "number" ? MONO_FONT : CELL_FONT,
-        fontSize: 13,
-        fill: textValue ? 0x2b390a : 0xa5ac9f,
-      },
+    const cell = this.takeCellText({
+      fontFamily: field.type === "number" ? MONO_FONT : CELL_FONT,
+      fontSize: 13,
+      fill: textValue ? 0x2b390a : 0xa5ac9f,
     });
-    text.x = x;
-    text.y = y;
-    this.content.addChild(text);
+    cell.text = this.truncate(textValue, `${CELL_FONT}|400|13`, width);
+    cell.x = x;
+    cell.y = y;
   }
 
   private renderGallery(view: Extract<View, { type: "gallery" }>): void {
@@ -3079,10 +3382,11 @@ export class DatabaseEditor implements TextInputHost {
       event.preventDefault();
       const view = this.activeView();
       if (view?.type === "grid") {
-        const bodyHeight = this.layout.panelHeight - 58 - HEADER_HEIGHT - 10;
-        const max = Math.max(0, this.gridContentHeight(view) - bodyHeight);
-        this.gridScrollY = Math.max(0, Math.min(max, this.gridScrollY + event.deltaY));
-        this.refresh();
+        this.gridScrollY = Math.max(
+          0,
+          Math.min(this.gridMaxScroll, this.gridScrollY + event.deltaY),
+        );
+        this.render();
       } else if (view?.type === "form") {
         this.formScroll = Math.max(0, this.formScroll + event.deltaY);
       }
@@ -3713,7 +4017,24 @@ export class DatabaseEditor implements TextInputHost {
       align: "left",
       maxWidth,
     };
-    if (this.measure(text, style) <= maxWidth) return text;
+    const cacheKey = `${styleKey}\u0000${maxWidth}\u0000${text}`;
+    const cachedTruncate = this.truncateCache.get(cacheKey);
+    if (cachedTruncate !== undefined) return cachedTruncate;
+    let result: string;
+    if (this.measure(text, style) <= maxWidth) {
+      result = text;
+    } else {
+      result = this.binaryTruncate(text, style, maxWidth);
+    }
+    if (this.truncateCache.size >= TRUNCATE_CACHE_LIMIT) {
+      const oldest = this.truncateCache.keys().next();
+      if (!oldest.done) this.truncateCache.delete(oldest.value);
+    }
+    this.truncateCache.set(cacheKey, result);
+    return result;
+  }
+
+  private binaryTruncate(text: string, style: BlockTextStyle, maxWidth: number): string {
     let low = 0;
     let high = text.length;
     while (low < high) {

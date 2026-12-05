@@ -9,6 +9,7 @@ import type {
   ConditionalColorRule,
   DatabaseBlock,
   DatabaseData,
+  DeltaOp,
   DocumentKind,
   DocumentSnapshot,
   Field,
@@ -21,6 +22,7 @@ import type {
   SelectOption,
   SortSpec,
   TextFlowType,
+  TextMarks,
   View,
   ViewBaseConfig,
 } from "./schema.js";
@@ -106,6 +108,84 @@ export function deltaFromLoroText(text: LoroText) {
   return normalizeDeltaForText(
     text.toDelta() as { insert: string; attributes?: unknown }[],
   );
+}
+
+interface TextSegment {
+  text: string;
+  attributes?: TextMarks;
+}
+
+function splitTextSegment(segments: TextSegment[], position: number): number {
+  for (const [index, segment] of segments.entries()) {
+    if (position < segment.text.length) {
+      const right = { ...segment, text: segment.text.slice(position) };
+      segments[index] = { ...segment, text: segment.text.slice(0, position) };
+      segments.splice(index + 1, 0, right);
+      return index + 1;
+    }
+    position -= segment.text.length;
+  }
+  return segments.length;
+}
+
+function insertTextSegment(segments: TextSegment[], position: number, text: string): void {
+  const index = splitTextSegment(segments, position);
+  segments.splice(index, 0, { text });
+}
+
+function deleteTextSegments(segments: TextSegment[], position: number, length: number): void {
+  const start = splitTextSegment(segments, position);
+  const end = splitTextSegment(segments, position + length);
+  if (end > start) segments.splice(start, end - start);
+}
+
+function sameTextMarks(left: TextMarks | undefined, right: TextMarks | undefined): boolean {
+  if (!left || !right) return false;
+  const leftKeys = Object.keys(left);
+  if (leftKeys.length !== Object.keys(right).length) return false;
+  return leftKeys.every((key) => left[key as keyof TextMarks] === right[key as keyof TextMarks]);
+}
+
+/**
+ * Applies a Loro text-diff to an existing Delta in memory without reading the
+ * whole text container. Text-only diffs preserve the marks around the edit;
+ * diffs that carry attributes are rejected so callers can use the exact full
+ * snapshot instead of reconstructing partial marks.
+ */
+export function applyTextDeltaDiff(
+  delta: DeltaOp[],
+  diff: { retain?: number; insert?: string; delete?: number; attributes?: unknown }[],
+): DeltaOp[] | null {
+  if (diff.some((op) => op.attributes !== undefined)) return null;
+  const segments: TextSegment[] = delta
+    .filter((op) => op.insert.length > 0)
+    .map((op) => ({ text: op.insert, attributes: op.attributes as TextMarks | undefined }));
+  let position = 0;
+  for (const op of diff) {
+    if (op.retain !== undefined) {
+      position += op.retain;
+    } else if (op.insert !== undefined) {
+      insertTextSegment(segments, position, op.insert);
+      position += op.insert.length;
+    } else if (op.delete !== undefined) {
+      deleteTextSegments(segments, position, op.delete);
+      position += op.delete;
+    }
+  }
+  const merged: DeltaOp[] = [];
+  for (const segment of segments.filter((segment) => segment.text.length > 0)) {
+    const last = merged[merged.length - 1];
+    if (last && sameTextMarks(last.attributes, segment.attributes)) {
+      last.insert += segment.text;
+    } else {
+      merged.push(
+        segment.attributes
+          ? { insert: segment.text, attributes: segment.attributes }
+          : { insert: segment.text },
+      );
+    }
+  }
+  return merged;
 }
 
 export function applyLoroTextDelta(text: LoroText, delta: { insert: string; attributes?: unknown }[]) {
@@ -441,11 +521,10 @@ function readFieldMap(map: LoroMap): Field {
   return { id, name, type: "text", config: {} };
 }
 
-function readRowMap(map: LoroMap, fields: Field[]): Row {
+function readRowMap(map: LoroMap, fieldById: Map<string, Field>): Row {
   const cells = map.get("cells") as LoroMap | undefined;
   const result: Record<string, CellValue> = {};
   if (cells) {
-    const fieldById = new Map(fields.map((field) => [field.id, field]));
     for (const key of cells.keys()) {
       if (typeof key !== "string") continue;
       const value = cells.get(key);
@@ -591,8 +670,9 @@ export function readDatabaseMap(map: LoroMap | undefined, fallbackId = "main"): 
   const fields = (map.get("fields") as LoroMovableList).toArray().map((value) =>
     readFieldMap(value as LoroMap),
   );
+  const fieldById = new Map(fields.map((field) => [field.id, field]));
   const rows = (map.get("rows") as LoroMovableList).toArray().map((value) =>
-    readRowMap(value as LoroMap, fields),
+    readRowMap(value as LoroMap, fieldById),
   );
   const views = (map.get("views") as LoroMovableList).toArray().map((value) =>
     readViewMap(value as LoroMap),

@@ -437,6 +437,32 @@ describe("database commands", () => {
     ).toThrow(BlockCommandError);
   });
 
+  it("splices a text cell range without rewriting the whole cell", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("208");
+    initializeDocument(doc, "database", { createdAt: 1 });
+    executeCommand(doc, {
+      kind: "insertRow",
+      databaseId: "main",
+      row: { id: "r1", createdAt: 2, cells: { name: "Alpha" } },
+    });
+    const undo = new UndoManager(doc, {});
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "cell", databaseId: "main", rowId: "r1", fieldId: "name" },
+      start: 1,
+      end: 4,
+      insert: "l",
+    });
+    let database = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (database.type !== "database") throw new Error("expected database");
+    expect(database.props.rows[0].cells.name).toBe("Ala");
+    undo.undo();
+    database = materializeSnapshot(doc, documentId, "database").blocks[0];
+    if (database.type !== "database") throw new Error("expected database");
+    expect(database.props.rows[0].cells.name).toBe("Alpha");
+  });
+
   it("updates a rectangle of cells in one undoable commit", () => {
     const doc = new LoroDoc();
     doc.setPeerId("207");

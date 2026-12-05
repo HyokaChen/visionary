@@ -6,6 +6,7 @@ import {
   fixedMeasure,
   invert,
   layoutRichText,
+  layoutRichTextIncremental,
   localMatrix,
   multiply,
   transformedAabb,
@@ -33,6 +34,25 @@ describe("rich text layout", () => {
     expect(empty.lines).toHaveLength(1);
     expect(empty.lines[0].glyphs).toHaveLength(0);
     expect(empty.height).toBeCloseTo(16 * 1.4);
+  });
+
+  it("reuses unchanged layout prefixes for local text edits", () => {
+    const delta = [{ insert: "alpha beta gamma delta" }];
+    const previous = layoutRichText(delta, style, 60, measure);
+    const edited = [{ insert: "alpha betx gamma delta" }];
+    const incremental = layoutRichTextIncremental(edited, style, 60, measure, previous);
+    const full = layoutRichText(edited, style, 60, measure);
+    expect(incremental.lines).toEqual(full.lines);
+    expect(incremental.runs).toEqual(full.runs);
+    expect(incremental.height).toBe(full.height);
+    expect(layoutRichTextIncremental(edited, style, 60, measure, incremental)).toBe(incremental);
+  });
+
+  it("falls back to full layout when the style or width changes", () => {
+    const delta = [{ insert: "alpha beta gamma" }];
+    const previous = layoutRichText(delta, style, 60, measure);
+    const widerStyle = { ...style, maxWidth: 120 };
+    expect(layoutRichTextIncremental(delta, widerStyle, 60, measure, previous)).not.toBe(previous);
   });
 
   it("returns caret rectangles and hit-test offsets at grapheme boundaries", () => {
@@ -70,12 +90,72 @@ describe("flow layout AVL", () => {
     expect(index.getY("block-5001")).toBe(100_080);
     const visible = index.visibleRange(100_000, 100_100);
     expect(visible.some((entry) => entry.id === "block-5000")).toBe(true);
+    expect(index.entryAt(100_000)).toMatchObject({ id: "block-5000", y: 100_000, height: 80 });
+    expect(index.entryAt(100_079)).toMatchObject({ id: "block-5000", y: 100_000 });
+    expect(index.entryAt(100_080)).toMatchObject({ id: "block-5001", y: 100_080 });
+    const bottom = index.visibleRange(200_041, 200_060);
+    expect(bottom.map((entry) => entry.id)).toEqual(["block-9999"]);
+    expect(index.entryAt(200_041)?.id).toBe("block-9999");
     expect(visible.find((entry) => entry.id === "block-5000")?.height).toBe(80);
     index.remove("block-5000");
     expect(index.totalHeight).toBe(199_980);
     index.insert(0, { id: "new", height: 10 });
     expect(index.getY("new")).toBe(0);
     expect(index.getY("block-0")).toBe(10);
+  });
+});
+
+describe("flow layout visibleRangeInto", () => {
+  const entries = Array.from({ length: 200 }, (_, index) => ({
+    id: `b-${index}`,
+    height: index % 3 === 0 ? 40 : 20,
+  }));
+
+  it("matches visibleRange exactly and reuses the buffer", () => {
+    const index = new FlowLayoutIndex(entries);
+    const buffer: Parameters<FlowLayoutIndex["visibleRangeInto"]>[2] = [];
+    const cases: [number, number][] = [
+      [0, 200],
+      [500, 560],
+      [1_000, 1_080],
+      [4_000, 4_100],
+      [0, 0],
+    ];
+    for (const [startY, endY] of cases) {
+      const expected = index.visibleRange(startY, endY);
+      const actual = index.visibleRangeInto(startY, endY, buffer);
+      expect(actual).toBe(buffer);
+      expect(actual.map((entry) => entry.id)).toEqual(expected.map((entry) => entry.id));
+      expect(actual.map((entry) => entry.y)).toEqual(expected.map((entry) => entry.y));
+      expect(actual.map((entry) => entry.height)).toEqual(expected.map((entry) => entry.height));
+    }
+    // The buffer must shrink back down after a wide query instead of
+    // retaining stale entries beyond the current count.
+    const total = index.totalHeight;
+    const narrowed = index.visibleRangeInto(total - 10, total, buffer);
+    expect(narrowed.map((entry) => entry.id)).toEqual(["b-199"]);
+    expect(buffer.length).toBe(1);
+  });
+
+  it("keeps entry objects stable across calls", () => {
+    const index = new FlowLayoutIndex(entries);
+    const buffer: Parameters<FlowLayoutIndex["visibleRangeInto"]>[2] = [];
+    index.visibleRangeInto(0, 200, buffer);
+    const identity = buffer.map((entry) => entry);
+    index.visibleRangeInto(1_000, 1_080, buffer);
+    for (let slot = 0; slot < buffer.length; slot += 1) {
+      expect(buffer[slot]).toBe(identity[slot]);
+    }
+  });
+
+  it("reflects height updates in the reused buffer", () => {
+    const index = new FlowLayoutIndex(entries);
+    const buffer: Parameters<FlowLayoutIndex["visibleRangeInto"]>[2] = [];
+    index.updateHeight("b-3", 400);
+    index.visibleRangeInto(400, 600, buffer);
+    const moved = buffer.find((entry) => entry.id === "b-4");
+    // b-0(40) + b-1(20) + b-2(20) + b-3(400)
+    expect(moved?.y).toBe(480);
   });
 });
 

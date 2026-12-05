@@ -57,6 +57,9 @@ export interface RichTextLayout {
   runs: LayoutRun[];
   glyphs: LayoutGlyph[];
   height: number;
+  style: BlockTextStyle;
+  maxWidth: number;
+  revision: string;
   hitTest(point: Point): number;
   caretRect(offset: number): Rect;
   selectionRects(anchor: number, focus: number): Rect[];
@@ -166,6 +169,91 @@ function buildTokens(glyphs: GlyphSeed[]): TokenSeed[] {
   }
   flush();
   return tokens;
+}
+
+function textFromDelta(delta: DeltaLike[]): string {
+  return delta
+    .map((op) => op.insert.replace(/\r\n/g, "\n"))
+    .join("");
+}
+
+function revisionFromDelta(delta: DeltaLike[]): string {
+  return delta
+    .map((op) => `${op.insert}\u0000${JSON.stringify(op.attributes ?? null)}`)
+    .join("\u0001");
+}
+
+function sameLayoutStyle(left: BlockTextStyle, right: BlockTextStyle): boolean {
+  return (
+    left.fontFamily === right.fontFamily &&
+    left.fontSize === right.fontSize &&
+    left.fontWeight === right.fontWeight &&
+    left.lineHeight === right.lineHeight &&
+    left.textColor === right.textColor &&
+    left.codeFill === right.codeFill &&
+    left.linkColor === right.linkColor &&
+    left.align === right.align &&
+    left.maxWidth === right.maxWidth
+  );
+}
+
+function canSliceDeltaAtOffset(delta: DeltaLike[], offset: number): boolean {
+  if (offset <= 0 || offset >= textFromDelta(delta).length) return true;
+  let position = 0;
+  for (const op of delta) {
+    const start = position;
+    const end = position + op.insert.length;
+    if (offset > start && offset < end && op.attributes) return false;
+    position = end;
+  }
+  return true;
+}
+
+function sliceDeltaAtOffset(delta: DeltaLike[], offset: number): DeltaLike[] {
+  const result: DeltaLike[] = [];
+  let position = 0;
+  for (const op of delta) {
+    const start = position;
+    const end = position + op.insert.length;
+    if (end <= offset) {
+      position = end;
+      continue;
+    }
+    if (start >= offset) {
+      result.push(op);
+    } else {
+      result.push({ insert: op.insert.slice(offset - start), attributes: op.attributes });
+    }
+    position = end;
+  }
+  return result;
+}
+
+function buildRuns(lines: LayoutLine[]): LayoutRun[] {
+  const runs: LayoutRun[] = [];
+  for (const line of lines) {
+    let runStart: LayoutGlyph | null = null;
+    let runText = "";
+    for (const glyph of line.glyphs) {
+      if (runStart === null) {
+        runStart = glyph;
+        runText = glyph.text;
+        continue;
+      }
+      if (sameAttributes(runStart.attributes, glyph.attributes) && sameStyle(runStart.style, glyph.style)) {
+        runText += glyph.text;
+        continue;
+      }
+      runs.push(makeRun(runStart, glyph, line, runText));
+      runStart = glyph;
+      runText = glyph.text;
+    }
+    if (runStart) {
+      const last = line.glyphs[line.glyphs.length - 1];
+      runs.push(makeRun(runStart, last, line, runText));
+    }
+  }
+  return runs;
 }
 
 export function layoutRichText(
@@ -282,29 +370,7 @@ export function layoutRichText(
     };
   });
 
-  const runs: LayoutRun[] = [];
-  for (const line of lines) {
-    let runStart: LayoutGlyph | null = null;
-    let runText = "";
-    for (const glyph of line.glyphs) {
-      if (runStart === null) {
-        runStart = glyph;
-        runText = glyph.text;
-        continue;
-      }
-      if (sameAttributes(runStart.attributes, glyph.attributes) && sameStyle(runStart.style, glyph.style)) {
-        runText += glyph.text;
-        continue;
-      }
-      runs.push(makeRun(runStart, glyph, line, runText));
-      runStart = glyph;
-      runText = glyph.text;
-    }
-    if (runStart) {
-      const last = line.glyphs[line.glyphs.length - 1];
-      runs.push(makeRun(runStart, last, line, runText));
-    }
-  }
+  const runs = buildRuns(lines);
 
   const height = lines.length * lineHeight;
   return {
@@ -313,11 +379,86 @@ export function layoutRichText(
     runs,
     glyphs,
     height,
+    style,
+    maxWidth,
+    revision: revisionFromDelta(delta),
     hitTest(point) {
       return hitTest(lines, point);
     },
     caretRect(offset) {
       return caretRect(lines, text.length, offset, lineHeight, style.fontSize);
+    },
+    selectionRects(anchor, focus) {
+      return selectionRects(lines, anchor, focus, style.fontSize);
+    },
+  };
+}
+
+export function layoutRichTextIncremental(
+  delta: DeltaLike[],
+  style: BlockTextStyle,
+  maxWidth: number,
+  measure: (text: string, style: BlockTextStyle) => number,
+  previous?: RichTextLayout | null,
+): RichTextLayout {
+  const text = textFromDelta(delta);
+  if (!previous || previous.maxWidth !== maxWidth || !sameLayoutStyle(previous.style, style)) {
+    return layoutRichText(delta, style, maxWidth, measure);
+  }
+  if (text === previous.text) {
+    return previous.revision === revisionFromDelta(delta)
+      ? previous
+      : layoutRichText(delta, style, maxWidth, measure);
+  }
+
+  let common = 0;
+  const limit = Math.min(text.length, previous.text.length);
+  while (common < limit && text[common] === previous.text[common]) common += 1;
+  const previousLine = lineAtOffset(previous.lines, common);
+  const lineStart = previousLine.start;
+  if (!canSliceDeltaAtOffset(delta, lineStart)) {
+    return layoutRichText(delta, style, maxWidth, measure);
+  }
+
+  const suffix = layoutRichText(sliceDeltaAtOffset(delta, lineStart), style, maxWidth, measure);
+  const prefixLines = previous.lines.slice(0, previousLine.index);
+  const prefixHeight = prefixLines.reduce((total, line) => total + line.height, 0);
+  const lines: LayoutLine[] = [
+    ...prefixLines,
+    ...suffix.lines.map((line, offset) => ({
+      index: prefixLines.length + offset,
+      start: line.start + lineStart,
+      end: line.end + lineStart,
+      y: prefixHeight + line.y,
+      height: line.height,
+      width: line.width,
+      glyphs: line.glyphs.map((glyph) => ({
+        ...glyph,
+        start: glyph.start + lineStart,
+        end: glyph.end + lineStart,
+        lineIndex: prefixLines.length + offset,
+      })),
+    })),
+  ];
+  const glyphs = [
+    ...previous.glyphs.filter((glyph) => glyph.lineIndex < previousLine.index),
+    ...lines.slice(prefixLines.length).flatMap((line) => line.glyphs),
+  ];
+  const height = lines.length * style.fontSize * style.lineHeight;
+  return {
+    text,
+    lines,
+    runs: buildRuns(lines),
+    glyphs,
+    height,
+    style,
+    maxWidth,
+    revision: revisionFromDelta(delta),
+    hitTest(point) {
+      return hitTest(lines, point);
+    },
+    caretRect(offset) {
+      return caretRect(lines, text.length, offset, height / lines.length, style.fontSize);
     },
     selectionRects(anchor, focus) {
       return selectionRects(lines, anchor, focus, style.fontSize);

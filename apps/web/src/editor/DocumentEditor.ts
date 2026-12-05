@@ -12,6 +12,7 @@ import type {
 } from "@visionary/core";
 import {
   BlockCommandError,
+  applyTextDeltaDiff,
   defaultDatabaseData,
   deltaFromLoroText,
   executeCommand,
@@ -27,12 +28,14 @@ import {
   createCanvasMeasure,
   flowTextStyle,
   layoutRichText,
+  layoutRichTextIncremental,
   type BlockTextStyle,
   type LayoutLine,
+  type PlacedFlowEntry,
   type RichTextLayout,
   type TextInputHost,
 } from "@visionary/pixi-editor";
-import { createRichTextDisplay } from "./textRender.js";
+import { createRichTextDisplay, updateRichTextDisplay } from "./textRender.js";
 import { screenToLocal, type PixiStage } from "./pixi.js";
 import { normalizeLinkUrl } from "@/interaction/documentLink";
 import { COMMAND_PALETTE_EVENT } from "@/interaction/keyboard";
@@ -162,6 +165,8 @@ interface FlatBlock {
   textWidth: number;
   marginTop: number;
   listMarker: boolean;
+  characterCount: number;
+  wordCount: number;
 }
 
 type ActiveText =
@@ -229,6 +234,44 @@ function blockText(block: FlowBlock): string {
   return "text" in block ? textOf(block) : "";
 }
 
+function paintCodeBackground(
+  graphics: Graphics,
+  textX: number,
+  marginTop: number,
+  textWidth: number,
+  height: number,
+): void {
+  graphics
+    .clear()
+    .roundRect(textX - 12, marginTop - 12, textWidth + 24, height + 24, 8)
+    .fill({ color: 0xeff2e8 })
+    .stroke({ color: 0xe1e6df, width: 1 });
+}
+
+function paintQuoteLine(graphics: Graphics, textX: number, marginTop: number, height: number): void {
+  graphics
+    .clear()
+    .rect(textX - 12, marginTop, 3, height)
+    .fill({ color: 0xc5ccb6 });
+}
+
+function paintFooterLine(graphics: Graphics, textX: number, textWidth: number): void {
+  graphics
+    .clear()
+    .rect(textX, 8, textWidth, 1)
+    .fill({ color: 0xe1e6df });
+}
+
+interface BlockViewMeta {
+  blockType: string;
+  display: Container | undefined;
+  codeBackground?: Graphics;
+  quoteLine?: Graphics;
+  footerLine?: Graphics;
+  placeholder?: Text;
+  marker?: Container;
+}
+
 export class DocumentEditor implements TextInputHost {
   private readonly stage: PixiStage;
   private readonly doc: LoroDoc;
@@ -260,6 +303,10 @@ export class DocumentEditor implements TextInputHost {
   private statsDirty = true;
   private words = 0;
   private characters = 0;
+  private titleWordCount = 0;
+  private titleCharacterCount = 0;
+  private totalWordCount = 0;
+  private totalCharacterCount = 0;
   private autoScrollFrame: number | null = null;
   private autoScrollDirection: -1 | 0 | 1 = 0;
   private selectionPoint: { x: number; y: number } | null = null;
@@ -279,11 +326,26 @@ export class DocumentEditor implements TextInputHost {
   private destroyed = false;
   private readonly root = new Container();
   private readonly background = new Graphics();
+  // The scrollbar changes on every scroll frame while the paper sheet only
+  // changes on resize, so it lives on its own Graphics to stay cheap.
+  private readonly scrollbar = new Graphics();
+  private readonly selectionHighlights = new Graphics();
+  private backgroundSize = 0;
+  private backgroundHeight = 0;
+  // Reused by render() so scrolling allocates no entries or ids.
+  private visibleEntries: PlacedFlowEntry[] = [];
+  private readonly visibleIds = new Set<string>();
+  private readonly selectedIdSet = new Set<string>();
+  // Hover affordances are cached and repositioned, not rebuilt every frame.
+  private hoverControls: Container | null = null;
+  private hoverControlKey = "";
   private readonly content = new Container();
   private readonly hoverLayer = new Container();
   private readonly overlay = new Graphics();
   private readonly compositionLayer = new Container();
   private readonly blockViews = new Map<string, Container>();
+  private readonly blockViewMeta = new WeakMap<Container, BlockViewMeta>();
+  private blockById = new Map<string, FlatBlock>();
   private titleView: Container | null = null;
   private titleDirty = true;
   private compositionText: string | null = null;
@@ -335,7 +397,7 @@ export class DocumentEditor implements TextInputHost {
     canvas.setAttribute("role", "application");
     canvas.setAttribute("aria-label", "Document canvas");
     stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.content, this.hoverLayer, this.overlay, this.compositionLayer);
+    this.root.addChild(this.background, this.selectionHighlights, this.content, this.hoverLayer, this.overlay, this.compositionLayer, this.scrollbar);
     this.bindPointer();
     this.bindBlockSelectionKeyboard();
     this.unsubscribeResize = this.stage.onResize(() => {
@@ -1020,8 +1082,11 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private topLevelSelectedBlocks(): FlatBlock[] {
-    const selected = new Set(this.selectedIds);
-    return this.blocks.filter((item) => selected.has(item.block.id) && !this.hasSelectedAncestor(item, selected));
+    this.selectedIdSet.clear();
+    for (const id of this.selectedIds) this.selectedIdSet.add(id);
+    return this.blocks.filter(
+      (item) => this.selectedIdSet.has(item.block.id) && !this.hasSelectedAncestor(item, this.selectedIdSet),
+    );
   }
 
   private subtreeEndOrder(block: FlatBlock): number {
@@ -1067,9 +1132,7 @@ export class DocumentEditor implements TextInputHost {
   private beginBlockMarquee(point: { x: number; y: number }, additive: boolean): void {
     this.docRange = null;
     const contentY = point.y + this.scrollY - this.contentTop;
-    const startBlockId =
-      this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height)?.id ??
-      null;
+    const startBlockId = this.index.entryAt(contentY)?.id ?? null;
     this.marquee = {
       startX: point.x,
       startY: point.y,
@@ -1102,12 +1165,13 @@ export class DocumentEditor implements TextInputHost {
     }
     const top = Math.min(this.marquee.startY, this.marquee.y);
     const bottom = Math.max(this.marquee.startY, this.marquee.y);
-    const inBand = this.blocks.filter((item) => {
-      const y = this.index.getY(item.block.id);
-      if (y === undefined) return false;
-      const screenTop = this.contentTop + y - this.scrollY;
-      return screenTop < bottom && screenTop + item.height > top;
-    });
+    const topContent = Math.max(0, top + this.scrollY - this.contentTop);
+    const bottomContent = Math.max(0, bottom + this.scrollY - this.contentTop);
+    const inBand = this.index
+      .visibleRange(topContent, bottomContent)
+      .filter((entry) => entry.y < bottomContent && entry.y + entry.height > topContent)
+      .map((entry) => this.findBlock(entry.id))
+      .filter((item): item is FlatBlock => Boolean(item));
     const merged = new Set([...this.marquee.base, ...inBand.map((item) => item.block.id)]);
     this.selectedIds = this.blocks.filter((item) => merged.has(item.block.id)).map((item) => item.block.id);
     this.blockSelectionAnchor = this.selectedIds[0] ?? null;
@@ -1263,7 +1327,8 @@ export class DocumentEditor implements TextInputHost {
       executeCommand(this.doc, { kind: "replaceTitle", start, end, insert: text });
       this.active = { kind: "title", anchor: start + text.length, focus: start + text.length };
       this.closeSlash();
-      this.render();
+      this.renderOverlay();
+      this.stage.render();
       this.refocus();
       return;
     }
@@ -1280,7 +1345,8 @@ export class DocumentEditor implements TextInputHost {
       anchor: start + text.length,
       focus: start + text.length,
     };
-    this.render();
+    this.renderOverlay();
+    this.stage.render();
     this.refocus();
     if (this.applyMarkdownShortcut(active.blockId)) {
       this.updateSlashMenu();
@@ -2301,7 +2367,7 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private findBlock(id: string): FlatBlock | undefined {
-    return this.blocks.find((item) => item.block.id === id);
+    return this.blockById.get(id);
   }
 
   private textPointAt(point: { x: number; y: number }):
@@ -2324,7 +2390,7 @@ export class DocumentEditor implements TextInputHost {
       };
     }
     const contentY = point.y + this.scrollY - this.contentTop;
-    const item = this.index.placed().find((entry) => contentY >= entry.y && contentY < entry.y + entry.height);
+    const item = this.index.entryAt(contentY);
     if (!item) return null;
     const block = this.findBlock(item.id);
     if (!block?.layout) return null;
@@ -3067,7 +3133,7 @@ export class DocumentEditor implements TextInputHost {
       return;
     }
     const contentY = point.y + this.scrollY - this.contentTop;
-    const entry = this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height);
+    const entry = this.index.entryAt(contentY);
     const next = entry && this.findBlock(entry.id) ? entry.id : null;
     if (next !== this.hoveredId) {
       this.hoveredId = next;
@@ -3157,44 +3223,46 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private renderHoverControls(): void {
-    this.hoverLayer.removeChildren().forEach((child) => child.destroy({ children: true }));
-    if (!this.snapshot || !this.hoveredId || this.drag || this.textSelecting) return;
-    if (this.active && this.active.anchor !== this.active.focus) return;
-    const block = this.findBlock(this.hoveredId);
-    const blockY = this.index.getY(this.hoveredId);
-    if (!block || blockY === undefined) return;
-    const y = this.contentTop + blockY - this.scrollY + 2;
-    const x = this.paperX + this.padding - 58;
-    const controls = [
-      { x, glyph: "+" },
-      { x: x + 25, glyph: "⋮⋮" },
-    ];
-    for (const control of controls) {
-      this.hoverLayer.addChild(
-        new Graphics()
-          .roundRect(control.x, y, 22, 22, 5)
-          .fill({ color: 0xfdfefb })
-          .stroke({ color: 0xe1e6df, width: 1 }),
-      );
-      if (control.glyph === "+") {
-        const plus = new Graphics();
-        plus
-          .moveTo(control.x + 7, y + 11)
-          .lineTo(control.x + 15, y + 11)
-          .moveTo(control.x + 11, y + 7)
-          .lineTo(control.x + 11, y + 15)
-          .stroke({ color: 0x6b7860, width: 1.5, cap: "round" });
-        this.hoverLayer.addChild(plus);
-      } else {
-        const dots = new Graphics();
-        for (const column of [8, 14]) {
-          for (const row of [8, 12, 16]) {
-            dots.circle(control.x + column, y + row, 1.1).fill({ color: 0x6b7860 });
-          }
+    // The two hover affordances only need rebuilding when the hovered block
+    // or its position changes; everything else just repositions them.
+    const hoveredId = this.hoveredId;
+    const canShow = Boolean(
+      this.snapshot && hoveredId && !this.drag && !this.textSelecting &&
+      (!this.active || this.active.anchor === this.active.focus),
+    );
+    const blockY = canShow && hoveredId ? this.index.getY(hoveredId) : undefined;
+    const key = canShow && hoveredId ? `${hoveredId}\u0000${blockY}` : "";
+    if (!this.hoverControls) {
+      this.hoverControls = new Container();
+      this.hoverLayer.addChild(this.hoverControls);
+      const x = this.paperX + this.padding - 58;
+      const addPlate = new Graphics()
+        .roundRect(x, 0, 22, 22, 5)
+        .fill({ color: 0xfdfefb })
+        .stroke({ color: 0xe1e6df, width: 1 });
+      const plus = new Graphics()
+        .moveTo(x + 7, 11)
+        .lineTo(x + 15, 11)
+        .moveTo(x + 11, 7)
+        .lineTo(x + 11, 15)
+        .stroke({ color: 0x6b7860, width: 1.5, cap: "round" });
+      const gripPlate = new Graphics()
+        .roundRect(x + 25, 0, 22, 22, 5)
+        .fill({ color: 0xfdfefb })
+        .stroke({ color: 0xe1e6df, width: 1 });
+      const dots = new Graphics();
+      for (const column of [8, 14]) {
+        for (const row of [8, 12, 16]) {
+          dots.circle(x + 25 + column, row, 1.1).fill({ color: 0x6b7860 });
         }
-        this.hoverLayer.addChild(dots);
       }
+      this.hoverControls.addChild(addPlate, plus, gripPlate, dots);
     }
+    if (this.hoverControlKey === key) return;
+    this.hoverControlKey = key;
+    this.hoverControls.visible = canShow;
+    if (!canShow || blockY === undefined) return;
+    this.hoverControls.y = this.contentTop + blockY - this.scrollY + 2;
   }
 
   private renderDropIndicator(): void {
@@ -3255,7 +3323,10 @@ export class DocumentEditor implements TextInputHost {
       try {
         if (event.diff.type === "text" && path[2] === "text" && "text" in flat.block) {
           const text = node.data.get("text") as LoroText | undefined;
-          if (text) flat.block.text = deltaFromLoroText(text);
+          if (text) {
+            const applied = applyTextDeltaDiff(flat.block.text, event.diff.diff);
+            flat.block.text = applied ?? deltaFromLoroText(text);
+          }
         } else {
           flat.block = readFlowBlock(node);
         }
@@ -3272,7 +3343,11 @@ export class DocumentEditor implements TextInputHost {
 
     if (titleDirty) {
       this.snapshot.manifest.title = rootTitle(this.doc);
+      const titleCharacters = this.titleCharacterCount;
+      const titleWords = this.titleWordCount;
       this.layoutTitle();
+      this.totalCharacterCount += this.titleCharacterCount - titleCharacters;
+      this.totalWordCount += this.titleWordCount - titleWords;
       if (this.active?.kind === "title") {
         const length = this.snapshot.manifest.title.length;
         this.active = {
@@ -3285,8 +3360,12 @@ export class DocumentEditor implements TextInputHost {
     for (const id of dirty) {
       const flat = this.findBlock(id);
       if (!flat) continue;
+      const characters = flat.characterCount;
+      const words = flat.wordCount;
       this.layoutBlock(flat);
       this.index.updateHeight(id, flat.height);
+      this.totalCharacterCount += flat.characterCount - characters;
+      this.totalWordCount += flat.wordCount - words;
       if (this.active?.kind === "flow" && this.active.blockId === id) {
         const length = textOf(flat.block).length;
         this.active = {
@@ -3316,6 +3395,7 @@ export class DocumentEditor implements TextInputHost {
     this.snapshot = snapshot;
     this.blocks = this.flatten(snapshot.blocks.filter((block): block is FlowBlock => block.type !== "page"));
     const existing = new Set(this.blocks.map((item) => item.block.id));
+    this.blockById = new Map(this.blocks.map((item) => [item.block.id, item]));
     this.selectedIds = this.selectedIds.filter((id) => existing.has(id));
     if (this.blockSelectionAnchor && !existing.has(this.blockSelectionAnchor)) {
       this.blockSelectionAnchor = this.selectedIds[0] ?? null;
@@ -3396,6 +3476,8 @@ export class DocumentEditor implements TextInputHost {
             block.type === "bulleted" ||
             block.type === "numbered" ||
             block.type === "todo",
+          characterCount: 0,
+          wordCount: 0,
         };
         result.push(flat);
         if ("children" in block && block.children.length > 0) {
@@ -3416,8 +3498,16 @@ export class DocumentEditor implements TextInputHost {
       fontWeight: 300,
       lineHeight: 1.04,
     };
-    this.titleLayout = layoutRichText([{ insert: title }], titleStyle, this.contentWidth, this.measure);
+    this.titleLayout = layoutRichTextIncremental(
+      [{ insert: title }],
+      titleStyle,
+      this.contentWidth,
+      this.measure,
+      this.titleLayout,
+    );
     this.contentTop = TITLE_TOP + this.titleLayout.height + 20;
+    this.titleCharacterCount = countCharacters(title);
+    this.titleWordCount = countWords(title);
     this.titleDirty = true;
   }
 
@@ -3437,6 +3527,12 @@ export class DocumentEditor implements TextInputHost {
     this.index = new FlowLayoutIndex(
       this.blocks.map((item) => ({ id: item.block.id, height: item.height })),
     );
+    this.totalCharacterCount = this.titleCharacterCount;
+    this.totalWordCount = this.titleWordCount;
+    for (const flat of this.blocks) {
+      this.totalCharacterCount += flat.characterCount;
+      this.totalWordCount += flat.wordCount;
+    }
     this.scrollY = Math.min(this.scrollY, this.maxScroll());
     this.stage.app.renderer.background.color = 0xf8f9f5;
     this.stage.app.stage.hitArea = undefined;
@@ -3472,11 +3568,12 @@ export class DocumentEditor implements TextInputHost {
     const styleKind = kind === "todo" ? "todo" : kind;
     const style = flowTextStyle(styleKind, block.props.align, baseWidth - markerOffset);
     const innerPadding = block.type === "code" ? 12 : 0;
-    const layout = layoutRichText(
+    const layout = layoutRichTextIncremental(
       block.text,
       style,
       Math.max(40, baseWidth - markerOffset - innerPadding * 2),
       this.measure,
+      flat.layout,
     );
     const spec = {
       paragraph: { top: 4, bottom: 4 },
@@ -3493,6 +3590,9 @@ export class DocumentEditor implements TextInputHost {
     ];
     flat.layout = layout;
     flat.style = style;
+    const text = textOf(block);
+    flat.characterCount = countCharacters(text);
+    flat.wordCount = countWords(text);
     flat.marginTop = spec.top + (block.type === "code" ? 12 : 0);
     flat.textX = this.paperX + this.padding + indent + markerOffset + innerPadding;
     flat.textY = flat.marginTop + (block.type === "code" ? 12 : 0);
@@ -3506,6 +3606,10 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private drawBackground(width: number, height: number): void {
+    // The sheet geometry only changes on resize, so repaint it just then.
+    if (this.backgroundSize === width && this.backgroundHeight === height) return;
+    this.backgroundSize = width;
+    this.backgroundHeight = height;
     this.background.clear();
     this.background.rect(0, 0, width, height).fill({ color: 0xf8f9f5 });
     this.background
@@ -3522,7 +3626,9 @@ export class DocumentEditor implements TextInputHost {
         this.content.removeChild(this.titleView);
         this.titleView.destroy({ children: true });
       }
-      const titleDisplay = createRichTextDisplay(this.titleLayout);
+      const titleDisplay = createRichTextDisplay(this.titleLayout, {
+        resolution: this.stage.app.renderer.resolution,
+      });
       this.titleView = titleDisplay;
       this.content.addChild(titleDisplay);
       this.titleDirty = false;
@@ -3532,14 +3638,19 @@ export class DocumentEditor implements TextInputHost {
 
     const startY = this.scrollY - this.contentTop - 160;
     const endY = this.scrollY + this.stage.height - this.contentTop + 160;
-    const visible = this.index.visibleRange(Math.max(0, startY), endY);
-    const visibleIds = new Set<string>();
+    // Both the entry list and the id set are reused across frames, so a
+    // scroll allocates neither.
+    const visible = this.index.visibleRangeInto(Math.max(0, startY), endY, this.visibleEntries);
+    const visibleIds = this.visibleIds;
+    visibleIds.clear();
     for (const entry of visible) {
       const block = this.findBlock(entry.id);
       if (!block) continue;
       visibleIds.add(block.block.id);
       let view = this.blockViews.get(block.block.id);
-      if (!view || rebuildAll || dirty.has(block.block.id)) {
+      if (view && !rebuildAll && dirty.has(block.block.id) && this.canUpdateBlockView(view, block)) {
+        this.updateBlockView(view, block);
+      } else {
         if (view) {
           this.content.removeChild(view);
           view.destroy({ children: true });
@@ -3567,13 +3678,14 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private drawSelectedBackground(): void {
+    this.selectionHighlights.clear();
     if (this.selectedIds.length === 0) return;
     const multiple = this.selectedIds.length > 1 && !this.active;
     const selected = this.topLevelSelectedBlocks();
     for (const block of selected) {
       const y = this.index.getY(block.block.id);
       if (y === undefined) continue;
-      this.background
+      this.selectionHighlights
         .roundRect(
           this.paperX + this.padding - 10,
           this.contentTop + y - this.scrollY + 1,
@@ -3591,59 +3703,153 @@ export class DocumentEditor implements TextInputHost {
       this.drawSpecialBlock(block, 0, container);
       return container;
     }
+    let codeBackground: Graphics | undefined;
+    let quoteLine: Graphics | undefined;
+    let footerLine: Graphics | undefined;
     if (block.block.type === "code") {
-      container.addChild(
-        new Graphics()
-          .roundRect(
-            block.textX - 12,
-            block.marginTop - 12,
-            block.textWidth + 24,
-            block.layout.height + 24,
-            8,
-          )
-          .fill({ color: 0xeff2e8 })
-          .stroke({ color: 0xe1e6df, width: 1 }),
-      );
+      codeBackground = new Graphics();
+      paintCodeBackground(codeBackground, block.textX, block.marginTop, block.textWidth, block.layout.height);
+      container.addChild(codeBackground);
     }
     if (block.block.type === "quote") {
-      container.addChild(
-        new Graphics()
-          .rect(block.textX - 12, block.marginTop, 3, block.layout.height)
-          .fill({ color: 0xc5ccb6 }),
-      );
+      quoteLine = new Graphics();
+      paintQuoteLine(quoteLine, block.textX, block.marginTop, block.layout.height);
+      container.addChild(quoteLine);
     }
     if (block.block.type === "container" && block.block.props.role === "footer") {
-      container.addChild(
-        new Graphics()
-          .rect(block.textX, 8, block.textWidth, 1)
-          .fill({ color: 0xe1e6df }),
-      );
+      footerLine = new Graphics();
+      paintFooterLine(footerLine, block.textX, block.textWidth);
+      container.addChild(footerLine);
     }
-    const display = createRichTextDisplay(block.layout);
+    const display = createRichTextDisplay(block.layout, {
+      resolution: this.stage.app.renderer.resolution,
+    });
     display.x = block.textX;
     display.y = block.textY;
     container.addChild(display);
+    this.blockViewMeta.set(container, {
+      blockType: block.block.type,
+      display,
+      codeBackground,
+      quoteLine,
+      footerLine,
+    });
     if (block.layout.text.length === 0) {
-      const placeholderLabel =
-        block.block.type === "heading1" ? "Heading 1"
-          : block.block.type === "heading2" ? "Heading 2"
-            : block.block.type === "heading3" ? "Heading 3"
-              : block.block.type === "code" ? "Type code…"
-                : "Type '/' for commands…";
-      const placeholder = createText({
-        text: placeholderLabel,
-        style: {
-          fontFamily: block.style.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
-          fontSize: block.style.fontSize,
-          fill: 0xa5ac9f,
-        },
-      });
-      placeholder.x = block.textX;
-      placeholder.y = block.textY;
+      const placeholder = this.createPlaceholder(this.placeholderOptions(block));
       container.addChild(placeholder);
+      const meta = this.blockViewMeta.get(container);
+      if (meta) meta.placeholder = placeholder;
     }
-    this.drawMarker(block, 0, container);
+    const marker = new Container();
+    this.drawMarker(block, 0, marker);
+    if (marker.children.length > 0) {
+      container.addChild(marker);
+      const meta = this.blockViewMeta.get(container);
+      if (meta) meta.marker = marker;
+    }
     return container;
+  }
+
+  private createPlaceholder(options: {
+    blockType: string;
+    fontFamily: string;
+    fontSize: number;
+    textX: number;
+    textY: number;
+  }): Text {
+    const placeholderLabel =
+      options.blockType === "heading1" ? "Heading 1"
+        : options.blockType === "heading2" ? "Heading 2"
+          : options.blockType === "heading3" ? "Heading 3"
+            : options.blockType === "code" ? "Type code…"
+              : "Type '/' for commands…";
+    const placeholder = createText({
+      text: placeholderLabel,
+      style: {
+        fontFamily: options.fontFamily,
+        fontSize: options.fontSize,
+        fill: 0xa5ac9f,
+      },
+    });
+    placeholder.x = options.textX;
+    placeholder.y = options.textY;
+    return placeholder;
+  }
+
+  private placeholderOptions(block: FlatBlock): {
+    blockType: string;
+    fontFamily: string;
+    fontSize: number;
+    textX: number;
+    textY: number;
+  } {
+    return {
+      blockType: block.block.type,
+      fontFamily: block.style?.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
+      fontSize: block.style?.fontSize ?? 16,
+      textX: block.textX,
+      textY: block.textY,
+    };
+  }
+
+  private canUpdateBlockView(view: Container, block: FlatBlock): boolean {
+    const meta = this.blockViewMeta.get(view);
+    if (!meta || !block.layout || !block.style) return false;
+    if (meta.blockType !== block.block.type) return false;
+    return Boolean(meta.display);
+  }
+
+  private updateBlockView(view: Container, block: FlatBlock): void {
+    const meta = this.blockViewMeta.get(view);
+    if (!meta || !block.layout || !block.style) return;
+    const display = meta.display;
+    if (display) {
+      updateRichTextDisplay(display, block.layout, {
+        resolution: this.stage.app.renderer.resolution,
+      });
+      display.x = block.textX;
+      display.y = block.textY;
+    }
+    if (meta.codeBackground) {
+      paintCodeBackground(meta.codeBackground, block.textX, block.marginTop, block.textWidth, block.layout.height);
+    }
+    if (meta.quoteLine) {
+      paintQuoteLine(meta.quoteLine, block.textX, block.marginTop, block.layout.height);
+    }
+    if (meta.footerLine) {
+      paintFooterLine(meta.footerLine, block.textX, block.textWidth);
+    }
+    const hasText = block.layout.text.length > 0;
+    const placeholder = meta.placeholder;
+    if (!hasText) {
+      if (placeholder) {
+        placeholder.visible = true;
+        placeholder.x = block.textX;
+        placeholder.y = block.textY;
+      } else {
+        const next = this.createPlaceholder(this.placeholderOptions(block));
+        view.addChild(next);
+        meta.placeholder = next;
+      }
+    } else if (placeholder) {
+      placeholder.visible = false;
+    }
+    if (block.listMarker && block.layout) {
+      if (meta.marker) {
+        view.removeChild(meta.marker);
+        meta.marker.destroy({ children: true });
+      }
+      const marker = new Container();
+      this.drawMarker(block, 0, marker);
+      if (marker.children.length > 0) {
+        view.addChild(marker);
+        meta.marker = marker;
+      }
+    } else if (meta.marker) {
+      view.removeChild(meta.marker);
+      meta.marker.destroy({ children: true });
+      meta.marker = undefined;
+    }
   }
 
   private drawMarker(block: FlatBlock, blockY: number, target: Container): void {
@@ -3788,22 +3994,23 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private drawScrollbar(): void {
+    this.scrollbar.clear();
     const max = this.maxScroll();
     if (max <= 0) return;
     const trackX = this.paperX + this.paperWidth + 7;
     const trackHeight = this.stage.height - 28;
-    this.background
+    this.scrollbar
       .roundRect(trackX, 14, 5, trackHeight, 3)
       .fill({ color: 0xe1e6df, alpha: 0.7 });
     const thumbHeight = Math.max(36, (this.stage.height / (max + this.stage.height)) * trackHeight);
     const thumbY = 14 + (this.scrollY / max) * (trackHeight - thumbHeight);
-    this.background
+    this.scrollbar
       .roundRect(trackX, thumbY, 5, thumbHeight, 3)
       .fill({ color: 0xa5ac9f });
   }
 
   private renderOverlay(): void {
-    this.overlay.clear();
+    // The overlay is cleared once by render(); do not clear it again here.
     if (!this.snapshot) return;
     if (this.marquee) {
       const x = Math.min(this.marquee.startX, this.marquee.x);
@@ -4215,11 +4422,8 @@ export class DocumentEditor implements TextInputHost {
     }
 
     if (this.statsDirty) {
-      const text = [this.snapshot?.manifest.title ?? "", ...this.blocks.map((item) => blockText(item.block))]
-        .filter((part) => part.length > 0)
-        .join("\n");
-      this.words = countWords(text);
-      this.characters = countCharacters(text);
+      this.words = this.totalWordCount;
+      this.characters = this.totalCharacterCount;
       this.statsDirty = false;
     }
 

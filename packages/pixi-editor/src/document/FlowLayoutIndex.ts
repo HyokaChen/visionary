@@ -87,6 +87,53 @@ export class FlowLayoutIndex {
     return result;
   }
 
+  /**
+   * Collects entries whose vertical span intersects [startY, endY] into
+   * `out`, reusing both the array and its entry objects so a scroll frame
+   * performs no allocation. The caller owns `out` and must read it before
+   * the next call.
+   */
+  visibleRangeInto(startY: number, endY: number, out: PlacedFlowEntry[]): PlacedFlowEntry[] {
+    if (startY > endY) {
+      out.length = 0;
+      return out;
+    }
+    let fillIndex = 0;
+    const visit = (node: LayoutNode | null, y: number) => {
+      if (!node) return;
+      const leftHeight = node.left?.totalHeight ?? 0;
+      const nodeStart = y + leftHeight;
+      const nodeEnd = nodeStart + node.height;
+      // The left subtree ends before the viewport: only the right side can
+      // still intersect. Without this branch a scroll near the bottom walks
+      // every node above it.
+      if (nodeEnd < startY) {
+        visit(node.right, nodeEnd);
+        return;
+      }
+      if (nodeStart > endY) {
+        visit(node.left, y);
+        return;
+      }
+      visit(node.left, y);
+      if (nodeEnd >= startY) {
+        let entry = out[fillIndex];
+        if (!entry) {
+          out.push({ id: node.id, height: node.height, y: nodeStart });
+        } else {
+          entry.id = node.id;
+          entry.height = node.height;
+          entry.y = nodeStart;
+        }
+        fillIndex += 1;
+      }
+      if (nodeEnd <= endY) visit(node.right, nodeEnd);
+    };
+    visit(this.root, 0);
+    out.length = fillIndex;
+    return out;
+  }
+
   visibleRange(startY: number, endY: number): PlacedFlowEntry[] {
     const result: PlacedFlowEntry[] = [];
     if (startY > endY) return result;
@@ -95,6 +142,13 @@ export class FlowLayoutIndex {
       const leftHeight = node.left?.totalHeight ?? 0;
       const nodeStart = y + leftHeight;
       const nodeEnd = nodeStart + node.height;
+      // The left subtree ends before the viewport: only the right side can
+      // still intersect. Without this branch a scroll near the bottom walks
+      // every node above it.
+      if (nodeEnd < startY) {
+        visit(node.right, nodeEnd);
+        return;
+      }
       if (nodeStart > endY) {
         visit(node.left, y);
         return;
@@ -107,6 +161,24 @@ export class FlowLayoutIndex {
     };
     visit(this.root, 0);
     return result;
+  }
+
+  entryAt(y: number): PlacedFlowEntry | null {
+    let cursor = this.root;
+    let offset = 0;
+    while (cursor) {
+      const leftHeight = cursor.left?.totalHeight ?? 0;
+      const start = offset + leftHeight;
+      if (y < start) {
+        cursor = cursor.left;
+        continue;
+      }
+      const end = start + cursor.height;
+      if (y < end) return { id: cursor.id, height: cursor.height, y: start };
+      offset = end;
+      cursor = cursor.right;
+    }
+    return null;
   }
 
   insert(index: number, entry: FlowLayoutEntry): void {
