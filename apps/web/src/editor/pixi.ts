@@ -9,6 +9,37 @@ export interface PixiStage {
   height: number;
 }
 
+const RENDER_FONTS = [
+  '400 16px "Inter"',
+  '500 16px "Inter"',
+  '600 16px "Inter"',
+  '700 16px "Inter"',
+  '300 48px "Newsreader"',
+  '400 16px "Newsreader"',
+  'italic 300 48px "Newsreader"',
+  'italic 400 16px "Newsreader"',
+  '400 16px "Fragment Mono"',
+  '400 16px "JetBrains Mono"',
+  '500 16px "JetBrains Mono"',
+];
+
+let fontGate: Promise<void> | null = null;
+
+/**
+ * Canvas text metrics are cached by both the editor and Pixi. Load the faces
+ * before the first layout so neither cache is seeded with fallback metrics.
+ */
+export function loadRenderFonts(): Promise<void> {
+  if (typeof document === "undefined" || !("fonts" in document)) {
+    return Promise.resolve();
+  }
+  fontGate ??= (async () => {
+    await Promise.allSettled(RENDER_FONTS.map((font) => document.fonts.load(font)));
+    await document.fonts.ready;
+  })();
+  return fontGate;
+}
+
 export async function createPixiStage(host: HTMLElement): Promise<PixiStage> {
   const app = new Application();
   await app.init({

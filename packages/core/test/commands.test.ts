@@ -9,6 +9,7 @@ import {
   materializeSnapshot,
   newBlockId,
   paragraphBlock,
+  type FlowBlock,
 } from "../src/index.js";
 
 const documentId = "22222222-2222-4222-8222-222222222222";
@@ -68,6 +69,39 @@ describe("flow commands", () => {
     snapshot = materializeSnapshot(doc, documentId, "document");
     expect(snapshot.blocks).toHaveLength(1);
     expect(snapshot.blocks[0].type).toBe("paragraph");
+  });
+
+  it("reuses unchanged blocks when materializing a dirty subtree", () => {
+    const doc = documentSeed();
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("alpha") });
+    executeCommand(doc, { kind: "insertFlowBlock", block: paragraphBlock("beta") });
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "alpha" },
+      start: 0,
+      end: 0,
+      insert: "old",
+    });
+    const first = materializeSnapshot(doc, documentId, "document");
+    const previous = new Map<string, FlowBlock>(
+      first.blocks.map((block) => [block.id, block as FlowBlock]),
+    );
+    executeCommand(doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId: "alpha" },
+      start: 0,
+      end: 3,
+      insert: "new",
+    });
+    const cached = materializeSnapshot(doc, documentId, "document", {
+      previous,
+      dirty: new Set(["alpha"]),
+    });
+    const alpha = cached.blocks.find((block) => block.id === "alpha");
+    expect(alpha && "text" in alpha ? alpha.text : []).toEqual([{ insert: "new" }]);
+    expect(cached.blocks.find((block) => block.id === "beta")).toBe(
+      previous.get("beta"),
+    );
   });
 
   it("moves a block after a later sibling without an out-of-range index", () => {

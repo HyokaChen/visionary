@@ -304,10 +304,21 @@ export function writeFlowNode(
   return node;
 }
 
-export function readFlowBlock(node: LoroTreeNode, depth = 0): FlowBlock {
+export interface FlowReadCache {
+  previous: ReadonlyMap<string, FlowBlock>;
+  dirty: ReadonlySet<string>;
+}
+
+export function readFlowBlock(
+  node: LoroTreeNode,
+  depth = 0,
+  cache?: FlowReadCache,
+): FlowBlock {
   const id = flowNodeId(node);
   const type = flowNodeType(node);
   if (!id || !type) throw new Error("Flow node is missing id or type");
+  const cached = cache?.previous.get(id);
+  if (cached && !cache?.dirty.has(id)) return cached;
   const mapProps = node.data.get("props") as LoroMap | undefined;
 
   if (type === "database") {
@@ -338,14 +349,14 @@ export function readFlowBlock(node: LoroTreeNode, depth = 0): FlowBlock {
       type: "container",
       v: 1,
       props: { role: mapProps?.get("role") === "footer" ? "footer" : "section" },
-      children: (node.children() ?? []).map((child) => readFlowBlock(child, depth + 1)),
+      children: (node.children() ?? []).map((child) => readFlowBlock(child, depth + 1, cache)),
     };
   }
 
   const align = mapProps?.get("align");
   const checked = mapProps?.get("checked");
   const text = node.data.get("text") as LoroText | undefined;
-  const children = (node.children() ?? []).map((child) => readFlowBlock(child, depth + 1));
+  const children = (node.children() ?? []).map((child) => readFlowBlock(child, depth + 1, cache));
   if (type === "todo") {
     return {
       id,
@@ -372,8 +383,8 @@ export function readFlowBlock(node: LoroTreeNode, depth = 0): FlowBlock {
   };
 }
 
-export function readFlowBlocks(tree: LoroTree): FlowBlock[] {
-  return tree.roots().map((node) => readFlowBlock(node));
+export function readFlowBlocks(tree: LoroTree, cache?: FlowReadCache): FlowBlock[] {
+  return tree.roots().map((node) => readFlowBlock(node, 0, cache));
 }
 
 export function writeDatabaseMap(map: LoroMap, data: DatabaseData): void {
@@ -522,7 +533,7 @@ function readFieldMap(map: LoroMap): Field {
   return { id, name, type: "text", config: {} };
 }
 
-function readRowMap(map: LoroMap, fieldById: Map<string, Field>): Row {
+export function readRowMap(map: LoroMap, fieldById: Map<string, Field>): Row {
   const cells = map.get("cells") as LoroMap | undefined;
   const result: Record<string, CellValue> = {};
   if (cells) {
@@ -664,20 +675,26 @@ export function readViewMap(map: LoroMap): View {
   return { id, name, type: "search", config: base };
 }
 
+export function readFields(map: LoroMap | undefined): Field[] {
+  const list = map?.get("fields") as LoroMovableList | undefined;
+  return list ? list.toArray().map((value) => readFieldMap(value as LoroMap)) : [];
+}
+
+export function readViews(map: LoroMap | undefined): View[] {
+  const list = map?.get("views") as LoroMovableList | undefined;
+  return list ? list.toArray().map((value) => readViewMap(value as LoroMap)) : [];
+}
+
 export function readDatabaseMap(map: LoroMap | undefined, fallbackId = "main"): DatabaseData {
   if (!map) {
     return defaultDatabaseData(fallbackId);
   }
-  const fields = (map.get("fields") as LoroMovableList).toArray().map((value) =>
-    readFieldMap(value as LoroMap),
-  );
+  const fields = readFields(map);
   const fieldById = new Map(fields.map((field) => [field.id, field]));
   const rows = (map.get("rows") as LoroMovableList).toArray().map((value) =>
     readRowMap(value as LoroMap, fieldById),
   );
-  const views = (map.get("views") as LoroMovableList).toArray().map((value) =>
-    readViewMap(value as LoroMap),
-  );
+  const views = readViews(map);
   return {
     id: String(map.get("id") ?? fallbackId),
     name: String(map.get("name") ?? "Untitled database"),
@@ -694,6 +711,8 @@ export function writePageMap(map: LoroMap, page: Page): void {
   map.set("background", page.props.background);
   if (page.props.notes !== undefined) map.set("notes", page.props.notes);
   else map.delete("notes");
+  if (page.props.transition !== undefined) map.set("transition", page.props.transition);
+  else map.delete("transition");
   const blocks = map.ensureMergeableMovableList("blocks");
   clearMovableList(blocks);
   for (const child of page.children) {
@@ -875,6 +894,7 @@ export function readCanvasMap(map: LoroMap): CanvasBlock {
 export function readSlideMap(map: LoroMap): Page {
   const blocks = map.get("blocks") as LoroMovableList;
   const notes = map.get("notes");
+  const transition = map.get("transition");
   return {
     id: String(map.get("id")),
     type: "page",
@@ -882,6 +902,7 @@ export function readSlideMap(map: LoroMap): Page {
     props: {
       background: String(map.get("background")),
       ...(typeof notes === "string" ? { notes } : {}),
+      ...(transition === "none" || transition === "fade" || transition === "slide" ? { transition } : {}),
     },
     children: (blocks?.toArray() as LoroMap[]).map(readCanvasMap),
   };
@@ -897,6 +918,7 @@ export function materializeSnapshot(
   doc: LoroDoc,
   documentId: string,
   kind: DocumentKind,
+  cache?: FlowReadCache,
 ): DocumentSnapshot {
   const title = rootTitle(doc);
   const manifest: Manifest = {
@@ -907,7 +929,7 @@ export function materializeSnapshot(
   };
 
   if (kind === "document") {
-    return { manifest, blocks: readFlowBlocks(doc.getTree("blocks")) };
+    return { manifest, blocks: readFlowBlocks(doc.getTree("blocks"), cache) };
   }
   if (kind === "database") {
     const databases = doc.getMap("databases");

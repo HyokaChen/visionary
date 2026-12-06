@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, useTemplateRef, watch } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import {
   ArrowDown,
@@ -54,7 +54,7 @@ import type {
   ViewType,
 } from "@visionary/core";
 import type { CollabSession } from "@/collab/session";
-import { createPixiStage, type PixiStage } from "@/editor/pixi";
+import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
   DatabaseEditor,
   type CellMenuRequest,
@@ -85,7 +85,7 @@ type PromptMode = "view" | "field" | "option";
 const host = useTemplateRef<HTMLDivElement>("host");
 const surface = useTemplateRef<HTMLDivElement>("surface");
 const quickQueryInput = useTemplateRef<HTMLInputElement>("quickQueryInput");
-const state = reactive<DatabaseUiState>({
+const state = shallowReactive<DatabaseUiState>({
   databaseName: "",
   views: [],
   activeViewId: "",
@@ -304,6 +304,7 @@ const fieldMenuField = computed(() => {
 
 onMounted(async () => {
   if (!host.value) return;
+  await loadRenderFonts();
   stage = await createPixiStage(host.value);
   editor = new DatabaseEditor(
     stage,

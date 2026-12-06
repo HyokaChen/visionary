@@ -191,6 +191,7 @@ describe("presentation notes and media", () => {
       slideId: "slide-1",
       notes: "Open with the flower clip.",
       background: "#FFFFFF",
+      transition: "slide",
     });
     const media = defaultCanvasMediaBlock(
       "video",
@@ -210,6 +211,7 @@ describe("presentation notes and media", () => {
     const page = snapshot.blocks[0];
     if (page.type !== "page") throw new Error("Expected page block");
     expect(page.props.notes).toBe("Open with the flower clip.");
+    expect(page.props.transition).toBe("slide");
     expect(page.children[0]).toMatchObject({
       id: media.id,
       type: "media",

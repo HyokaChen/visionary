@@ -8,7 +8,6 @@ export interface CanvasIndexEntry extends Bounds {
   world: Matrix2D;
   width: number;
   height: number;
-  transformId: string;
 }
 
 export class CanvasSceneIndex {
@@ -36,10 +35,6 @@ export class CanvasSceneIndex {
     this.tree.remove(existing);
     this.byId.delete(id);
     return true;
-  }
-
-  get(id: string): CanvasIndexEntry | undefined {
-    return this.byId.get(id);
   }
 
   search(bounds: Bounds): CanvasIndexEntry[] {

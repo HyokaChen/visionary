@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, useTemplateRef, watch } from "vue";
 import {
   AlignCenter,
   AlignCenterVertical,
@@ -47,10 +47,10 @@ import {
   X,
 } from "@lucide/vue";
 import type { LoroDoc } from "loro-crdt";
-import type { CanvasShapeBlock, CanvasTextBlock, Transform } from "@visionary/core";
+import type { CanvasShapeBlock, CanvasTextBlock, SlideTransition, Transform } from "@visionary/core";
 import type { CollabSession } from "@/collab/session";
 import { uploadMedia } from "@/api/media";
-import { createPixiStage, type PixiStage } from "@/editor/pixi";
+import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
   PresentationEditor,
   type PresentationUiState,
@@ -67,11 +67,12 @@ const emit = defineEmits<{ "presenting-change": [boolean] }>();
 
 const host = useTemplateRef<HTMLDivElement>("host");
 const surface = useTemplateRef<HTMLDivElement>("surface");
-const state = reactive<PresentationUiState>({
+const state = shallowReactive<PresentationUiState>({
   slides: [],
   activeSlideId: "",
   activeSlideIndex: 0,
   activeBackground: "#fdfefb",
+  activeTransition: "fade",
   selectedIds: [],
   selectedKind: null,
   selectedVariant: null,
@@ -498,6 +499,7 @@ function setNotesDock(open: boolean): void {
 
 onMounted(async () => {
   if (!host.value) return;
+  await loadRenderFonts();
   stage = await createPixiStage(host.value);
   editor = new PresentationEditor(
     stage,
@@ -625,6 +627,10 @@ function setMediaToggle(
 function toggleMediaPlayback() {
   if (state.selectedMediaPlaying) editor?.pauseSelectedMedia();
   else editor?.playSelectedMedia();
+}
+
+function setSlideTransition(event: Event) {
+  editor?.setSlideTransition((event.target as HTMLSelectElement).value as SlideTransition);
 }
 
 function setSlideBackground(color: string) {
@@ -1229,6 +1235,14 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
               </button>
             </div>
           </div>
+          <label class="inspector-field">
+            <span>Transition</span>
+            <select :value="state.activeTransition" @change="setSlideTransition">
+              <option value="none">None</option>
+              <option value="fade">Fade</option>
+              <option value="slide">Slide</option>
+            </select>
+          </label>
           <div class="inspector-meta">1280 × 720 · 16:9</div>
         </section>
         <section class="inspector-section">

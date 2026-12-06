@@ -310,7 +310,10 @@ export type CanvasBlock =
   | CanvasMediaBlock
   | CanvasGroupBlock;
 
-export interface SlideBlock extends BlockBase<"page", { background: string; notes?: string }> {
+export type SlideTransition = "none" | "fade" | "slide";
+
+export interface SlideBlock
+  extends BlockBase<"page", { background: string; notes?: string; transition?: SlideTransition }> {
   children: CanvasBlock[];
 }
 

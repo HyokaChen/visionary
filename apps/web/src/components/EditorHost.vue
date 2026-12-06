@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { LoroDoc } from "loro-crdt";
 import type { DocumentKind } from "@visionary/core";
 import { rootMeta } from "@visionary/core";
 import type { CollabSession } from "@/collab/session";
 import DocumentSurface from "./DocumentSurface.vue";
-import DatabaseSurface from "./DatabaseSurface.vue";
-import PresentationSurface from "./PresentationSurface.vue";
 import type { DocumentUiState } from "@/editor/DocumentEditor";
+
+const DatabaseSurface = defineAsyncComponent(() => import("./DatabaseSurface.vue"));
+const PresentationSurface = defineAsyncComponent(() => import("./PresentationSurface.vue"));
 
 const props = defineProps<{
   doc: LoroDoc;

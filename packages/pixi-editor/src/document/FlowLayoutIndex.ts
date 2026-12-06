@@ -8,7 +8,6 @@ interface LayoutNode {
   rank: number;
   height: number;
   totalHeight: number;
-  count: number;
   avlHeight: number;
   parent: LayoutNode | null;
   left: LayoutNode | null;
@@ -42,18 +41,6 @@ export class FlowLayoutIndex {
     return this.root?.totalHeight ?? 0;
   }
 
-  get count(): number {
-    return this.root?.count ?? 0;
-  }
-
-  has(id: string): boolean {
-    return this.byId.has(id);
-  }
-
-  getHeight(id: string): number | undefined {
-    return this.byId.get(id)?.height;
-  }
-
   getY(id: string): number | undefined {
     const target = this.byId.get(id);
     if (!target) return undefined;
@@ -79,12 +66,6 @@ export class FlowLayoutIndex {
     node.height = next;
     this.refresh(node);
     return true;
-  }
-
-  placed(): PlacedFlowEntry[] {
-    const result: PlacedFlowEntry[] = [];
-    this.collect(this.root, 0, result);
-    return result;
   }
 
   /**
@@ -181,40 +162,6 @@ export class FlowLayoutIndex {
     return null;
   }
 
-  insert(index: number, entry: FlowLayoutEntry): void {
-    const next = this.ordered.slice();
-    next.splice(Math.max(0, Math.min(index, next.length)), 0, {
-      id: entry.id,
-      height: Math.max(0, entry.height),
-    });
-    this.rebuild(next);
-  }
-
-  remove(id: string): boolean {
-    const next = this.ordered.filter((entry) => entry.id !== id);
-    if (next.length === this.ordered.length) return false;
-    this.rebuild(next);
-    return true;
-  }
-
-  move(id: string, toIndex: number): boolean {
-    const index = this.ordered.findIndex((entry) => entry.id === id);
-    if (index < 0) return false;
-    const next = this.ordered.slice();
-    const [entry] = next.splice(index, 1);
-    next.splice(Math.max(0, Math.min(toIndex, next.length)), 0, entry);
-    this.rebuild(next);
-    return true;
-  }
-
-  private collect(node: LayoutNode | null, y: number, result: PlacedFlowEntry[]): void {
-    if (!node) return;
-    this.collect(node.left, y, result);
-    const leftHeight = node.left?.totalHeight ?? 0;
-    result.push({ id: node.id, height: node.height, y: y + leftHeight });
-    this.collect(node.right, y + leftHeight + node.height, result);
-  }
-
   private buildBalanced(start: number, end: number, parent: LayoutNode | null): LayoutNode | null {
     if (start > end) return null;
     const mid = Math.floor((start + end) / 2);
@@ -224,7 +171,6 @@ export class FlowLayoutIndex {
       rank: mid,
       height: entry.height,
       totalHeight: 0,
-      count: 0,
       avlHeight: 1,
       parent,
       left: null,
@@ -239,7 +185,6 @@ export class FlowLayoutIndex {
 
   private updateAggregates(node: LayoutNode): void {
     node.totalHeight = (node.left?.totalHeight ?? 0) + node.height + (node.right?.totalHeight ?? 0);
-    node.count = (node.left?.count ?? 0) + 1 + (node.right?.count ?? 0);
     node.avlHeight = 1 + Math.max(node.left?.avlHeight ?? 0, node.right?.avlHeight ?? 0);
   }
 

@@ -15,6 +15,8 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "seed": "pnpm --filter @visionary/core seed",
+    "build:wasm": "bash scripts/build-row-sort-wasm.sh",
+    "bench": "pnpm --filter @visionary/core exec tsx ../../scripts/bench.ts",
     "test:server": "dotnet test apps/server.Tests",
     "test:e2e": "pnpm --filter @visionary/web test:e2e"
   },

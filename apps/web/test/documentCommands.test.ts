@@ -18,6 +18,7 @@ function state(overrides: Partial<DocumentUiState> = {}): DocumentUiState {
   return {
     title: "Untitled",
     blockType: "paragraph",
+    comments: [],
     marks: {},
     canUndo: false,
     canRedo: false,

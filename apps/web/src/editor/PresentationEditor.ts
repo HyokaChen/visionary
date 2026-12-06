@@ -9,6 +9,7 @@ import type {
   DocumentCommand,
   DocumentSnapshot,
   Page,
+  SlideTransition,
   TextMarks,
   Transform,
 } from "@visionary/core";
@@ -23,6 +24,8 @@ import {
   executeCommand,
   materializeSnapshot,
   newBlockId,
+  readCanvasMap,
+  readSlideMap,
 } from "@visionary/core";
 import {
   CanvasSceneIndex,
@@ -40,7 +43,7 @@ import {
   type RichTextLayout,
   type TextInputHost,
 } from "@visionary/pixi-editor";
-import { createRichTextDisplay } from "./textRender.js";
+import { createRichTextDisplay, updateRichTextDisplay } from "./textRender.js";
 import { screenToLocal, type PixiStage } from "./pixi.js";
 import {
   DRAG_THRESHOLD,
@@ -76,6 +79,7 @@ export interface PresentationUiState {
   activeSlideId: string;
   activeSlideIndex: number;
   activeBackground: string;
+  activeTransition: SlideTransition;
   selectedIds: string[];
   selectedKind: CanvasBlock["type"] | null;
   selectedVariant: CanvasTextBlock["props"]["variant"] | null;
@@ -150,6 +154,13 @@ interface PendingInsert {
   dragged: boolean;
 }
 
+interface TextViewMeta {
+  display: Container;
+  layout: RichTextLayout;
+  frameKey: string;
+  placeholder: Text | null;
+}
+
 const RAIL_WIDTH = 172;
 const RAIL_CARD_HEIGHT = 72;
 const RAIL_CARD_WIDTH = 128;
@@ -220,8 +231,12 @@ export class PresentationEditor implements TextInputHost {
   // Rail cards only depend on each slide's simplified layout, so they are
   // cached by slide id and redrawn only when that layout changes.
   private railLabel: Text | null = null;
-  private railSlides = new Map<string, { root: Container; key: string }>();
+  private railSlides = new Map<string, { root: Container; key: string; baseY: number }>();
   private railNumbers = new Map<string, Text>();
+  private railDirty = true;
+  private railScrollY = 0;
+  private railMaxScroll = 0;
+  private railFrame: number | null = null;
   private railDropLine: Graphics | null = null;
   private railDrag: {
     slideId: string;
@@ -231,6 +246,7 @@ export class PresentationEditor implements TextInputHost {
     active: boolean;
   } | null = null;
   private readonly blockViews = new Map<string, Container>();
+  private readonly textViews = new WeakMap<Container, TextViewMeta>();
   private readonly textures = new Map<string, Texture>();
   private readonly pendingImages = new Set<string>();
   private readonly pendingMedia = new Set<string>();
@@ -244,6 +260,11 @@ export class PresentationEditor implements TextInputHost {
   private editing = false;
   private caretVisible = true;
   private presenting = false;
+  private pendingSlideTransition = false;
+  private slideDirection: -1 | 0 | 1 = 0;
+  private slideAnimationFrame: number | null = null;
+  private entranceFrame: number | null = null;
+  private entranceEntries: { container: Container; y: number }[] = [];
   private scale = 1;
   private originX = 0;
   private originY = 0;
@@ -318,6 +339,9 @@ export class PresentationEditor implements TextInputHost {
   destroy(): void {
     this.destroyed = true;
     if (this.blinkTimer) window.clearInterval(this.blinkTimer);
+    if (this.slideAnimationFrame !== null) cancelAnimationFrame(this.slideAnimationFrame);
+    if (this.railFrame !== null) cancelAnimationFrame(this.railFrame);
+    this.stopEntrance();
     this.pauseAllMedia();
     this.unsubscribe?.();
     this.unsubscribeResize?.();
@@ -336,8 +360,13 @@ export class PresentationEditor implements TextInputHost {
 
   setActiveSlide(id: string): void {
     if (!this.slides.some((slide) => slide.id === id)) return;
+    this.railDirty = true;
     this.pauseAllMedia();
     this.activeSlideId = id;
+    const slideIndex = this.slides.findIndex((slide) => slide.id === id);
+    if (slideIndex >= 0) this.ensureRailVisible(slideIndex);
+    this.slideDirection = 0;
+    this.pendingSlideTransition = true;
     this.selectedIds = [];
     this.activeText = null;
     this.editing = false;
@@ -402,6 +431,7 @@ export class PresentationEditor implements TextInputHost {
     this.activeTool = { kind: "select" };
     this.contextMenu = null;
     this.refresh();
+    this.revealActiveSlide();
   }
 
   duplicateSlide(): void {
@@ -414,6 +444,7 @@ export class PresentationEditor implements TextInputHost {
     this.selectedIds = [];
     this.contextMenu = null;
     this.refresh();
+    this.revealActiveSlide();
   }
 
   deleteSlide(): void {
@@ -427,6 +458,7 @@ export class PresentationEditor implements TextInputHost {
     this.selectedIds = [];
     this.contextMenu = null;
     this.refresh();
+    this.revealActiveSlide();
   }
 
   setSlideBackground(color: string): void {
@@ -435,6 +467,16 @@ export class PresentationEditor implements TextInputHost {
       kind: "updateSlide",
       slideId: this.activeSlideId,
       background: color,
+    });
+    this.refresh();
+  }
+
+  setSlideTransition(transition: SlideTransition): void {
+    if (!this.activeSlideId) return;
+    executeCommand(this.doc, {
+      kind: "updateSlide",
+      slideId: this.activeSlideId,
+      transition,
     });
     this.refresh();
   }
@@ -1050,6 +1092,8 @@ export class PresentationEditor implements TextInputHost {
     const next = this.slides[Math.min(this.slides.length - 1, index + 1)];
     if (next) {
       this.activeSlideId = next.id;
+      this.slideDirection = 1;
+      this.pendingSlideTransition = true;
       this.refresh();
     }
   }
@@ -1061,6 +1105,8 @@ export class PresentationEditor implements TextInputHost {
     const previous = this.slides[Math.max(0, index - 1)];
     if (previous) {
       this.activeSlideId = previous.id;
+      this.slideDirection = -1;
+      this.pendingSlideTransition = true;
       this.refresh();
     }
   }
@@ -1070,6 +1116,8 @@ export class PresentationEditor implements TextInputHost {
     this.pauseAllMedia();
     const slide = this.slides[Math.max(0, Math.min(this.slides.length - 1, index))];
     if (!slide || slide.id === this.activeSlideId) return;
+    this.slideDirection = index > this.slides.findIndex((item) => item.id === this.activeSlideId) ? 1 : -1;
+    this.pendingSlideTransition = true;
     this.activeSlideId = slide.id;
     this.refresh();
   }
@@ -1417,14 +1465,15 @@ export class PresentationEditor implements TextInputHost {
       this.refresh();
       return;
     }
-    let textOnly = batch.events.length > 0;
+    let handled = batch.events.length > 0;
     for (const event of batch.events) {
-      if (!this.applyCanvasTextChange(event)) {
-        textOnly = false;
-        break;
-      }
+      if (this.applyCanvasTextChange(event)) continue;
+      if (this.applyCanvasBlockChange(event)) continue;
+      if (this.applyCanvasSlideChange(event)) continue;
+      handled = false;
+      break;
     }
-    if (textOnly) {
+    if (handled) {
       this.render();
       this.emitState();
       if (this.editing) this.focusTextInput();
@@ -1462,10 +1511,70 @@ export class PresentationEditor implements TextInputHost {
     return true;
   }
 
+  private applyCanvasBlockChange(event: LoroEventBatch["events"][number]): boolean {
+    const path = event.path as (string | number)[];
+    if (
+      path[0] !== "presentation" ||
+      path[1] !== "slides" ||
+      typeof path[2] !== "number" ||
+      path[3] !== "blocks" ||
+      typeof path[4] !== "number"
+    ) {
+      return false;
+    }
+    const slide = this.slides[path[2]];
+    if (!slide || !slide.children[path[4]]) return false;
+    const slides = this.doc.getMap("presentation").get("slides") as LoroMovableList | undefined;
+    const slideMap = slides?.get(path[2]) as LoroMap | undefined;
+    const blocks = slideMap?.get("blocks") as LoroMovableList | undefined;
+    const blockMap = blocks?.get(path[4]) as LoroMap | undefined;
+    if (!blockMap) return false;
+    try {
+      const next = readCanvasMap(blockMap);
+      if (next.id !== slide.children[path[4]].id) return false;
+      slide.children[path[4]] = next;
+      this.geometryRevision += 1;
+      this.railDirty = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private applyCanvasSlideChange(event: LoroEventBatch["events"][number]): boolean {
+    const path = event.path as (string | number)[];
+    if (
+      event.diff.type !== "map" ||
+      path[0] !== "presentation" ||
+      path[1] !== "slides" ||
+      typeof path[2] !== "number" ||
+      path.length !== 3
+    ) {
+      return false;
+    }
+    const slide = this.slides[path[2]];
+    if (!slide) return false;
+    const slides = this.doc.getMap("presentation").get("slides") as LoroMovableList | undefined;
+    const slideMap = slides?.get(path[2]) as LoroMap | undefined;
+    if (!slideMap) return false;
+    try {
+      const next = readSlideMap(slideMap);
+      if (next.id !== slide.id) return false;
+      this.slides[path[2]] = next;
+      this.geometryRevision += 1;
+      this.railDirty = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   private refresh(): void {
     if (this.destroyed) return;
     // A fresh snapshot replaces the block objects, so every derived geometry
-    // entry must be rebuilt.
+    // entry must be rebuilt. The rail only depends on slide order and block
+    // geometry, so it is invalidated here instead of on every text render.
+    this.railDirty = true;
     this.geometryRevision += 1;
     this.snapshot = materializeSnapshot(this.doc, this.documentId, "presentation");
     this.slides = this.snapshot.blocks.filter((block): block is Page => block.type === "page");
@@ -1487,7 +1596,109 @@ export class PresentationEditor implements TextInputHost {
     }
     this.render();
     this.emitState();
+    this.playSlideTransition();
     if (this.editing) this.focusTextInput();
+  }
+
+  private playSlideTransition(): void {
+    if (!this.pendingSlideTransition) return;
+    this.pendingSlideTransition = false;
+    this.stopEntrance();
+    const container = this.slideContainer;
+    if (!container || typeof window === "undefined") return;
+    const transition = this.activeSlide()?.props.transition ?? "fade";
+    if (transition === "none" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      container.alpha = 1;
+      this.slideDirection = 0;
+      return;
+    }
+    if (this.slideAnimationFrame !== null) cancelAnimationFrame(this.slideAnimationFrame);
+    const direction = this.slideDirection;
+    this.slideDirection = 0;
+    const targetX = this.originX;
+    const targetY = this.originY;
+    const startX = transition === "slide" ? targetX + direction * 84 : targetX;
+    const startAlpha = transition === "fade" ? 0 : 0.2;
+    const started = performance.now();
+    const duration = transition === "fade" ? 200 : 210;
+    container.x = startX;
+    container.y = targetY;
+    container.alpha = startAlpha;
+    const step = (now: number) => {
+      if (this.destroyed) return;
+      const progress = Math.min(1, (now - started) / duration);
+      const eased = 1 - (1 - progress) ** 3;
+      container.x = startX + (targetX - startX) * eased;
+      container.alpha = startAlpha + (1 - startAlpha) * eased;
+      this.stage.render();
+      if (progress < 1) {
+        this.slideAnimationFrame = requestAnimationFrame(step);
+      } else {
+        this.slideAnimationFrame = null;
+        container.x = targetX;
+        container.y = targetY;
+        container.alpha = 1;
+        this.stage.render();
+        if (this.presenting) this.playEntrance();
+      }
+    };
+    this.slideAnimationFrame = requestAnimationFrame(step);
+  }
+
+  private stopEntrance(): void {
+    if (this.entranceFrame !== null) cancelAnimationFrame(this.entranceFrame);
+    this.entranceFrame = null;
+    for (const entry of this.entranceEntries) {
+      entry.container.alpha = 1;
+      entry.container.y = entry.y;
+    }
+    this.entranceEntries = [];
+  }
+
+  private playEntrance(): void {
+    if (!this.presenting || this.destroyed) return;
+    const slide = this.activeSlide();
+    if (!slide || slide.children.length === 0) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    this.stopEntrance();
+    const entries: { container: Container; y: number }[] = [];
+    for (const block of slide.children) {
+      const container = this.blockViews.get(block.id);
+      if (!container) continue;
+      entries.push({ container, y: container.y });
+      container.alpha = 0;
+      container.y += 14;
+    }
+    if (entries.length === 0) return;
+    this.entranceEntries = entries;
+    const started = performance.now();
+    const duration = 280;
+    const stagger = 26;
+    const step = (now: number) => {
+      if (this.destroyed) return;
+      let active = false;
+      for (let index = 0; index < entries.length; index += 1) {
+        const entry = entries[index];
+        const progress = Math.min(1, Math.max(0, (now - started - index * stagger) / duration));
+        if (progress >= 1) {
+          entry.container.alpha = 1;
+          entry.container.y = entry.y;
+          continue;
+        }
+        active = true;
+        const eased = 1 - (1 - progress) ** 3;
+        entry.container.alpha = eased;
+        entry.container.y = entry.y + 14 * (1 - eased);
+      }
+      this.stage.render();
+      if (active) {
+        this.entranceFrame = requestAnimationFrame(step);
+      } else {
+        this.entranceFrame = null;
+        this.entranceEntries = [];
+      }
+    };
+    this.entranceFrame = requestAnimationFrame(step);
   }
 
   private flatBlockExistsBeforeRender(id: string): boolean {
@@ -1512,6 +1723,16 @@ export class PresentationEditor implements TextInputHost {
     this.scale = effective.scale;
     this.originX = effective.x;
     this.originY = effective.y;
+    if (this.slideAnimationFrame !== null) {
+      cancelAnimationFrame(this.slideAnimationFrame);
+      this.slideAnimationFrame = null;
+    }
+    this.stopEntrance();
+    if (this.slideContainer) {
+      this.slideContainer.x = this.originX;
+      this.slideContainer.y = this.originY;
+      this.slideContainer.alpha = 1;
+    }
   }
 
   private applyView(view: ViewportRect): void {
@@ -1547,6 +1768,7 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private render(): void {
+    this.rail.visible = !this.presenting;
     this.background.clear();
     if (this.presenting) {
       this.background.rect(0, 0, this.stage.width, this.stage.height).fill({ color: 0x2a332a });
@@ -1559,16 +1781,19 @@ export class PresentationEditor implements TextInputHost {
     // The slide layer is a persistent tree: block containers are cached by
     // block id and reused across frames, so an edit or a scroll updates a
     // handful of containers instead of destroying and rebuilding the slide.
-    this.slideLayer.removeChildren().forEach((child) => {
-      if (child !== this.slideContainer) child.destroy({ children: true });
-    });
+    for (let index = this.slideLayer.children.length - 1; index >= 0; index -= 1) {
+      const child = this.slideLayer.children[index];
+      if (child === this.slideContainer) continue;
+      this.slideLayer.removeChild(child);
+      child.destroy({ children: true });
+    }
     if (!this.slideContainer) {
       this.slideContainer = new Container();
       this.slideBackground = new Graphics();
       this.slideContainer.addChild(this.slideBackground);
     }
     const slideContainer = this.slideContainer;
-    this.slideLayer.addChild(slideContainer);
+    if (slideContainer.parent !== this.slideLayer) this.slideLayer.addChild(slideContainer);
     slideContainer.x = this.originX;
     slideContainer.y = this.originY;
     slideContainer.scale.set(this.scale);
@@ -1599,7 +1824,10 @@ export class PresentationEditor implements TextInputHost {
       .fill({ color: parseInt(slide.props.background.slice(1), 16) })
       .stroke({ color: 0xe1e6df, width: 1 / this.scale });
 
-    if (!this.presenting && !this.railCollapsed) this.renderRail();
+    if (!this.presenting && !this.railCollapsed && this.railDirty) {
+      this.renderRail();
+      this.railDirty = false;
+    }
 
     if (!this.slideEmptyHint) {
       this.slideEmptyHint = new Container();
@@ -1708,6 +1936,21 @@ export class PresentationEditor implements TextInputHost {
       this.activeRenderIds.add(block.id);
       return { container: cached, rebuilt: false };
     }
+    if (cached && block.type === "text") {
+      const meta = this.textViews.get(cached);
+      if (meta && meta.frameKey === this.textFrameKey(block)) {
+        if (cached.parent !== parent) {
+          cached.removeFromParent();
+          parent.addChildAt(cached, childSlot);
+        } else if (cached.parent.getChildIndex(cached) !== childSlot) {
+          parent.setChildIndex(cached, childSlot);
+        }
+        this.updateTextView(cached, block, meta);
+        this.blockSignatures.set(block.id, signature);
+        this.activeRenderIds.add(block.id);
+        return { container: cached, rebuilt: false };
+      }
+    }
     const container = new Container();
     if (cached) {
       // The block's content changed: replace its view instead of leaving the
@@ -1769,51 +2012,107 @@ export class PresentationEditor implements TextInputHost {
     }
   }
 
+  private textFrameKey(block: CanvasTextBlock): string {
+    return [
+      block.props.variant,
+      block.props.fontSize,
+      block.props.fontFamily,
+      block.props.horizontalAlign,
+      block.props.verticalAlign,
+      block.props.bulletLevel,
+      block.style.fill ?? "",
+      block.transform.width,
+      block.transform.height,
+    ].join("\u0000");
+  }
+
+  private layoutForTextBlock(block: CanvasTextBlock): RichTextLayout {
+    const maxWidth = Math.max(20, block.transform.width - TEXT_PADDING_X * 2);
+    const style = canvasVariantStyle(
+      block.props.variant,
+      block.props.fontSize,
+      block.props.fontFamily,
+      block.props.horizontalAlign,
+      maxWidth,
+    );
+    if (block.style.fill) style.textColor = block.style.fill;
+    const key = `${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.style.fill ?? ""}\u0000${maxWidth}\u0000${textDeltaKey(block.text)}`;
+    const cached = this.textLayoutCache.get(block.id);
+    const layout = layoutRichTextIncremental(
+      block.text,
+      style,
+      maxWidth,
+      this.measure,
+      cached?.layout,
+    );
+    if (!cached || cached.key !== key) {
+      this.textLayoutCache.set(block.id, { key, layout });
+    }
+    this.blockLayouts.set(block.id, layout);
+    return layout;
+  }
+
+  private createTextPlaceholder(block: CanvasTextBlock, offsetY: number): Text {
+    const placeholder = createText({
+      text: "Type something",
+      style: {
+        fontFamily: block.props.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
+        fontSize: block.props.fontSize,
+        fill: 0xa5ac9f,
+      },
+    });
+    placeholder.x = TEXT_PADDING_X;
+    placeholder.y = TEXT_PADDING_Y + offsetY;
+    return placeholder;
+  }
+
+  private createTextView(container: Container, block: CanvasTextBlock): TextViewMeta {
+    const layout = this.layoutForTextBlock(block);
+    const offsetY = this.textOffsetY(block, layout.height);
+    const display = createRichTextDisplay(layout, {
+      resolution: this.stage.app.renderer.resolution,
+    });
+    display.x = TEXT_PADDING_X;
+    display.y = TEXT_PADDING_Y + offsetY;
+    container.addChild(display);
+    const placeholder = layout.text.length === 0 ? this.createTextPlaceholder(block, offsetY) : null;
+    if (placeholder) container.addChild(placeholder);
+    const meta: TextViewMeta = {
+      display,
+      layout,
+      frameKey: this.textFrameKey(block),
+      placeholder,
+    };
+    this.textViews.set(container, meta);
+    return meta;
+  }
+
+  private updateTextView(container: Container, block: CanvasTextBlock, meta: TextViewMeta): void {
+    const layout = this.layoutForTextBlock(block);
+    const offsetY = this.textOffsetY(block, layout.height);
+    updateRichTextDisplay(meta.display, layout, {
+      resolution: this.stage.app.renderer.resolution,
+    });
+    meta.display.x = TEXT_PADDING_X;
+    meta.display.y = TEXT_PADDING_Y + offsetY;
+    meta.layout = layout;
+    if (layout.text.length === 0) {
+      if (!meta.placeholder) {
+        meta.placeholder = this.createTextPlaceholder(block, offsetY);
+        container.addChild(meta.placeholder);
+      }
+      meta.placeholder.visible = true;
+      meta.placeholder.x = TEXT_PADDING_X;
+      meta.placeholder.y = TEXT_PADDING_Y + offsetY;
+    } else if (meta.placeholder) {
+      meta.placeholder.visible = false;
+    }
+  }
+
   private buildBlockContent(container: Container, block: CanvasBlock): void {
     if (block.type === "group") return;
     if (block.type === "text") {
-      const maxWidth = Math.max(20, block.transform.width - TEXT_PADDING_X * 2);
-      const style = canvasVariantStyle(
-        block.props.variant,
-        block.props.fontSize,
-        block.props.fontFamily,
-        block.props.horizontalAlign,
-        maxWidth,
-      );
-      if (block.style.fill) style.textColor = block.style.fill;
-      const key = `${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.style.fill ?? ""}\u0000${maxWidth}\u0000${textDeltaKey(block.text)}`;
-      const cached = this.textLayoutCache.get(block.id);
-      const layout = layoutRichTextIncremental(
-        block.text,
-        style,
-        maxWidth,
-        this.measure,
-        cached?.layout,
-      );
-      if (!cached || cached.key !== key) {
-        this.textLayoutCache.set(block.id, { key, layout });
-      }
-      this.blockLayouts.set(block.id, layout);
-      const offsetY = this.textOffsetY(block, layout.height);
-      const display = createRichTextDisplay(layout, {
-        resolution: this.stage.app.renderer.resolution,
-      });
-      display.x = TEXT_PADDING_X;
-      display.y = TEXT_PADDING_Y + offsetY;
-      container.addChild(display);
-      if (layout.text.length === 0) {
-        const placeholder = createText({
-          text: "Type something",
-          style: {
-            fontFamily: block.props.fontFamily === "mono" ? "JetBrains Mono" : "Inter",
-            fontSize: block.props.fontSize,
-            fill: 0xa5ac9f,
-          },
-        });
-        placeholder.x = TEXT_PADDING_X;
-        placeholder.y = TEXT_PADDING_Y + offsetY;
-        container.addChild(placeholder);
-      }
+      this.createTextView(container, block);
       if (block.props.variant === "bullet") {
         const marker = new Graphics()
           .circle(TEXT_PADDING_X + block.props.bulletLevel * 20 - 10, TEXT_PADDING_Y + 14, 2.5)
@@ -1991,7 +2290,6 @@ export class PresentationEditor implements TextInputHost {
       world: entry.world,
       width: entry.width,
       height: entry.height,
-      transformId: entry.block.id,
     });
   }
 
@@ -2093,7 +2391,6 @@ export class PresentationEditor implements TextInputHost {
           world,
           width: naturalWidth,
           height: naturalHeight,
-          transformId: block.id,
         });
         if (block.type === "group") {
           walk(block.children, world, block.id, top, depth + 1);
@@ -2105,6 +2402,42 @@ export class PresentationEditor implements TextInputHost {
 
   private transformOf(block: CanvasBlock): Transform {
     return this.previews.get(block.id) ?? block.transform;
+  }
+
+  private railViewportHeight(): number {
+    return Math.max(0, this.stage.height - RAIL_CARD_TOP - 24);
+  }
+
+  private ensureRailVisible(index: number): void {
+    const viewport = this.railViewportHeight();
+    const top = index * RAIL_CARD_PITCH;
+    const bottom = top + RAIL_CARD_HEIGHT;
+    if (top < this.railScrollY) this.railScrollY = top;
+    else if (bottom > this.railScrollY + viewport) this.railScrollY = bottom - viewport;
+    const maxScroll = Math.max(0, this.slides.length * RAIL_CARD_PITCH - viewport);
+    this.railScrollY = Math.max(0, Math.min(maxScroll, this.railScrollY));
+  }
+
+  private revealActiveSlide(): void {
+    const index = this.slides.findIndex((slide) => slide.id === this.activeSlideId);
+    if (index < 0) return;
+    const previous = this.railScrollY;
+    this.ensureRailVisible(index);
+    if (previous === this.railScrollY) return;
+    this.railDirty = true;
+    this.render();
+    this.emitState();
+  }
+
+  private scheduleRailRender(): void {
+    if (this.railFrame !== null || this.destroyed) return;
+    this.railFrame = requestAnimationFrame(() => {
+      this.railFrame = null;
+      if (this.destroyed) return;
+      this.railDirty = true;
+      this.render();
+      this.emitState();
+    });
   }
 
   private renderRail(): void {
@@ -2122,16 +2455,24 @@ export class PresentationEditor implements TextInputHost {
       this.railLabel.y = 18;
       this.rail.addChild(this.railLabel);
     }
-    for (const entry of this.railSlides.values()) {
-      entry.root.visible = false;
-      entry.root.alpha = 1;
-    }
+    const viewportHeight = this.railViewportHeight();
+    this.railMaxScroll = Math.max(0, this.slides.length * RAIL_CARD_PITCH - viewportHeight);
+    this.railScrollY = Math.max(0, Math.min(this.railMaxScroll, this.railScrollY));
+    const firstRailIndex = Math.max(0, Math.floor(this.railScrollY / RAIL_CARD_PITCH) - 1);
+    const lastRailIndex = Math.min(
+      this.slides.length - 1,
+      Math.ceil((this.railScrollY + viewportHeight) / RAIL_CARD_PITCH) + 1,
+    );
+    const visibleRailIds = new Set<string>();
     const scale = RAIL_CARD_WIDTH / SLIDE_WIDTH;
-    this.slides.forEach((slide, index) => {
-      const y = RAIL_CARD_TOP + index * RAIL_CARD_PITCH;
+    for (let index = firstRailIndex; index <= lastRailIndex; index += 1) {
+      const slide = this.slides[index];
+      if (!slide) continue;
+      visibleRailIds.add(slide.id);
+      const y = RAIL_CARD_TOP + index * RAIL_CARD_PITCH - this.railScrollY;
       const selected = slide.id === this.activeSlideId;
       const x = 20;
-      const key = slide.children
+      const key = `${index}:${selected ? 1 : 0}:${slide.children
         .slice(0, 10)
         .filter((block) => block.type !== "group")
         .map((block) => {
@@ -2139,11 +2480,12 @@ export class PresentationEditor implements TextInputHost {
           const kind = block.type === "shape" ? block.style.fill ?? "" : block.type;
           return `${kind}:${t.x},${t.y},${t.width},${t.height}`;
         })
-        .join("|");
+        .join("|")}`;
       let entry = this.railSlides.get(slide.id);
       if (!entry || entry.key !== key) {
         if (entry) {
           this.rail.removeChild(entry.root);
+          entry.root.cacheAsTexture(false);
           entry.root.destroy({ children: true });
           this.railNumbers.delete(slide.id);
         }
@@ -2180,33 +2522,22 @@ export class PresentationEditor implements TextInputHost {
           );
         }
         root.addChild(this.railNumber(slide.id, index + 1, selected, x, y));
-        this.railSlides.set(slide.id, { root, key });
+        entry = { root, key, baseY: y };
+        this.railSlides.set(slide.id, entry);
         this.rail.addChild(root);
-        entry = this.railSlides.get(slide.id)!;
+        root.cacheAsTexture(true);
       } else {
-        // Selection state can change without any layout change, so keep the
-        // cached card in sync with the active slide.
-        const frame = entry.root.getChildAt<Graphics>(1);
-        if (frame) {
-          frame
-            .clear()
-            .rect(x, y, RAIL_CARD_WIDTH, RAIL_CARD_HEIGHT)
-            .fill({ color: 0xfdfefb })
-            .stroke({ color: selected ? 0x2b6b5e : 0xc5ccb6, width: selected ? 2 : 1 });
-        }
-        const number = this.railNumbers.get(slide.id);
-        if (number) {
-          number.text = String(index + 1);
-          number.style = { fontFamily: "Inter", fontSize: 10, fill: selected ? 0x2b6b5e : 0xa5ac9f };
-          number.x = x + 5;
-          number.y = y + RAIL_CARD_HEIGHT + 1;
-        }
+        entry.root.y = y - entry.baseY;
       }
+      entry.root.alpha = 1;
+      const number = this.railNumbers.get(slide.id);
+      if (number) number.text = String(index + 1);
       entry.root.visible = true;
-    });
+    }
     for (const [id, entry] of this.railSlides) {
-      if (entry.root.visible) continue;
+      if (visibleRailIds.has(id)) continue;
       this.rail.removeChild(entry.root);
+      entry.root.cacheAsTexture(false);
       entry.root.destroy({ children: true });
       this.railSlides.delete(id);
       this.railNumbers.delete(id);
@@ -2220,7 +2551,11 @@ export class PresentationEditor implements TextInputHost {
     if (this.railDrag?.active) {
       const dragged = this.railSlides.get(this.railDrag.slideId);
       if (dragged) dragged.root.alpha = 0.45;
-      const y = RAIL_CARD_TOP + this.railDrag.toIndex * RAIL_CARD_PITCH - 7;
+      const y =
+        RAIL_CARD_TOP +
+        this.railDrag.toIndex * RAIL_CARD_PITCH -
+        this.railScrollY -
+        7;
       drop
         .roundRect(20, y - 1, RAIL_CARD_WIDTH, 3, 1.5)
         .fill({ color: 0x2b6b5e });
@@ -2410,6 +2745,7 @@ export class PresentationEditor implements TextInputHost {
       activeSlideId: slide?.id ?? "",
       activeSlideIndex: this.slides.findIndex((item) => item.id === slide?.id),
       activeBackground: slide?.props.background ?? "#fdfefb",
+      activeTransition: slide?.props.transition ?? "fade",
       selectedIds: [...this.selectedIds],
       selectedKind: selected?.type ?? null,
       selectedVariant: selected?.type === "text" ? selected.props.variant : null,
@@ -2752,7 +3088,7 @@ export class PresentationEditor implements TextInputHost {
       if (event.button !== 0) return;
       event.preventDefault();
       const index = clamp(
-        Math.floor((screen.y - RAIL_CARD_TOP) / RAIL_CARD_PITCH),
+        Math.floor((screen.y - RAIL_CARD_TOP + this.railScrollY) / RAIL_CARD_PITCH),
         0,
         this.slides.length - 1,
       );
@@ -2910,7 +3246,7 @@ export class PresentationEditor implements TextInputHost {
         this.railDrag.active = true;
       }
       const index = clamp(
-        Math.round((screen.y - RAIL_CARD_TOP) / RAIL_CARD_PITCH),
+        Math.round((screen.y - RAIL_CARD_TOP + this.railScrollY) / RAIL_CARD_PITCH),
         0,
         this.slides.length - 1,
       );
@@ -3109,6 +3445,14 @@ export class PresentationEditor implements TextInputHost {
     if (this.presenting) return;
     event.preventDefault();
     const screen = screenToLocal(this.stage.app.canvas, event);
+    if (!this.railCollapsed && screen.x < RAIL_WIDTH && !event.ctrlKey && !event.metaKey) {
+      this.railScrollY = Math.max(
+        0,
+        Math.min(this.railMaxScroll, this.railScrollY + event.deltaY),
+      );
+      this.scheduleRailRender();
+      return;
+    }
     if (event.ctrlKey || event.metaKey) {
       const factor = clamp(Math.exp(-event.deltaY * 0.0015), 0.2, 5);
       this.applyView(
@@ -3127,7 +3471,11 @@ export class PresentationEditor implements TextInputHost {
     event.preventDefault();
     const screen = screenToLocal(this.stage.app.canvas, event);
     if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
-      const index = clamp(Math.floor((screen.y - 46) / 86), 0, this.slides.length - 1);
+      const index = clamp(
+        Math.floor((screen.y - RAIL_CARD_TOP + this.railScrollY) / RAIL_CARD_PITCH),
+        0,
+        this.slides.length - 1,
+      );
       const slide = this.slides[index];
       if (slide) this.setActiveSlide(slide.id);
       this.contextMenu = { x: screen.x, y: screen.y, kind: "slide" };

@@ -63,7 +63,6 @@ export interface GanttBar {
   start: string;
   end: string;
   progress: number;
-  lane: number;
   spanDays: number;
 }
 
@@ -71,7 +70,6 @@ export interface GanttProjection {
   range: { start: string; end: string } | null;
   bars: GanttBar[];
   unscheduled: RowProjection["rows"];
-  lanes: number;
 }
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -506,10 +504,10 @@ export function buildGantt(
   const endField = database.fields.find((item) => item.id === view.config.endFieldId);
   const progressField = database.fields.find((item) => item.id === view.config.progressFieldId);
   if (!startField || startField.type !== "date" || !endField || endField.type !== "date") {
-    return { range: null, bars: [], unscheduled: projection.rows, lanes: 0 };
+    return { range: null, bars: [], unscheduled: projection.rows };
   }
   const unscheduled: ProjectedRow[] = [];
-  const candidates: Omit<GanttBar, "lane">[] = [];
+  const bars: GanttBar[] = [];
   for (const projected of projection.rows) {
     const startValue = projected.row.cells[startField.id];
     const endValue = projected.row.cells[endField.id];
@@ -528,7 +526,7 @@ export function buildGantt(
       typeof progressValue === "number" && Number.isFinite(progressValue)
         ? Math.min(100, Math.max(0, progressValue))
         : 0;
-    candidates.push({
+    bars.push({
       row: projected.row,
       start,
       end,
@@ -536,23 +534,12 @@ export function buildGantt(
       spanDays: daysBetween(start, end) + 1,
     });
   }
-  if (candidates.length === 0) {
-    return { range: null, bars: [], unscheduled, lanes: 0 };
+  if (bars.length === 0) {
+    return { range: null, bars: [], unscheduled };
   }
-  const rangeStart = candidates.reduce((min, bar) => (bar.start < min ? bar.start : min), candidates[0].start);
-  const rangeEnd = candidates.reduce((max, bar) => (bar.end > max ? bar.end : max), candidates[0].end);
-  const laneEnds: string[] = [];
-  const bars: GanttBar[] = candidates.map((candidate) => {
-    let lane = laneEnds.findIndex((end) => end < candidate.start);
-    if (lane < 0) {
-      lane = laneEnds.length;
-      laneEnds.push(candidate.end);
-    } else {
-      laneEnds[lane] = candidate.end;
-    }
-    return { ...candidate, lane };
-  });
-  return { range: { start: rangeStart, end: rangeEnd }, bars, unscheduled, lanes: laneEnds.length };
+  const rangeStart = bars.reduce((min, bar) => (bar.start < min ? bar.start : min), bars[0].start);
+  const rangeEnd = bars.reduce((max, bar) => (bar.end > max ? bar.end : max), bars[0].end);
+  return { range: { start: rangeStart, end: rangeEnd }, bars, unscheduled };
 }
 
 export function formatDate(date: Date): string {

@@ -1,8 +1,11 @@
 import { Assets, Container, Graphics, Sprite, Text, Texture, type TextStyleFontWeight } from "pixi.js";
 import { createText } from "./pixiText.js";
+import { canShareDatabaseColumns, encodeDatabaseColumns } from "./databaseColumns.js";
+import { galleryWindow } from "./databaseGallery.js";
 import {
   LoroDoc,
   UndoManager,
+  isContainer,
   type LoroEventBatch,
   type LoroMap,
   type LoroMovableList,
@@ -20,6 +23,7 @@ import type {
   GridView,
   ProjectedRow,
   Row,
+  RowMatch,
   SortSpec,
   View,
   ViewConfigPatch,
@@ -43,6 +47,9 @@ import {
   materializeSnapshot,
   newBlockId,
   readDatabaseMap,
+  readFields,
+  readRowMap,
+  readViews,
   projectRows,
   resolveGroupFieldIds,
 } from "@visionary/core";
@@ -204,6 +211,22 @@ type GridDisplayItem =
       height: number;
     };
 
+interface GridDisplay {
+  length: number;
+  totalHeight: number;
+  itemAt(index: number): GridDisplayItem | undefined;
+  firstVisible(scrollY: number): number;
+}
+
+interface GanttRowView {
+  root: Container;
+  title: Text;
+  meta: Text;
+  bar: Graphics;
+  progress: Graphics;
+  key: string;
+}
+
 const CELL_FONT = '"Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif';
 const MONO_FONT = '"JetBrains Mono", "SFMono-Regular", monospace';
 const DEFAULT_GRID_ROW = 36;
@@ -212,6 +235,11 @@ const HEADER_HEIGHT = 40;
 const ROW_NUMBER_WIDTH = 48;
 const TABLE_TOP = 104;
 const TRUNCATE_CACHE_LIMIT = 4_000;
+const PROJECTION_WORKER_THRESHOLD = 2_000;
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
 
 function buildView(type: ViewType, fields: Field[]): View {
   const ids = fields.map((field) => field.id);
@@ -307,12 +335,16 @@ export class DatabaseEditor implements TextInputHost {
   // The grid header is identical on every scroll frame; rebuild it only when
   // the column set, order or widths change.
   private gridHeader: Container | null = null;
+  private gridHeaderScroll: Container | null = null;
   private gridHeaderKey = "";
+  private readonly gridLines = new Graphics();
   // Title + counter line is unchanged on scroll frames.
   private panelTitle: Container | null = null;
   private panelTitleKey = "";
   private readonly overlay = new Graphics();
   private snapshot: DatabaseBlock | null = null;
+  /** True when the editor snapshot matches the current Loro state. */
+  private snapshotSynced = false;
   private activeViewId: string | null = null;
   private selectedCell: { rowId: string; fieldId: string } | null = null;
   private selectionAnchor: { rowId: string; fieldId: string } | null = null;
@@ -320,6 +352,13 @@ export class DatabaseEditor implements TextInputHost {
   private selectedRowId: string | null = null;
   private gridScrollY = 0;
   private gridMaxScroll = 0;
+  private gridScrollX = 0;
+  private gridMaxScrollX = 0;
+  private gridScrollWidth = 0;
+  private ganttScrollY = 0;
+  private ganttMaxScroll = 0;
+  private galleryScrollY = 0;
+  private galleryMaxScroll = 0;
   private sidePanelWidth = 0;
   private month = formatDate(new Date()).slice(0, 7);
   private unsubscribe: (() => void) | null = null;
@@ -334,22 +373,38 @@ export class DatabaseEditor implements TextInputHost {
   } | null = null;
   private draftRevision = 0;
   private quickQueries = new Map<string, string>();
+  private readonly projectionFields = new Set<string>();
+  private readonly structureFields = new Set<string>();
   private projectionCache: ProjectedRow[] | null = null;
   private gridItemsRevision = 0;
   // Bumped on every snapshot change (not just view-affecting ones), because
   // the non-grid views paint every visible field's cell value.
   private dataRevision = 0;
   private viewSignature = "";
-  // Caches the whole flattened grid item list, not just its height: rebuilding
-  // it per scroll frame allocates one object per row (10k rows = 10k/frame).
+  // Ungrouped grids address rows directly; grouped grids keep a flattened
+  // item list because group headers and child rows need a shared cursor.
   private gridItemsCache: {
     viewId: string;
     revision: number;
     rows: ProjectedRow[];
     rowHeight: number;
-    items: GridDisplayItem[];
-    totalHeight: number;
+    display: GridDisplay;
   } | null = null;
+  private readonly ganttStatic = new Container();
+  private ganttStaticKey = "";
+  private readonly ganttBody = new Container();
+  private readonly ganttRows = new Map<string, GanttRowView>();
+  private readonly ganttActiveIds = new Set<string>();
+  private readonly ganttScrollbar = new Graphics();
+  private readonly ganttMask = new Graphics();
+  private projectionWorker: Worker | null = null;
+  private projectionPendingKey = "";
+  private projectionWorkerKey = "";
+  private projectionWorkerRows: ProjectedRow[] | null = null;
+  private projectionWorkerDataRevision = -1;
+  private projectionWorkerNeedsFullSync = true;
+  private readonly projectionWorkerDirtyRows = new Map<string, Row>();
+  private projectionWorkerFailed = false;
   private queryTimer: number | null = null;
   private lastProjectionCount = 0;
   private collapsedGroupsByView = new Map<string, Set<string>>();
@@ -381,12 +436,14 @@ export class DatabaseEditor implements TextInputHost {
   private fieldsById = new Map<string, Field>();
   private renderedRows: { row: Row; y: number; height: number }[] = [];
   private renderedGroups: { key: string; y: number; height: number }[] = [];
-  // Grid cells are re-drawn on every scroll/edit frame. Pooling one Text and
-  // one rule per visible cell turns destroy+recreate into property updates.
-  private cellTextPool: Text[] = [];
-  private cellTextStyleKeys: string[] = [];
-  private cellRulePool: Graphics[] = [];
-  private cellTextCursor = 0;
+  // Grid cells are redrawn on every scroll/edit frame. Cell text is keyed by
+  // row+field so scrolling rebinds only the row entering the viewport; rules
+  // stay in a cursor pool because their geometry changes every frame anyway.
+  private readonly cellTextByKey = new Map<string, Text>();
+  private readonly cellTextActive = new Set<string>();
+  private readonly cellTextFree: Text[] = [];
+  private readonly cellTextStyles = new WeakMap<Text, string>();
+  private readonly cellRulePool: Graphics[] = [];
   private cellRuleCursor = 0;
   private renderedCells: {
     rowId: string;
@@ -422,6 +479,9 @@ export class DatabaseEditor implements TextInputHost {
   private columnPreview = new Map<string, number>();
   private columnDrag: { fieldId: string; startX: number; startWidth: number; maxWidth: number } | null = null;
   private rowHeight = DEFAULT_GRID_ROW;
+  private renderFrame: number | null = null;
+  private scrollEndTimer: number | null = null;
+  private scrolling = false;
   private destroyed = false;
 
   constructor(
@@ -449,9 +509,25 @@ export class DatabaseEditor implements TextInputHost {
     stage.app.canvas.setAttribute("aria-label", "Database canvas");
     this.input.attach(this);
     stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.content, this.ruleLayer, this.textLayer, this.overlay);
+    this.root.addChild(
+      this.background,
+      this.content,
+      this.ganttStatic,
+      this.ganttBody,
+      this.ganttMask,
+      this.ganttScrollbar,
+      this.ruleLayer,
+      this.gridLines,
+      this.textLayer,
+      this.overlay,
+    );
+    this.ganttStatic.visible = false;
+    this.ganttBody.visible = false;
+    this.ganttBody.mask = this.ganttMask;
+    this.ganttScrollbar.visible = false;
     this.bindPointer();
     this.bindSelectionClipboard();
+    this.startProjectionWorker();
     this.unsubscribe = doc.subscribe((batch) => this.handleLoroBatch(batch));
     this.refresh();
   }
@@ -467,9 +543,18 @@ export class DatabaseEditor implements TextInputHost {
   destroy(): void {
     this.destroyed = true;
     if (this.queryTimer !== null) window.clearTimeout(this.queryTimer);
+    if (this.renderFrame !== null) cancelAnimationFrame(this.renderFrame);
+    if (this.scrollEndTimer !== null) window.clearTimeout(this.scrollEndTimer);
     this.unsubscribe?.();
     for (const cleanup of this.cleanups) cleanup();
     this.input.destroy();
+    this.clearGanttRows();
+    this.projectionWorker?.terminate();
+    this.projectionWorker = null;
+    this.cellTextByKey.clear();
+    this.cellTextFree.length = 0;
+    this.gridHeader = null;
+    this.gridHeaderScroll = null;
     this.stage.app.stage.removeChild(this.root);
     this.root.destroy({ children: true });
   }
@@ -483,6 +568,9 @@ export class DatabaseEditor implements TextInputHost {
 
   scrollToTop(): void {
     this.gridScrollY = 0;
+    this.gridScrollX = 0;
+    this.ganttScrollY = 0;
+    this.galleryScrollY = 0;
     this.formScroll = 0;
     this.refresh();
   }
@@ -501,6 +589,9 @@ export class DatabaseEditor implements TextInputHost {
     this.selectionAnchor = null;
     this.input.blur();
     this.gridScrollY = 0;
+    this.gridScrollX = 0;
+    this.ganttScrollY = 0;
+    this.galleryScrollY = 0;
     this.projectionCache = null;
     this.refresh();
   }
@@ -799,7 +890,18 @@ export class DatabaseEditor implements TextInputHost {
     // The draft is edited in place, so the cached effective view (and any
     // signature derived from it) is stale from here on.
     this.draftRevision += 1;
-    this.projectionCache = null;
+    const keys = Object.keys(patch);
+    const projectionChanged = keys.some(
+      (key) => key === "filters" || key === "sorts" || key === "searchText",
+    );
+    const structureChanged = keys.some(
+      (key) => key === "groupByFieldId" || key === "groupByFieldIds",
+    );
+    if (projectionChanged) this.projectionCache = null;
+    if (projectionChanged || structureChanged) {
+      this.gridItemsRevision += 1;
+      this.gridItemsCache = null;
+    }
     this.refresh();
   }
 
@@ -921,6 +1023,7 @@ export class DatabaseEditor implements TextInputHost {
     this.queryTimer = window.setTimeout(() => {
       this.queryTimer = null;
       this.projectionCache = null;
+      this.rebuildViewDependencies();
       this.computeLayout();
       this.render();
       this.emitState();
@@ -936,6 +1039,7 @@ export class DatabaseEditor implements TextInputHost {
       this.queryTimer = null;
     }
     this.projectionCache = null;
+    this.rebuildViewDependencies();
     this.computeLayout();
     this.render();
     this.emitState();
@@ -1790,20 +1894,62 @@ export class DatabaseEditor implements TextInputHost {
       return;
     }
     let cellOnly = batch.events.length > 0;
-    let affectsView = false;
+    let collectionsOnly = batch.events.length > 0;
+    let rowListChanged = false;
+    let collectionChanged = false;
+    let needsFullSync = false;
+    let projectionDirty = false;
+    let structureDirty = false;
     for (const event of batch.events) {
       if (!this.applyDatabaseCellChange(event)) {
         cellOnly = false;
-        break;
+        if (this.applyRowListChange(event)) {
+          rowListChanged = true;
+          collectionsOnly = false;
+          continue;
+        }
+        if (this.isFieldOrViewEvent(event)) {
+          collectionChanged = true;
+          continue;
+        }
+        collectionsOnly = false;
+        needsFullSync = true;
+        continue;
       }
-      if (this.cellFieldIds(event).some((fieldId) => this.fieldAffectsView(fieldId))) affectsView = true;
+      for (const fieldId of this.cellFieldIds(event)) {
+        if (this.projectionFields.has(fieldId)) projectionDirty = true;
+        if (this.structureFields.has(fieldId)) structureDirty = true;
+      }
+    }
+    if (rowListChanged && collectionChanged) needsFullSync = true;
+    if (needsFullSync) {
+      this.snapshotSynced = false;
+      this.syncDatabase();
+      this.render();
+      this.emitState();
+      if (this.activeCell?.editing) this.focusCellInput();
+      if (this.activeFormField) this.focusFormInput();
+      return;
+    }
+    if (rowListChanged) {
+      const snapshot = this.snapshot;
+      if (!snapshot) return;
+      this.snapshotSynced = true;
+      this.adoptDatabase(snapshot.props);
+      this.render();
+      this.emitState();
+      if (this.activeCell?.editing) this.focusCellInput();
+      if (this.activeFormField) this.focusFormInput();
+      return;
     }
     if (cellOnly) {
+      // Cell edits mutate rows in place, so the snapshot remains current.
+      this.snapshotSynced = true;
       // Any cell edit changes what the non-grid views paint, even when the
       // field is not part of the current grid projection.
       this.dataRevision += 1;
-      if (affectsView) {
-        this.projectionCache = null;
+      if (projectionDirty) this.projectionCache = null;
+      if (projectionDirty || structureDirty) {
         this.gridItemsRevision += 1;
         this.gridItemsCache = null;
       }
@@ -1813,6 +1959,15 @@ export class DatabaseEditor implements TextInputHost {
       if (this.activeFormField) this.focusFormInput();
       return;
     }
+    if (collectionsOnly) {
+      this.syncCollections();
+      this.render();
+      this.emitState();
+      if (this.activeCell?.editing) this.focusCellInput();
+      if (this.activeFormField) this.focusFormInput();
+      return;
+    }
+    this.snapshotSynced = false;
     this.syncDatabase();
     this.render();
     this.emitState();
@@ -1852,6 +2007,7 @@ export class DatabaseEditor implements TextInputHost {
     if (!text) return false;
     const value = text.toString();
     row.cells[fieldId] = value.length > 0 ? value : null;
+    this.rememberProjectionRow(row);
     return true;
   }
 
@@ -1879,10 +2035,80 @@ export class DatabaseEditor implements TextInputHost {
     if (!rowMap || String(rowMap.get("id")) !== row.id) return false;
     const updated = event.diff.updated as Record<string, unknown>;
     for (const [fieldId, value] of Object.entries(updated)) {
-      if (value === undefined || value === null) delete row.cells[fieldId];
-      else row.cells[fieldId] = value as CellValue;
+      if (value === undefined || value === null) {
+        delete row.cells[fieldId];
+      } else if (isContainer(value) && value.kind() === "Text") {
+        const text = (value as LoroText).toString();
+        if (text.length > 0) row.cells[fieldId] = text;
+        else delete row.cells[fieldId];
+      } else if (isContainer(value)) {
+        // Unknown lazy container: let the full sync read it.
+        return false;
+      } else {
+        row.cells[fieldId] = value as CellValue;
+      }
+    }
+    this.rememberProjectionRow(row);
+    return true;
+  }
+
+  private rememberProjectionRow(row: Row): void {
+    if (
+      this.projectionWorker &&
+      this.snapshot &&
+      this.snapshot.props.rows.length >= PROJECTION_WORKER_THRESHOLD
+    ) {
+      this.projectionWorkerDirtyRows.set(row.id, row);
+    }
+  }
+
+  private applyRowListChange(event: LoroEventBatch["events"][number]): boolean {
+    const path = event.path as (string | number)[];
+    if (
+      event.diff.type !== "list" ||
+      path.length !== 3 ||
+      path[0] !== "databases" ||
+      path[1] !== "main" ||
+      path[2] !== "rows"
+    ) {
+      return false;
+    }
+    const snapshot = this.snapshot;
+    if (!snapshot) return false;
+    for (const change of event.diff.diff) {
+      if (!change.insert) continue;
+      for (const value of change.insert) {
+        if (!isContainer(value) || value.kind() !== "Map") return false;
+      }
+    }
+    let cursor = 0;
+    const rows = snapshot.props.rows;
+    for (const change of event.diff.diff) {
+      if (change.retain !== undefined) {
+        cursor += change.retain;
+        continue;
+      }
+      if (change.delete !== undefined) {
+        rows.splice(cursor, change.delete);
+        continue;
+      }
+      if (change.insert) {
+        for (const value of change.insert) {
+          rows.splice(cursor, 0, readRowMap(value as LoroMap, this.fieldsById));
+          cursor += 1;
+        }
+      }
     }
     return true;
+  }
+
+  private isFieldOrViewEvent(event: LoroEventBatch["events"][number]): boolean {
+    const path = event.path as (string | number)[];
+    return (
+      path[0] === "databases" &&
+      path[1] === "main" &&
+      (path[2] === "fields" || path[2] === "views")
+    );
   }
 
   private cellFieldIds(event: LoroEventBatch["events"][number]): string[] {
@@ -1896,36 +2122,36 @@ export class DatabaseEditor implements TextInputHost {
     return [];
   }
 
-  private fieldAffectsView(fieldId: string): boolean {
+  private rebuildViewDependencies(): void {
     const view = this.activeView();
-    if (!view) return false;
-    if (view.type === "search") return true;
-    const ids = new Set<string>(view.config.visibleFieldIds ?? []);
-    if (view.type === "form") {
-      for (const id of view.config.formFieldIds ?? []) ids.add(id);
-      for (const id of view.config.requiredFieldIds ?? []) ids.add(id);
-    }
-    for (const sort of view.config.sorts ?? []) ids.add(sort.fieldId);
-    const addFilterFieldIds = (group: FilterGroup | undefined): void => {
+    this.projectionFields.clear();
+    this.structureFields.clear();
+    if (!view) return;
+    const projection = this.projectionFields;
+    const structure = this.structureFields;
+    const addFilterFields = (group: FilterGroup | undefined): void => {
       if (!group) return;
       for (const rule of group.rules ?? []) {
-        if ("fieldId" in rule) ids.add(rule.fieldId);
-        else addFilterFieldIds(rule);
+        if ("fieldId" in rule) projection.add(rule.fieldId);
+        else addFilterFields(rule);
       }
     };
-    addFilterFieldIds(view.config.filters);
+    addFilterFields(view.config.filters);
+    for (const sort of view.config.sorts ?? []) projection.add(sort.fieldId);
+    if (view.type === "search" || this.quickQuery().trim().length > 0) {
+      for (const field of this.snapshot?.props.fields ?? []) projection.add(field.id);
+    }
     if (view.type === "grid") {
-      for (const id of resolveGroupFieldIds(view)) ids.add(id);
+      for (const id of resolveGroupFieldIds(view)) structure.add(id);
+    } else if (view.type === "gantt") {
+      if (view.config.startFieldId) structure.add(view.config.startFieldId);
+      if (view.config.endFieldId) structure.add(view.config.endFieldId);
+      if (view.config.progressFieldId) structure.add(view.config.progressFieldId);
+    } else if (view.type === "kanban" && view.config.groupByFieldId) {
+      structure.add(view.config.groupByFieldId);
+    } else if (view.type === "calendar" && view.config.dateFieldId) {
+      structure.add(view.config.dateFieldId);
     }
-    if (view.type === "gallery" && view.config.coverFieldId) ids.add(view.config.coverFieldId);
-    if (view.type === "gantt") {
-      if (view.config.startFieldId) ids.add(view.config.startFieldId);
-      if (view.config.endFieldId) ids.add(view.config.endFieldId);
-      if (view.config.progressFieldId) ids.add(view.config.progressFieldId);
-    }
-    if (view.type === "kanban" && view.config.groupByFieldId) ids.add(view.config.groupByFieldId);
-    if (view.type === "calendar" && view.config.dateFieldId) ids.add(view.config.dateFieldId);
-    return ids.has(fieldId);
   }
 
   private syncDatabase(): void {
@@ -1935,6 +2161,25 @@ export class DatabaseEditor implements TextInputHost {
     const main = databases.get("main") as LoroMap | undefined;
     const props = readDatabaseMap(main, block.props.id);
     this.snapshot = { ...block, props };
+    this.adoptDatabase(props);
+    this.snapshotSynced = true;
+  }
+
+  private syncCollections(): void {
+    const block = this.snapshot;
+    if (!block) return;
+    const main = this.doc.getMap("databases").get("main") as LoroMap | undefined;
+    const props = {
+      ...block.props,
+      fields: readFields(main),
+      views: readViews(main),
+    };
+    this.snapshot = { ...block, props };
+    this.adoptDatabase(props);
+    this.snapshotSynced = true;
+  }
+
+  private adoptDatabase(props: DatabaseData): void {
     this.fieldsById = new Map(props.fields.map((field) => [field.id, field]));
     if (!this.activeViewId || !props.views.some((view) => view.id === this.activeViewId)) {
       this.activeViewId = props.views[0]?.id ?? null;
@@ -1950,6 +2195,9 @@ export class DatabaseEditor implements TextInputHost {
     this.reconcileDrafts(props.views, props.fields);
     this.projectionCache = null;
     this.dataRevision += 1;
+    this.projectionWorkerNeedsFullSync = true;
+    this.projectionWorkerDataRevision = -1;
+    this.projectionWorkerDirtyRows.clear();
     this.gridItemsRevision += 1;
     this.gridItemsCache = null;
 
@@ -1987,6 +2235,7 @@ export class DatabaseEditor implements TextInputHost {
         this.selectedRowId = first.rowId;
       }
     }
+    this.rebuildViewDependencies();
     this.computeLayout();
   }
 
@@ -1997,9 +2246,12 @@ export class DatabaseEditor implements TextInputHost {
       const block = snapshot.blocks[0];
       if (!block || block.type !== "database") return;
       this.snapshot = block;
+      this.adoptDatabase(block.props);
+      this.snapshotSynced = true;
     }
-    this.syncDatabase();
+    if (!this.snapshotSynced) this.syncDatabase();
     if (!this.snapshot) return;
+    this.rebuildViewDependencies();
     const active = this.activeView();
     this.rowHeight =
       active?.type === "grid" && active.config.rowHeight
@@ -2056,6 +2308,8 @@ export class DatabaseEditor implements TextInputHost {
       this.layout.panelY,
       this.layout.panelWidth,
       this.layout.panelHeight,
+      this.ganttScrollY,
+      this.galleryScrollY,
       this.dataRevision,
       this.selectedRowId ?? "",
       this.month,
@@ -2088,6 +2342,24 @@ export class DatabaseEditor implements TextInputHost {
       this.renderedCells.push({ rowId, fieldId, x, y, width, height });
     }
     this.renderedCellsCount += 1;
+  }
+
+  private scheduleRender(): void {
+    if (this.destroyed || this.renderFrame !== null) return;
+    this.renderFrame = requestAnimationFrame(() => {
+      this.renderFrame = null;
+      if (!this.destroyed) this.render();
+    });
+  }
+
+  private markScrolling(): void {
+    this.scrolling = true;
+    if (this.scrollEndTimer !== null) window.clearTimeout(this.scrollEndTimer);
+    this.scrollEndTimer = window.setTimeout(() => {
+      this.scrollEndTimer = null;
+      this.scrolling = false;
+      if (!this.destroyed) this.render();
+    }, 100);
   }
 
   private render(): void {
@@ -2175,6 +2447,10 @@ export class DatabaseEditor implements TextInputHost {
     }
     if (this.panelTitle.parent !== this.content) this.content.addChild(this.panelTitle);
 
+    this.gridLines.visible = false;
+    this.ganttStatic.visible = false;
+    this.ganttBody.visible = false;
+    this.ganttScrollbar.visible = false;
     if (view.type === "grid") this.renderGrid(view);
     else {
       this.ruleLayer.visible = false;
@@ -2192,8 +2468,124 @@ export class DatabaseEditor implements TextInputHost {
     }
     this.renderedCells.length = this.renderedCellsCount;
     this.releaseCellPools();
-    this.renderOverlay();
+    if (this.scrolling) this.overlay.clear();
+    else this.renderOverlay();
     this.stage.render();
+  }
+
+  private startProjectionWorker(): void {
+    if (typeof Worker === "undefined") {
+      this.projectionWorkerFailed = true;
+      return;
+    }
+    try {
+      const worker = new Worker(
+        new URL("./databaseProjection.worker.ts", import.meta.url),
+        { type: "module" },
+      );
+      worker.onmessage = (event) => this.handleProjectionMessage(event);
+      worker.onerror = () => this.failProjectionWorker();
+      this.projectionWorker = worker;
+    } catch {
+      this.projectionWorkerFailed = true;
+    }
+  }
+
+  private failProjectionWorker(): void {
+    this.projectionWorkerFailed = true;
+    this.projectionWorker?.terminate();
+    this.projectionWorker = null;
+    this.projectionWorkerDataRevision = -1;
+    this.projectionWorkerNeedsFullSync = true;
+    this.projectionWorkerDirtyRows.clear();
+    this.projectionPendingKey = "";
+    this.projectionWorkerRows = null;
+    this.projectionCache = null;
+    if (!this.destroyed) this.refresh();
+  }
+
+  private projectionSignature(view: View, query: string): string {
+    return `${this.dataRevision}\u0000${view.id}\u0000${view.type}\u0000${JSON.stringify(view.config)}\u0000${query}`;
+  }
+
+  private requestProjection(view: View, query: string, key: string): void {
+    if (!this.projectionWorker || !this.snapshot || this.projectionPendingKey === key) return;
+    this.projectionPendingKey = key;
+    const needsFull =
+      this.projectionWorkerNeedsFullSync ||
+      this.projectionWorkerDataRevision === -1 ||
+      (this.projectionWorkerDataRevision !== this.dataRevision &&
+        this.projectionWorkerDirtyRows.size === 0);
+    const encoded = needsFull
+      ? (() => {
+          try {
+            return encodeDatabaseColumns(
+              this.snapshot.props,
+              canShareDatabaseColumns(),
+            );
+          } catch {
+            return encodeDatabaseColumns(this.snapshot.props, false);
+          }
+        })()
+      : undefined;
+    const rows =
+      !needsFull && this.projectionWorkerDirtyRows.size > 0
+        ? [...this.projectionWorkerDirtyRows.values()]
+        : undefined;
+    this.projectionWorkerDirtyRows.clear();
+    if (encoded) {
+      this.projectionWorkerNeedsFullSync = false;
+      this.projectionWorkerDataRevision = this.dataRevision;
+    } else if (rows) {
+      this.projectionWorkerDataRevision = this.dataRevision;
+    }
+    this.projectionWorker.postMessage(
+      {
+        key,
+        columns: encoded?.payload,
+        rows,
+        view,
+        query,
+      },
+      encoded ? encoded.transfer : [],
+    );
+  }
+
+  private handleProjectionMessage(
+    event: MessageEvent<{
+      key: string;
+      indices?: Uint32Array;
+      scores?: Float64Array;
+      matches?: RowMatch[][];
+      error?: string;
+    }>,
+  ): void {
+    const { key, indices, scores, matches, error } = event.data;
+    if (this.destroyed || key !== this.projectionWorkerKey) return;
+    this.projectionPendingKey = "";
+    const database = this.snapshot?.props;
+    if (error || !indices || !scores || !database) {
+      this.failProjectionWorker();
+      return;
+    }
+    const rows: ProjectedRow[] = new Array(indices.length);
+    for (let index = 0; index < indices.length; index += 1) {
+      const row = database.rows[indices[index]];
+      if (!row) {
+        this.failProjectionWorker();
+        return;
+      }
+      rows[index] = {
+        row,
+        score: scores[index] ?? 0,
+        matches: matches?.[index] ?? [],
+      };
+    }
+    this.projectionWorkerRows = rows;
+    this.projectionCache = rows;
+    this.gridItemsCache = null;
+    this.gridItemsRevision += 1;
+    this.refresh();
   }
 
   private projectionRows() {
@@ -2204,9 +2596,27 @@ export class DatabaseEditor implements TextInputHost {
       this.lastProjectionCount = this.projectionCache.length;
       return this.projectionCache;
     }
-    const rows = projectRows(this.snapshot.props, view, {
-      query: this.quickQuery(),
-    }).rows;
+    const query = this.quickQuery();
+    if (
+      this.projectionWorker &&
+      !this.projectionWorkerFailed &&
+      this.snapshot.props.rows.length >= PROJECTION_WORKER_THRESHOLD
+    ) {
+      const key = this.projectionSignature(view, query);
+      if (this.projectionWorkerKey !== key) {
+        this.projectionWorkerKey = key;
+        this.projectionWorkerRows = null;
+      }
+      if (this.projectionWorkerRows) {
+        this.projectionCache = this.projectionWorkerRows;
+        this.lastProjectionCount = this.projectionCache.length;
+        return this.projectionCache;
+      }
+      this.requestProjection(view, query, key);
+      this.lastProjectionCount = 0;
+      return [];
+    }
+    const rows = projectRows(this.snapshot.props, view, { query }).rows;
     this.projectionCache = rows;
     this.lastProjectionCount = rows.length;
     return rows;
@@ -2218,10 +2628,7 @@ export class DatabaseEditor implements TextInputHost {
     return new Set(view.config.collapsedGroupIds ?? []);
   }
 
-  private gridDisplay(view: Extract<View, { type: "grid" }>): {
-    items: GridDisplayItem[];
-    totalHeight: number;
-  } {
+  private gridDisplay(view: Extract<View, { type: "grid" }>): GridDisplay {
     const rows = this.projectionRows();
     const cache = this.gridItemsCache;
     if (
@@ -2231,37 +2638,67 @@ export class DatabaseEditor implements TextInputHost {
       cache.rows === rows &&
       cache.rowHeight === this.rowHeight
     ) {
-      return cache;
+      return cache.display;
     }
-    const { items, totalHeight } = this.gridDisplayItems(view, rows);
+    const display = this.gridDisplayItems(view, rows);
     this.gridItemsCache = {
       viewId: view.id,
       revision: this.gridItemsRevision,
       rows,
       rowHeight: this.rowHeight,
-      items,
-      totalHeight,
+      display,
     };
-    return this.gridItemsCache;
+    return display;
   }
 
   private gridContentHeight(view: Extract<View, { type: "grid" }>): number {
     return this.gridDisplay(view).totalHeight;
   }
 
+  private virtualGridDisplay(rows: ProjectedRow[]): GridDisplay {
+    const rowHeight = this.rowHeight;
+    const item = rows[0]
+      ? {
+          kind: "row" as const,
+          row: rows[0],
+          rowIndex: 0,
+          offset: 0,
+          height: rowHeight,
+        }
+      : null;
+    return {
+      length: rows.length,
+      totalHeight: rows.length * rowHeight,
+      itemAt(index) {
+        const row = rows[index];
+        if (!row || !item) return undefined;
+        item.row = row;
+        item.rowIndex = index;
+        item.offset = index * rowHeight;
+        return item;
+      },
+      firstVisible(scrollY) {
+        return Math.min(rows.length, Math.max(0, Math.floor(scrollY / rowHeight)));
+      },
+    };
+  }
+
   private gridDisplayItems(
     view: Extract<View, { type: "grid" }>,
     rows: ProjectedRow[],
-  ): { items: GridDisplayItem[]; totalHeight: number } {
-    const items: GridDisplayItem[] = [];
-    let totalHeight = 0;
-    if (!this.snapshot) return { items, totalHeight };
+  ): GridDisplay {
+    if (!this.snapshot) {
+      return { length: 0, totalHeight: 0, itemAt: () => undefined, firstVisible: () => 0 };
+    }
     const groups = buildGridGroups(this.snapshot.props, view, {
       databaseId: this.snapshot.props.id,
       viewId: view.id,
       viewType: "grid",
       rows,
     });
+    if (!groups) return this.virtualGridDisplay(rows);
+    const items: GridDisplayItem[] = [];
+    let totalHeight = 0;
     const collapsed = this.collapsedGroups(view);
     const rowOrder = new Map(rows.map((item, index) => [item.row.id, index]));
     const appendGroups = (nodes: GridGroup[], level: number, path: string[]) => {
@@ -2298,44 +2735,57 @@ export class DatabaseEditor implements TextInputHost {
         }
       }
     };
-    if (groups) {
-      appendGroups(groups, 0, []);
-    } else {
-      rows.forEach((row, rowIndex) => {
-        items.push({
-          kind: "row",
-          row,
-          rowIndex,
-          offset: totalHeight,
-          height: this.rowHeight,
-        });
-        totalHeight += this.rowHeight;
-      });
-    }
-    return { items, totalHeight };
+    appendGroups(groups, 0, []);
+    return {
+      length: items.length,
+      totalHeight,
+      itemAt: (index) => items[index],
+      firstVisible: (scrollY) => this.firstVisibleGridItem(items, scrollY),
+    };
   }
 
   private gridColumns(view: Extract<View, { type: "grid" }>, fields: Field[]) {
-    const available = this.layout.panelWidth - 24 - ROW_NUMBER_WIDTH;
-    const base = Math.max(100, available / Math.max(1, fields.length));
-    let widths = fields.map((field) =>
-      Math.max(80, this.columnPreview.get(field.id) ?? view.config.fieldWidths[field.id] ?? base),
+    const bodyLeft = this.layout.panelX + ROW_NUMBER_WIDTH;
+    const bodyRight = this.layout.panelX + this.layout.panelWidth - 24;
+    const widths = fields.map((field) =>
+      Math.max(80, this.columnPreview.get(field.id) ?? view.config.fieldWidths[field.id] ?? 160),
     );
-    let total = widths.reduce((sum, width) => sum + width, 0);
-    if (total > available) {
-      const scale = available / total;
-      widths = widths.map((width) => Math.max(72, width * scale));
-      total = widths.reduce((sum, width) => sum + width, 0);
-    }
     if (widths.length > 0) {
-      widths[widths.length - 1] = Math.max(72, widths[widths.length - 1] + available - total);
+      const total = widths.reduce((sum, width) => sum + width, 0);
+      const available = bodyRight - bodyLeft;
+      if (total < available) widths[widths.length - 1] += available - total;
     }
-    let x = this.layout.panelX + ROW_NUMBER_WIDTH;
+    const frozenWidth = widths[0] ?? 0;
+    const frozenEnd = bodyLeft + frozenWidth;
+    const scrollWidth = widths.slice(1).reduce((sum, width) => sum + width, 0);
+    const scrollViewport = Math.max(40, bodyRight - frozenEnd);
+    this.gridScrollWidth = frozenWidth + scrollWidth;
+    this.gridMaxScrollX = Math.max(0, scrollWidth - scrollViewport);
+    this.gridScrollX = Math.min(this.gridScrollX, this.gridMaxScrollX);
+    let scrollX = frozenEnd - this.gridScrollX;
     return fields.map((field, index) => {
-      const column = { field, x, width: widths[index] };
-      x += widths[index];
+      const frozen = index === 0;
+      const column = {
+        field,
+        x: frozen ? bodyLeft : scrollX,
+        width: widths[index],
+        frozen,
+      };
+      if (!frozen) scrollX += widths[index];
       return column;
     });
+  }
+
+  private firstVisibleGridItem(items: GridDisplayItem[], scrollY: number): number {
+    let low = 0;
+    let high = items.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      const item = items[mid];
+      if (item.offset + item.height <= scrollY) low = mid + 1;
+      else high = mid;
+    }
+    return low;
   }
 
   private renderGrid(view: Extract<View, { type: "grid" }>): void {
@@ -2352,9 +2802,13 @@ export class DatabaseEditor implements TextInputHost {
     const columns = this.gridColumns(view, fields);
     const bodyHeight = this.layout.panelHeight - 58 - HEADER_HEIGHT - 10;
 
-    const headerKey = columns
-      .map((column) => `${column.field.id}\u0000${column.x}\u0000${column.width}`)
-      .join("|");
+    const bodyLeft = tableX + ROW_NUMBER_WIDTH;
+    const bodyRight = tableX + width - 24;
+    const frozenWidth = Math.min(columns[0]?.width ?? 0, bodyRight - bodyLeft);
+    const frozenEnd = bodyLeft + frozenWidth;
+    const headerKey = `${tableX}\u0000${headerY}\u0000${width}\u0000${bodyLeft}\u0000${bodyRight}\u0000${columns
+      .map((column) => `${column.field.id}\u0000${column.width}`)
+      .join("|")}`;
     if (!this.gridHeader || this.gridHeaderKey !== headerKey) {
       if (this.gridHeader) {
         this.content.removeChild(this.gridHeader);
@@ -2373,10 +2827,16 @@ export class DatabaseEditor implements TextInputHost {
       corner.x = tableX + 16;
       corner.y = headerY + 14;
       header.addChild(corner);
-      columns.forEach((column) => {
-        const { field, x, width: columnWidth } = column;
-        header.addChild(
-          new Graphics().rect(x, headerY, 1, this.layout.panelHeight - 58).fill({ color: 0xe1e6df }),
+      const frozenHeader = new Container();
+      const scrollHeader = new Container();
+      const mask = new Graphics()
+        .rect(frozenEnd, headerY, Math.max(0, bodyRight - frozenEnd), HEADER_HEIGHT)
+        .fill({ color: 0xffffff });
+      scrollHeader.mask = mask;
+      scrollHeader.x = -this.gridScrollX;
+      const paintHeaderCell = (container: Container, field: Field, x: number, columnWidth: number) => {
+        container.addChild(
+          new Graphics().rect(x, headerY, 1, HEADER_HEIGHT).fill({ color: 0xe1e6df }),
         );
         const label = createText({
           text: this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 34),
@@ -2384,8 +2844,8 @@ export class DatabaseEditor implements TextInputHost {
         });
         label.x = x + 10;
         label.y = headerY + 14;
-        header.addChild(label);
-        header.addChild(
+        container.addChild(label);
+        container.addChild(
           new Graphics()
             .moveTo(x + columnWidth - 18, headerY + 17)
             .lineTo(x + columnWidth - 14, headerY + 21)
@@ -2403,14 +2863,24 @@ export class DatabaseEditor implements TextInputHost {
         });
         chip.x = x + 10;
         chip.y = headerY + 28;
-        header.addChild(chip);
-      });
+        container.addChild(chip);
+      };
+      for (const column of columns) {
+        if (column.frozen) continue;
+        if (column.x + column.width <= frozenEnd || column.x >= bodyRight) continue;
+        paintHeaderCell(scrollHeader, column.field, column.x + this.gridScrollX, column.width);
+      }
+      for (const column of columns) {
+        if (!column.frozen) continue;
+        paintHeaderCell(frozenHeader, column.field, bodyLeft, frozenWidth);
+      }
+      header.addChild(scrollHeader, frozenHeader, mask);
       this.gridHeader = header;
+      this.gridHeaderScroll = scrollHeader;
       this.gridHeaderKey = headerKey;
     }
-    // Header children are drawn with absolute coordinates, so the wrapper
-    // stays at the origin; nothing to reposition on scroll.
     if (this.gridHeader.parent !== this.content) this.content.addChild(this.gridHeader);
+    if (this.gridHeaderScroll) this.gridHeaderScroll.x = -this.gridScrollX;
 
     const selection = this.gridSelectionRange();
     const selectedRowIds = new Set(selection?.rows.map((row) => row.id) ?? []);
@@ -2428,10 +2898,55 @@ export class DatabaseEditor implements TextInputHost {
     }
     const columnColors = view.config.columnColors ?? {};
     const collapsedGroups = this.collapsedGroups(view);
-    const { items, totalHeight } = this.gridDisplay(view);
-    this.gridMaxScroll = Math.max(0, totalHeight - bodyHeight);
+    const display = this.gridDisplay(view);
+    this.gridMaxScroll = Math.max(0, display.totalHeight - bodyHeight);
     this.gridScrollY = Math.min(this.gridScrollY, this.gridMaxScroll);
 
+    const scrolledColumns = columns.filter((column) => !column.frozen);
+    const frozenColumns = columns.filter((column) => column.frozen);
+    const paintCell = (
+      row: ProjectedRow,
+      y: number,
+      column: (typeof columns)[number],
+      x: number,
+      columnWidth: number,
+    ) => {
+      const { field } = column;
+      const value = row.row.cells[field.id] ?? null;
+      this.pushRenderedCell(row.row.id, field.id, x, y, columnWidth, this.rowHeight);
+      const columnColor = columnColors[field.id];
+      if (columnColor) {
+        this.takeCellRule()
+          .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+          .fill({ color: parseInt(columnColor.slice(1), 16), alpha: 0.14 });
+      }
+      const cellRules = cellRulesByField.get(field.id);
+      const cellRule = cellRules
+        ? matchingConditionalColor(row.row, cellRules, this.fieldsById)
+        : undefined;
+      if (cellRule) {
+        this.takeCellRule()
+          .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+          .fill({ color: parseInt(cellRule.color.slice(1), 16), alpha: 0.24 });
+      }
+      const isSelected = selectedRowIds.has(row.row.id) && selectedFieldIds.has(field.id);
+      const isFocus =
+        this.selectedCell?.rowId === row.row.id && this.selectedCell.fieldId === field.id;
+      if (isSelected) {
+        this.takeCellRule()
+          .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+          .fill({ color: 0xc9d5c5, alpha: 0.5 });
+      }
+      if (isFocus) {
+        this.takeCellRule()
+          .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+          .stroke({ color: 0x2b6b5e, width: 1 });
+      }
+      this.drawCellValue(field, value, x + 10, y + 10, columnWidth - 20, row.row.id);
+      this.takeCellRule()
+        .rect(x, y + this.rowHeight, columnWidth, 1)
+        .fill({ color: 0xe1e6df });
+    };
     const drawRow = (row: ProjectedRow, rowIndex: number, y: number) => {
       this.renderedRows.push({ row: row.row, y, height: this.rowHeight });
       const rowRule = matchingConditionalColor(row.row, rowRules, this.fieldsById);
@@ -2445,7 +2960,7 @@ export class DatabaseEditor implements TextInputHost {
           .rect(tableX, y, width - 24, this.rowHeight)
           .fill({ color: 0xf8f9f5 });
       }
-      const number = this.takeCellText({ fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f });
+      const number = this.takeCellText(`row:${row.row.id}`, { fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f });
       number.text = String(rowIndex + 1);
       number.x = tableX + 10;
       number.y = y + 12;
@@ -2470,57 +2985,31 @@ export class DatabaseEditor implements TextInputHost {
         .lineTo(handleX + 4, handleY)
         .lineTo(handleX, handleY + 4)
         .stroke({ color: 0xa5ac9f, width: 1.2, cap: "round" });
-      columns.forEach((column) => {
-        const { field, x, width: columnWidth } = column;
-        const value = row.row.cells[field.id] ?? null;
-        this.pushRenderedCell(row.row.id, field.id, x, y, columnWidth, this.rowHeight);
-        const columnColor = columnColors[field.id];
-        if (columnColor) {
-          this.takeCellRule()
-            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-            .fill({ color: parseInt(columnColor.slice(1), 16), alpha: 0.14 });
+      for (const column of scrolledColumns) {
+        let drawX = column.x;
+        let drawWidth = column.width;
+        if (drawX + drawWidth <= frozenEnd || drawX >= bodyRight) continue;
+        if (drawX < frozenEnd) {
+          drawWidth -= frozenEnd - drawX;
+          drawX = frozenEnd;
         }
-        const cellRules = cellRulesByField.get(field.id);
-        const cellRule = cellRules
-          ? matchingConditionalColor(row.row, cellRules, this.fieldsById)
-          : undefined;
-        if (cellRule) {
-          this.takeCellRule()
-            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-            .fill({ color: parseInt(cellRule.color.slice(1), 16), alpha: 0.24 });
-        }
-        const isSelected = selectedRowIds.has(row.row.id) && selectedFieldIds.has(field.id);
-        const isFocus =
-          this.selectedCell?.rowId === row.row.id && this.selectedCell.fieldId === field.id;
-        if (isSelected) {
-          this.takeCellRule()
-            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-            .fill({ color: 0xc9d5c5, alpha: 0.5 });
-        }
-        if (isFocus) {
-          this.takeCellRule()
-            .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
-            .stroke({ color: 0x2b6b5e, width: 1 });
-        }
-        this.drawCellValue(field, value, x + 10, y + 10, columnWidth - 20);
-        this.takeCellRule()
-          .rect(x, y + this.rowHeight, columnWidth, 1)
-          .fill({ color: 0xe1e6df });
-      });
+        if (drawX + drawWidth > bodyRight) drawWidth = bodyRight - drawX;
+        if (drawWidth < 8) continue;
+        paintCell(row, y, column, drawX, drawWidth);
+      }
+      for (const column of frozenColumns) {
+        const drawWidth = Math.min(column.width, bodyRight - bodyLeft);
+        if (drawWidth > 0) paintCell(row, y, column, bodyLeft, drawWidth);
+      }
       this.takeCellRule()
         .rect(tableX, y + this.rowHeight, width - 24, 1)
         .fill({ color: 0xe1e6df });
     };
 
-    let firstItem = 0;
-    while (
-      firstItem < items.length &&
-      items[firstItem].offset + items[firstItem].height <= this.gridScrollY
-    ) {
-      firstItem += 1;
-    }
-    for (let index = firstItem; index < items.length; index += 1) {
-      const item = items[index];
+    const firstItem = display.firstVisible(this.gridScrollY);
+    for (let index = firstItem; index < display.length; index += 1) {
+      const item = display.itemAt(index);
+      if (!item) break;
       const y = headerY + HEADER_HEIGHT + item.offset - this.gridScrollY;
       if (y > headerY + HEADER_HEIGHT + bodyHeight) break;
       if (item.kind === "group") {
@@ -2563,7 +3052,21 @@ export class DatabaseEditor implements TextInputHost {
       drawRow(item.row, item.rowIndex, y);
     }
 
-    const newRowY = headerY + HEADER_HEIGHT + totalHeight - this.gridScrollY;
+    this.gridLines.visible = true;
+    this.gridLines.clear();
+    this.gridLines
+      .rect(bodyLeft, headerY + HEADER_HEIGHT, 1, bodyHeight)
+      .fill({ color: 0xe1e6df });
+    for (const column of columns) {
+      const x = column.frozen ? frozenEnd : column.x + column.width;
+      if (x < bodyLeft || x > bodyRight) continue;
+      if (!column.frozen && x <= frozenEnd) continue;
+      this.gridLines
+        .rect(x, headerY + HEADER_HEIGHT, 1, bodyHeight)
+        .fill({ color: 0xe1e6df });
+    }
+
+    const newRowY = headerY + HEADER_HEIGHT + display.totalHeight - this.gridScrollY;
     const plus = createText({
       text: "+ New row",
       style: { fontFamily: CELL_FONT, fontSize: 12, fill: 0x2b6b5e },
@@ -2573,7 +3076,24 @@ export class DatabaseEditor implements TextInputHost {
     if (plus.y <= this.layout.panelY + this.layout.panelHeight - 26) {
       this.content.addChild(plus);
     }
-    this.drawScrollbar(bodyHeight, totalHeight, headerY + HEADER_HEIGHT, this.gridScrollY);
+    this.drawScrollbar(bodyHeight, display.totalHeight, headerY + HEADER_HEIGHT, this.gridScrollY);
+    this.drawHorizontalScrollbar(frozenEnd, bodyRight);
+  }
+
+  private drawHorizontalScrollbar(left: number, right: number): void {
+    const bodyLeft = this.layout.panelX + ROW_NUMBER_WIDTH;
+    const content = Math.max(0, this.gridScrollWidth - (left - bodyLeft));
+    const viewport = right - left;
+    if (content <= viewport || viewport <= 0) return;
+    const y = this.layout.panelY + this.layout.panelHeight - 10;
+    const thumbWidth = Math.max(32, (viewport / content) * viewport);
+    const thumbX = left + (this.gridScrollX / Math.max(1, content - viewport)) * (viewport - thumbWidth);
+    this.content.addChild(
+      new Graphics().roundRect(left, y, viewport, 4, 2).fill({ color: 0xe1e6df }),
+    );
+    this.content.addChild(
+      new Graphics().roundRect(thumbX, y, thumbWidth, 4, 2).fill({ color: 0xa5ac9f }),
+    );
   }
 
   private takeCellRule(): Graphics {
@@ -2591,33 +3111,34 @@ export class DatabaseEditor implements TextInputHost {
     return rule;
   }
 
-  private takeCellText(style: {
-    fontFamily: string;
-    fontSize: number;
-    fill: number;
-    fontWeight?: number;
-  }): Text {
-    const cursor = this.cellTextCursor;
-    let label = this.cellTextPool[cursor];
+  private takeCellText(
+    key: string,
+    style: {
+      fontFamily: string;
+      fontSize: number;
+      fill: number;
+      fontWeight?: number;
+    },
+  ): Text {
+    let label = this.cellTextByKey.get(key);
     if (!label) {
-      label = new Text();
-      this.cellTextPool.push(label);
-      this.cellTextStyleKeys.push("");
+      label = this.cellTextFree.pop() ?? new Text();
+      if (label.parent !== this.textLayer) this.textLayer.addChild(label);
+      this.cellTextByKey.set(key, label);
     }
-    this.cellTextCursor = cursor + 1;
-    if (label.parent !== this.textLayer) this.textLayer.addChild(label);
+    this.cellTextActive.add(key);
     // Assigning a fresh style object marks the Text dirty and re-rasterizes
     // it every frame. Only touch .style when the resolved style actually
     // changed, so scrolling keeps the cached glyph texture.
     const styleKey = `${style.fontFamily}\u0000${style.fontSize}\u0000${style.fill}\u0000${style.fontWeight ?? 400}`;
-    if (this.cellTextStyleKeys[cursor] !== styleKey) {
+    if (this.cellTextStyles.get(label) !== styleKey) {
       label.style = {
         fontFamily: style.fontFamily,
         fontSize: style.fontSize,
         fill: style.fill,
         fontWeight: String(style.fontWeight ?? 400) as TextStyleFontWeight,
       };
-      this.cellTextStyleKeys[cursor] = styleKey;
+      this.cellTextStyles.set(label, styleKey);
     }
     label.visible = true;
     return label;
@@ -2625,21 +3146,31 @@ export class DatabaseEditor implements TextInputHost {
 
   private beginCellPools(): void {
     this.cellRuleCursor = 0;
-    this.cellTextCursor = 0;
+    this.cellTextActive.clear();
   }
 
   private releaseCellPools(): void {
-    for (let index = this.cellTextCursor; index < this.cellTextPool.length; index += 1) {
-      this.cellTextPool[index].visible = false;
+    for (const [key, label] of this.cellTextByKey) {
+      if (this.cellTextActive.has(key)) continue;
+      this.cellTextByKey.delete(key);
+      label.visible = false;
+      this.cellTextFree.push(label);
     }
     for (let index = this.cellRuleCursor; index < this.cellRulePool.length; index += 1) {
       this.cellRulePool[index].visible = false;
     }
     this.cellRuleCursor = 0;
-    this.cellTextCursor = 0;
   }
 
-  private drawCellValue(field: Field, value: CellValue | undefined, x: number, y: number, width: number): void {
+  private drawCellValue(
+    field: Field,
+    value: CellValue | undefined,
+    x: number,
+    y: number,
+    width: number,
+    rowId: string,
+  ): void {
+    const textKey = `${rowId}:${field.id}`;
     if (field.type === "checkbox") {
       const checked = value === true;
       this.takeCellRule()
@@ -2661,13 +3192,13 @@ export class DatabaseEditor implements TextInputHost {
         this.takeCellRule()
           .roundRect(x, y + 2, 7, 7, 3.5)
           .fill({ color: parseInt(option.color.slice(1), 16) });
-        const label = this.takeCellText({ fontFamily: CELL_FONT, fontSize: 13, fill: 0x2b390a });
+        const label = this.takeCellText(textKey, { fontFamily: CELL_FONT, fontSize: 13, fill: 0x2b390a });
         label.text = this.truncate(option.label, `${CELL_FONT}|400|13`, width - 12);
         label.x = x + 13;
         label.y = y;
         return;
       }
-      const placeholder = this.takeCellText({ fontFamily: CELL_FONT, fontSize: 13, fill: 0xa5ac9f });
+      const placeholder = this.takeCellText(textKey, { fontFamily: CELL_FONT, fontSize: 13, fill: 0xa5ac9f });
       placeholder.text = "—";
       placeholder.x = x;
       placeholder.y = y;
@@ -2677,7 +3208,7 @@ export class DatabaseEditor implements TextInputHost {
       field.type === "number" && typeof value === "number"
         ? value.toFixed(field.config.precision)
         : cellText(field, value ?? null);
-    const cell = this.takeCellText({
+    const cell = this.takeCellText(textKey, {
       fontFamily: field.type === "number" ? MONO_FONT : CELL_FONT,
       fontSize: 13,
       fill: textValue ? 0x2b390a : 0xa5ac9f,
@@ -2695,19 +3226,32 @@ export class DatabaseEditor implements TextInputHost {
     const gap = 14;
     const cardWidth = (this.layout.panelWidth - 48 - gap * (columns - 1)) / columns;
     const top = this.layout.panelY + 94;
-    const galleryRows = Math.max(1, Math.ceil(rows.length / columns));
-    const availableCardHeight = this.layout.panelHeight - 94 - 24 - gap * Math.max(0, galleryRows - 1);
-    const cardHeight = Math.max(210, Math.min(272, availableCardHeight / galleryRows));
+    const cardHeight = 272;
+    const viewportHeight = Math.max(0, this.layout.panelHeight - 94 - 24);
+    const visible = galleryWindow(
+      rows.length,
+      columns,
+      this.galleryScrollY,
+      viewportHeight,
+      cardHeight,
+      gap,
+    );
+    this.galleryMaxScroll = visible.maxScroll;
+    this.galleryScrollY = visible.scrollY;
+    const rowStride = cardHeight + gap;
+    const startIndex = visible.firstIndex;
+    const endIndex = visible.endIndex;
     const fallbackCovers = [0xc9d5c5, 0x729d92, 0xe3c9d0, 0xad9d80, 0xc27c93];
-    const visibleRows = Math.ceil((this.layout.panelHeight - 112) / (cardHeight + gap)) * columns;
     const visibleFields = view.config.visibleFieldIds
       .map((id) => this.fieldsById.get(id))
       .filter((field): field is Field => Boolean(field));
-    rows.slice(0, visibleRows).forEach((projected, index) => {
+    for (let index = startIndex; index < endIndex; index += 1) {
+      const projected = rows[index];
+      if (!projected) break;
       const column = index % columns;
       const rowIndex = Math.floor(index / columns);
       const x = this.layout.panelX + 24 + column * (cardWidth + gap);
-      const y = top + rowIndex * (cardHeight + gap);
+      const y = top + rowIndex * rowStride - this.galleryScrollY;
       const selected = this.selectedRowId === projected.row.id;
       this.content.addChild(
         new Graphics()
@@ -2790,7 +3334,8 @@ export class DatabaseEditor implements TextInputHost {
         this.content.addChild(meta);
       }
       this.pushRenderedCell(projected.row.id, "", x, y, cardWidth, cardHeight);
-    });
+    }
+    this.drawScrollbar(viewportHeight, visible.contentHeight, top, this.galleryScrollY);
     if (rows.length === 0) this.drawEmpty("No cards yet", this.layout.panelX + 24, top);
   }
 
@@ -2928,9 +3473,15 @@ export class DatabaseEditor implements TextInputHost {
       return;
     }
     const nonEmptyGroups = groups.filter((group) => group.rows.length > 0);
-    const visibleGroups = nonEmptyGroups.length > 0 ? nonEmptyGroups : groups;
+    const candidates = nonEmptyGroups.length > 0 ? nonEmptyGroups : groups;
     const gap = 14;
-    const columnWidth = Math.max(210, (this.layout.panelWidth - 48 - gap * (visibleGroups.length - 1)) / visibleGroups.length);
+    const minimumColumnWidth = 210;
+    const maxColumns = Math.max(
+      1,
+      Math.floor((this.layout.panelWidth - 48 + gap) / (minimumColumnWidth + gap)),
+    );
+    const visibleGroups = candidates.slice(0, maxColumns);
+    const columnWidth = Math.max(minimumColumnWidth, (this.layout.panelWidth - 48 - gap * (visibleGroups.length - 1)) / visibleGroups.length);
     const top = this.layout.panelY + 74;
     const height = this.layout.panelHeight - 90;
     visibleGroups.forEach((group, index) => {
@@ -3018,6 +3569,51 @@ export class DatabaseEditor implements TextInputHost {
         cardY += 122;
       });
     });
+    const hidden = candidates.length - visibleGroups.length;
+    if (hidden > 0) {
+      const more = createText({
+        text: `+${hidden} more columns`,
+        style: { fontFamily: MONO_FONT, fontSize: 10, fill: 0x6b7860, letterSpacing: 0.4 },
+      });
+      more.x = this.layout.panelX + 24;
+      more.y = this.layout.panelY + this.layout.panelHeight - 24;
+      this.content.addChild(more);
+    }
+  }
+
+  private clearGanttRows(): void {
+    for (const view of this.ganttRows.values()) {
+      view.root.removeFromParent();
+      view.root.destroy({ children: true });
+    }
+    this.ganttRows.clear();
+    this.ganttActiveIds.clear();
+  }
+
+  private createGanttRow(rowHeight: number): GanttRowView {
+    const root = new Container();
+    const rule = new Graphics()
+      .rect(this.layout.panelX + 24, rowHeight - 1, this.layout.panelWidth - 48, 1)
+      .fill({ color: 0xe1e6df });
+    const title = createText({
+      text: "",
+      style: { fontFamily: CELL_FONT, fontSize: 13, fontWeight: 500, fill: 0x0a1d08 },
+    });
+    title.x = this.layout.panelX + 24;
+    title.y = 12;
+    const meta = createText({
+      text: "",
+      style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.2 },
+    });
+    meta.x = this.layout.panelX + 24;
+    meta.y = 36;
+    const bar = new Graphics();
+    bar.visible = false;
+    const progress = new Graphics();
+    progress.visible = false;
+    root.addChild(rule, title, meta, bar, progress);
+    this.ganttBody.addChild(root);
+    return { root, title, meta, bar, progress, key: "" };
   }
 
   private renderGantt(view: Extract<View, { type: "gantt" }>): void {
@@ -3035,97 +3631,161 @@ export class DatabaseEditor implements TextInputHost {
     }
     const leftWidth = 300;
     const top = this.layout.panelY + 76;
+    const bodyTop = top + 30;
+    const bodyHeight = Math.max(80, this.layout.panelHeight - (bodyTop - this.layout.panelY) - 18);
     const timelineX = this.layout.panelX + leftWidth;
     const timelineWidth = this.layout.panelWidth - leftWidth - 24;
     const days = Math.max(1, Math.round((new Date(`${gantt.range.end}T00:00:00`).getTime() - new Date(`${gantt.range.start}T00:00:00`).getTime()) / 86_400_000) + 1);
     const dayWidth = timelineWidth / days;
     const rowHeight = 64;
     const startDate = new Date(`${gantt.range.start}T00:00:00`);
-    const taskLabel = createText({
-      text: "TASK",
-      style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0xa5ac9f, letterSpacing: 0.6 },
-    });
-    taskLabel.x = this.layout.panelX + 24;
-    taskLabel.y = top + 8;
-    this.content.addChild(taskLabel);
-    for (let day = 0; day < days; day += 1) {
-      const date = new Date(startDate);
-      date.setDate(startDate.getDate() + day);
-      const x = timelineX + day * dayWidth;
-      this.content.addChild(
-        new Graphics().rect(x, top + 30, 1, Math.min(this.layout.panelHeight - 110, rowHeight * gantt.bars.length + 8)).fill({ color: 0xeff2e8 }),
-      );
-      if (day % Math.max(1, Math.round(days / 9)) === 0) {
-        const label = createText({
-          text: `${date.getDate()}`,
-          style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0xa5ac9f },
-        });
-        label.x = x + 3;
-        label.y = top + 12;
-        this.content.addChild(label);
-      }
-    }
-    this.content.addChild(new Graphics().rect(this.layout.panelX + 24, top + 30, this.layout.panelWidth - 48, 1).fill({ color: 0xe1e6df }));
-    const byId = new Map(gantt.bars.map((bar) => [bar.row.id, bar]));
-    gantt.bars.forEach((bar, index) => {
-      const rowY = top + 30 + index * rowHeight;
-      this.content.addChild(new Graphics().rect(this.layout.panelX + 24, rowY + rowHeight, this.layout.panelWidth - 48, 1).fill({ color: 0xe1e6df }));
-      const titleField = this.snapshot?.props.fields.find((field) => field.type === "text");
-      const title = createText({
-        text: this.truncate(titleField ? cellText(titleField, bar.row.cells[titleField.id] ?? null) : bar.row.id, `${CELL_FONT}|500|13`, leftWidth - 40),
-        style: { fontFamily: CELL_FONT, fontSize: 13, fontWeight: 500, fill: 0x0a1d08 },
+    const staticKey = [
+      this.layout.panelX,
+      this.layout.panelY,
+      this.layout.panelWidth,
+      this.layout.panelHeight,
+      gantt.range.start,
+      gantt.range.end,
+      dayWidth,
+      bodyTop,
+      bodyHeight,
+    ].join("\u0000");
+    if (this.ganttStaticKey !== staticKey) {
+      this.ganttStaticKey = staticKey;
+      this.clearGanttRows();
+      this.ganttStatic.removeChildren().forEach((child) => child.destroy({ children: true }));
+      const lines = new Graphics();
+      const taskLabel = createText({
+        text: "TASK",
+        style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0xa5ac9f, letterSpacing: 0.6 },
       });
-      title.x = this.layout.panelX + 24;
-      title.y = rowY + 12;
-      this.content.addChild(title);
-      const dateField = this.snapshot?.props.fields.find((field) => field.type === "date");
-      const metaValue = dateField ? cellText(dateField, bar.row.cells[dateField.id] ?? null) : "";
-      if (metaValue) {
-        const meta = createText({
-          text: metaValue,
-          style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.2 },
-        });
-        meta.x = this.layout.panelX + 24;
-        meta.y = rowY + 36;
-        this.content.addChild(meta);
+      taskLabel.x = this.layout.panelX + 24;
+      taskLabel.y = top + 8;
+      const tickStep = Math.max(1, Math.ceil(8 / dayWidth));
+      const labelStep = Math.max(tickStep, Math.ceil(days / 9));
+      for (let day = 0; day < days; day += tickStep) {
+        const x = timelineX + day * dayWidth;
+        lines.rect(x, bodyTop, 1, bodyHeight).fill({ color: 0xeff2e8 });
+        if (day % labelStep === 0) {
+          const date = new Date(startDate);
+          date.setDate(startDate.getDate() + day);
+          const label = createText({
+            text: `${date.getDate()}`,
+            style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0xa5ac9f },
+          });
+          label.x = x + 3;
+          label.y = top + 12;
+          this.ganttStatic.addChild(label);
+        }
       }
-      const offsetDays = Math.round(
-        (new Date(`${bar.start}T00:00:00`).getTime() - startDate.getTime()) / 86_400_000,
-      );
-      const barX = timelineX + offsetDays * dayWidth;
-      const barWidth = Math.max(8, bar.spanDays * dayWidth);
-      const barY = rowY + 20;
-      this.content.addChild(
-        new Graphics()
-          .roundRect(barX, barY, barWidth, 22, 6)
-          .fill({ color: 0xc9d5c5 }),
-      );
-      if (bar.progress > 0) {
-        this.content.addChild(
-          new Graphics()
-            .roundRect(barX, barY, Math.max(6, (barWidth * bar.progress) / 100), 22, 6)
-            .fill({ color: 0x4a6d47 }),
+      lines.rect(this.layout.panelX + 24, bodyTop, this.layout.panelWidth - 48, 1).fill({ color: 0xe1e6df });
+      this.ganttStatic.addChild(lines, taskLabel);
+    }
+    this.ganttMask
+      .clear()
+      .rect(this.layout.panelX, bodyTop, this.layout.panelWidth, bodyHeight)
+      .fill({ color: 0xffffff });
+    this.ganttStatic.visible = true;
+    this.ganttBody.visible = true;
+    this.ganttScrollbar.visible = true;
+    this.ganttScrollbar.clear();
+
+    const titleField = this.snapshot.props.fields.find((field) => field.type === "text");
+    const dateField = this.snapshot.props.fields.find((field) => field.type === "date");
+    const totalRows = gantt.bars.length + gantt.unscheduled.length;
+    this.ganttMaxScroll = Math.max(0, totalRows * rowHeight - bodyHeight);
+    this.ganttScrollY = Math.min(this.ganttScrollY, this.ganttMaxScroll);
+    this.ganttBody.y = bodyTop - this.ganttScrollY;
+    const firstRow = Math.floor(this.ganttScrollY / rowHeight);
+    const lastRow = Math.min(totalRows, firstRow + Math.ceil(bodyHeight / rowHeight) + 1);
+    this.ganttActiveIds.clear();
+    for (let index = firstRow; index < lastRow; index += 1) {
+      const bar = index < gantt.bars.length ? gantt.bars[index] : null;
+      const projected = bar ? null : gantt.unscheduled[index - gantt.bars.length];
+      const row = bar?.row ?? projected?.row;
+      if (!row) continue;
+      const rowId = row.id;
+      let rowView = this.ganttRows.get(rowId);
+      if (!rowView) {
+        rowView = this.createGanttRow(rowHeight);
+        this.ganttRows.set(rowId, rowView);
+      }
+      this.ganttActiveIds.add(rowId);
+      rowView.root.y = index * rowHeight;
+      const titleText = bar
+        ? this.truncate(
+            titleField ? cellText(titleField, bar.row.cells[titleField.id] ?? null) : bar.row.id,
+            `${CELL_FONT}|500|13`,
+            leftWidth - 40,
+          )
+        : "Unscheduled";
+      const metaValue = bar && dateField ? cellText(dateField, bar.row.cells[dateField.id] ?? null) : "";
+      let barX = 0;
+      let barWidth = 0;
+      if (bar) {
+        const offsetDays = Math.round(
+          (new Date(`${bar.start}T00:00:00`).getTime() - startDate.getTime()) / 86_400_000,
+        );
+        barX = timelineX + offsetDays * dayWidth;
+        barWidth = Math.max(8, bar.spanDays * dayWidth);
+      }
+      const barKey = bar ? `${bar.start}|${bar.spanDays}|${bar.progress}` : "unscheduled";
+      const key = `${titleText}\u0000${metaValue}\u0000${barKey}`;
+      if (rowView.key !== key) {
+        rowView.key = key;
+        rowView.title.text = titleText;
+        rowView.title.style.fill = bar ? 0x0a1d08 : 0xa5ac9f;
+        rowView.meta.text = metaValue;
+        rowView.meta.visible = Boolean(metaValue);
+        if (bar) {
+          rowView.bar.visible = true;
+          rowView.bar
+            .clear()
+            .roundRect(barX, 20, barWidth, 22, 6)
+            .fill({ color: 0xc9d5c5 });
+          rowView.progress.visible = bar.progress > 0;
+          rowView.progress.clear();
+          if (bar.progress > 0) {
+            rowView.progress
+              .roundRect(barX, 20, Math.max(6, (barWidth * bar.progress) / 100), 22, 6)
+              .fill({ color: 0x4a6d47 });
+          }
+        } else {
+          rowView.bar.visible = false;
+          rowView.progress.visible = false;
+        }
+      }
+      if (bar) {
+        this.pushRenderedCell(
+          bar.row.id,
+          "gantt",
+          barX,
+          bodyTop + index * rowHeight - this.ganttScrollY + 20,
+          barWidth,
+          22,
         );
       }
-      this.pushRenderedCell(
-        bar.row.id,
-        byId.has(bar.row.id) ? "gantt" : "",
-        barX,
-        barY,
-        barWidth,
-        22,
-      );
-    });
-    gantt.unscheduled.forEach((projected, index) => {
-      const rowY = top + 30 + (gantt.bars.length + index) * rowHeight;
-      const title = createText({
-        text: "Unscheduled",
-        style: { fontFamily: CELL_FONT, fontSize: 12, fill: 0xa5ac9f },
-      });
-      title.x = this.layout.panelX + 24;
-      title.y = rowY + 12;
-      this.content.addChild(title);
-    });
+    }
+    for (const [id, rowView] of this.ganttRows) {
+      if (this.ganttActiveIds.has(id)) continue;
+      rowView.root.removeFromParent();
+      rowView.root.destroy({ children: true });
+      this.ganttRows.delete(id);
+    }
+    if (totalRows * rowHeight > bodyHeight) {
+      const trackX = this.layout.panelX + this.layout.panelWidth - 10;
+      const trackY = bodyTop + 4;
+      const trackHeight = bodyHeight - 8;
+      this.ganttScrollbar
+        .roundRect(trackX, trackY, 4, trackHeight, 2)
+        .fill({ color: 0xe1e6df });
+      const thumbHeight = Math.max(28, (bodyHeight / (totalRows * rowHeight)) * trackHeight);
+      const thumbY =
+        trackY + (this.ganttScrollY / Math.max(1, totalRows * rowHeight - bodyHeight)) * (trackHeight - thumbHeight);
+      this.ganttScrollbar
+        .roundRect(trackX, thumbY, 4, thumbHeight, 2)
+        .fill({ color: 0xa5ac9f });
+    }
   }
 
   private renderSearch(view: Extract<View, { type: "search" }>): void {
@@ -3466,13 +4126,34 @@ export class DatabaseEditor implements TextInputHost {
       event.preventDefault();
       const view = this.activeView();
       if (view?.type === "grid") {
-        this.gridScrollY = Math.max(
-          0,
-          Math.min(this.gridMaxScroll, this.gridScrollY + event.deltaY),
-        );
-        this.render();
+        const horizontal = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+        if (horizontal) {
+          const delta = event.deltaX !== 0 ? event.deltaX : event.deltaY;
+          this.gridScrollX = Math.max(0, Math.min(this.gridMaxScrollX, this.gridScrollX + delta));
+        } else {
+          this.gridScrollY = Math.max(
+            0,
+            Math.min(this.gridMaxScroll, this.gridScrollY + event.deltaY),
+          );
+        }
+        this.markScrolling();
+        this.scheduleRender();
       } else if (view?.type === "form") {
         this.formScroll = Math.max(0, this.formScroll + event.deltaY);
+      } else if (view?.type === "gantt") {
+        this.ganttScrollY = Math.max(
+          0,
+          Math.min(this.ganttMaxScroll, this.ganttScrollY + event.deltaY),
+        );
+        this.markScrolling();
+        this.scheduleRender();
+      } else if (view?.type === "gallery") {
+        this.galleryScrollY = Math.max(
+          0,
+          Math.min(this.galleryMaxScroll, this.galleryScrollY + event.deltaY),
+        );
+        this.markScrolling();
+        this.scheduleRender();
       }
     };
     const onMove = (event: PointerEvent) => {
@@ -3480,17 +4161,18 @@ export class DatabaseEditor implements TextInputHost {
         const point = screenToLocal(canvas, event);
         const width = Math.max(80, Math.min(this.columnDrag.maxWidth, this.columnDrag.startWidth + point.x - this.columnDrag.startX));
         this.columnPreview.set(this.columnDrag.fieldId, width);
-        this.render();
+        this.scheduleRender();
         return;
       }
       if (this.dragging) {
         const point = screenToLocal(canvas, event);
         this.dragging.x = point.x;
         this.dragging.y = point.y;
-        this.render();
+        this.scheduleRender();
         return;
       }
-      if (this.activeView()?.type !== "grid") return;
+      const active = this.activeView();
+      if (active?.type !== "grid") return;
       const point = screenToLocal(canvas, event);
       const cell = this.renderedCells.find(
         (item) =>
@@ -3505,19 +4187,18 @@ export class DatabaseEditor implements TextInputHost {
       if (this.renderedGroups.some((item) => point.y >= item.y && point.y <= item.y + item.height)) {
         cursor = "pointer";
       }
-      if (this.activeView()?.type === "grid") {
-        const headerY = this.layout.panelY + 58;
-        if (point.y >= headerY && point.y <= headerY + HEADER_HEIGHT) {
-          const fields = (this.activeView() as Extract<View, { type: "grid" }>).config.visibleFieldIds
-            .map((id) => this.fieldsById.get(id))
-            .filter((field): field is Field => Boolean(field));
-          for (const column of this.gridColumns(this.activeView() as Extract<View, { type: "grid" }>, fields)) {
-            if (Math.abs(point.x - (column.x + column.width)) <= 5) cursor = "col-resize";
-          }
-          if (cursor !== "col-resize") {
-            const hit = this.gridColumns(this.activeView() as Extract<View, { type: "grid" }>, fields)
-              .some((column) => point.x >= column.x && point.x <= column.x + column.width);
-            if (hit) cursor = "pointer";
+      const headerY = this.layout.panelY + 58;
+      if (point.y >= headerY && point.y <= headerY + HEADER_HEIGHT) {
+        const fields = active.config.visibleFieldIds
+          .map((id) => this.fieldsById.get(id))
+          .filter((field): field is Field => Boolean(field));
+        const columns = this.gridColumns(active, fields);
+        for (const column of columns) {
+          if (Math.abs(point.x - (column.x + column.width)) <= 5) cursor = "col-resize";
+        }
+        if (cursor !== "col-resize") {
+          if (columns.some((column) => point.x >= column.x && point.x <= column.x + column.width)) {
+            cursor = "pointer";
           }
         }
       }
@@ -4088,9 +4769,12 @@ export class DatabaseEditor implements TextInputHost {
 
   private truncate(text: string, styleKey: string, maxWidth: number): string {
     if (!text) return "";
+    const cacheKey = `${styleKey}\u0000${maxWidth}\u0000${text}`;
+    const cached = this.truncateCache.get(cacheKey);
+    if (cached !== undefined) return cached;
     const parts = styleKey.split("|");
     const style: BlockTextStyle = {
-      fontFamily: "sans",
+      fontFamily: parts[0] === MONO_FONT ? "mono" : "sans",
       fontSize: Number(parts[2] ?? 13),
       fontWeight: Number(parts[1] ?? 400) as 400 | 500 | 600 | 700,
       italic: false,
@@ -4101,15 +4785,8 @@ export class DatabaseEditor implements TextInputHost {
       align: "left",
       maxWidth,
     };
-    const cacheKey = `${styleKey}\u0000${maxWidth}\u0000${text}`;
-    const cachedTruncate = this.truncateCache.get(cacheKey);
-    if (cachedTruncate !== undefined) return cachedTruncate;
-    let result: string;
-    if (this.measure(text, style) <= maxWidth) {
-      result = text;
-    } else {
-      result = this.binaryTruncate(text, style, maxWidth);
-    }
+    const result =
+      this.measure(text, style) <= maxWidth ? text : this.binaryTruncate(text, style, maxWidth);
     if (this.truncateCache.size >= TRUNCATE_CACHE_LIMIT) {
       const oldest = this.truncateCache.keys().next();
       if (!oldest.done) this.truncateCache.delete(oldest.value);
@@ -4119,14 +4796,17 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   private binaryTruncate(text: string, style: BlockTextStyle, maxWidth: number): string {
+    const segments = graphemeSegmenter
+      ? [...graphemeSegmenter.segment(text)].map((item) => item.segment)
+      : Array.from(text);
     let low = 0;
-    let high = text.length;
+    let high = segments.length;
     while (low < high) {
       const mid = Math.ceil((low + high) / 2);
-      if (this.measure(`${text.slice(0, mid)}…`, style) <= maxWidth) low = mid;
+      if (this.measure(`${segments.slice(0, mid).join("")}…`, style) <= maxWidth) low = mid;
       else high = mid - 1;
     }
-    return `${text.slice(0, low)}…`;
+    return `${segments.slice(0, low).join("")}…`;
   }
 }
 

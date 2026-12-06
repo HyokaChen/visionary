@@ -44,7 +44,7 @@ const NAME_KEY = "visionary.user.name";
 const COLOR_KEY = "visionary.user.color";
 const CHECKPOINT_INTERVAL = 100;
 
-function localIdentity(): { name: string; color: string } {
+export function localIdentity(): { name: string; color: string } {
   const storedName = localStorage.getItem(NAME_KEY);
   const storedColor = localStorage.getItem(COLOR_KEY);
   if (storedName && storedColor) return { name: storedName, color: storedColor };

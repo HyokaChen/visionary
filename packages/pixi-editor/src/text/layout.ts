@@ -233,24 +233,27 @@ function buildRuns(lines: LayoutLine[]): LayoutRun[] {
   const runs: LayoutRun[] = [];
   for (const line of lines) {
     let runStart: LayoutGlyph | null = null;
+    let runLast: LayoutGlyph | null = null;
     let runText = "";
     for (const glyph of line.glyphs) {
       if (runStart === null) {
         runStart = glyph;
+        runLast = glyph;
         runText = glyph.text;
         continue;
       }
       if (sameAttributes(runStart.attributes, glyph.attributes) && sameStyle(runStart.style, glyph.style)) {
+        runLast = glyph;
         runText += glyph.text;
         continue;
       }
-      runs.push(makeRun(runStart, glyph, line, runText));
+      if (runLast) runs.push(makeRun(runStart, runLast, line, runText));
       runStart = glyph;
+      runLast = glyph;
       runText = glyph.text;
     }
-    if (runStart) {
-      const last = line.glyphs[line.glyphs.length - 1];
-      runs.push(makeRun(runStart, last, line, runText));
+    if (runStart && runLast) {
+      runs.push(makeRun(runStart, runLast, line, runText));
     }
   }
   return runs;

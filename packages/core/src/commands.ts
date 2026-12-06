@@ -20,6 +20,7 @@ import type {
   Page,
   Row,
   Selection,
+  SlideTransition,
   SortSpec,
   TextFlowType,
   TextMarks,
@@ -267,6 +268,7 @@ export interface UpdateSlideCommand {
   slideId: string;
   background?: string;
   notes?: string;
+  transition?: SlideTransition | null;
 }
 
 export interface MoveSlideCommand {
@@ -1593,6 +1595,10 @@ function updateSlide(doc: LoroDoc, command: UpdateSlideCommand): void {
   const slide = requireSlide(doc, command.slideId).map;
   if (command.background !== undefined) slide.set("background", command.background);
   if (command.notes !== undefined) slide.set("notes", command.notes);
+  if (command.transition !== undefined) {
+    if (command.transition === null) slide.delete("transition");
+    else slide.set("transition", command.transition);
+  }
 }
 
 function moveSlide(doc: LoroDoc, command: MoveSlideCommand): void {

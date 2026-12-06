@@ -25,6 +25,20 @@ describe("rich text layout", () => {
     expect(layout.glyphs.map((glyph) => glyph.text)).toContain("e\u0301");
   });
 
+  it("ends a run at its own last glyph, not the first glyph of the next run", () => {
+    const layout = layoutRichText(
+      [{ insert: "a", attributes: { bold: true } }, { insert: "bc" }],
+      style,
+      1000,
+      measure,
+    );
+    expect(layout.runs.map((run) => run.text)).toEqual(["a", "bc"]);
+    expect(layout.runs[0].end).toBe(1);
+    expect(layout.runs[0].width).toBeCloseTo(10);
+    expect(layout.runs[1].x).toBeCloseTo(10);
+    expect(layout.runs[1].width).toBeCloseTo(20);
+  });
+
   it("wraps words, hard-breaks long words, and preserves explicit newlines", () => {
     const layout = layoutRichText([{ insert: "alpha beta🙂\nsecond" }], style, 60, measure);
     expect(layout.lines.length).toBeGreaterThanOrEqual(3);
@@ -97,11 +111,6 @@ describe("flow layout AVL", () => {
     expect(bottom.map((entry) => entry.id)).toEqual(["block-9999"]);
     expect(index.entryAt(200_041)?.id).toBe("block-9999");
     expect(visible.find((entry) => entry.id === "block-5000")?.height).toBe(80);
-    index.remove("block-5000");
-    expect(index.totalHeight).toBe(199_980);
-    index.insert(0, { id: "new", height: 10 });
-    expect(index.getY("new")).toBe(0);
-    expect(index.getY("block-0")).toBe(10);
   });
 });
 

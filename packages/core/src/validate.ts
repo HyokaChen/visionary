@@ -23,6 +23,7 @@ import type {
   Page,
   PageTextVariant,
   RootBlock,
+  SlideTransition,
   Row,
   SortSpec,
   TextFlowType,
@@ -1177,20 +1178,33 @@ export function checkRootBlocks(value: unknown, path: string): RootBlock[] {
   });
 }
 
+function checkSlideTransition(value: unknown, path: string): SlideTransition {
+  if (value !== "none" && value !== "fade" && value !== "slide") {
+    fail(`${path} must be none, fade, or slide`);
+  }
+  return value;
+}
+
 function checkPage(value: unknown, index: number, path: string): Page {
   const page = checkObject(value, path);
   forbidUnknownKeys(page, ["id", "type", "v", "props", "children"], path);
   if (page.type !== "page") fail(`${path}.type must be page`);
   const props = checkObject(page.props, `${path}.props`);
-  forbidUnknownKeys(props, ["background", "notes"], `${path}.props`);
+  forbidUnknownKeys(props, ["background", "notes", "transition"], `${path}.props`);
   const background = checkColor(props.background, `${path}.props.background`);
   const notes = props.notes === undefined ? undefined : checkString(props.notes, `${path}.props.notes`, false);
+  const transition =
+    props.transition === undefined ? undefined : checkSlideTransition(props.transition, `${path}.props.transition`);
   const children = checkCanvasBlocks(page.children, `${path}.children`);
   return {
     id: checkId(page.id, `${path}.id`),
     type: "page",
     v: checkVersion(page.v, `${path}.v`),
-    props: { background, ...(notes !== undefined ? { notes } : {}) },
+    props: {
+      background,
+      ...(notes !== undefined ? { notes } : {}),
+      ...(transition !== undefined ? { transition } : {}),
+    },
     children,
   };
 }

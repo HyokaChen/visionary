@@ -1,12 +1,20 @@
 import { Container, Graphics, Text } from "pixi.js";
 import { createText } from "./pixiText.js";
-import { LoroDoc, UndoManager, type LoroEventBatch, type LoroText, type TreeID } from "loro-crdt";
+import {
+  LoroDoc,
+  UndoManager,
+  type LoroEventBatch,
+  type LoroText,
+  type LoroTreeNode,
+  type TreeID,
+} from "loro-crdt";
 import type {
   DatabaseBlock,
   DeltaOp,
   DocumentCommand,
   DocumentSnapshot,
   FlowBlock,
+  FlowReadCache,
   TextFlowType,
   TextMarks,
 } from "@visionary/core";
@@ -16,12 +24,19 @@ import {
   defaultDatabaseData,
   deltaFromLoroText,
   executeCommand,
+  createComment,
+  deleteComment,
   materializeSnapshot,
   newBlockId,
+  readComments,
   readFlowBlock,
+  resolveCommentRange,
   rootTitle,
   paragraphBlock,
+  setCommentResolved,
+  type CommentRecord,
 } from "@visionary/core";
+import { localIdentity } from "@/collab/session";
 import {
   FlowLayoutIndex,
   TextInputController,
@@ -104,9 +119,20 @@ export interface ContextMenuState {
   kind: "text" | "blocks" | "title";
 }
 
+export interface DocumentCommentView {
+  id: string;
+  authorName: string;
+  body: string;
+  quote: string;
+  resolved: boolean;
+  orphaned: boolean;
+  createdAt: number;
+}
+
 export interface DocumentUiState {
   title: string;
   blockType: string;
+  comments: DocumentCommentView[];
   marks: TextMarks;
   canUndo: boolean;
   canRedo: boolean;
@@ -173,10 +199,21 @@ type ActiveText =
   | { kind: "title"; anchor: number; focus: number }
   | { kind: "flow"; blockId: string; anchor: number; focus: number };
 
-const PAPER_MIN_WIDTH = 720;
 const PAPER_MAX_WIDTH = 860;
+const EMPTY_DIRTY: ReadonlySet<string> = new Set();
 const TITLE_FONT_SIZE = 48;
 const TITLE_TOP = 64;
+const FLOW_SPEC = {
+  paragraph: { top: 4, bottom: 4 },
+  heading1: { top: 24, bottom: 8 },
+  heading2: { top: 20, bottom: 6 },
+  heading3: { top: 16, bottom: 4 },
+  quote: { top: 4, bottom: 4 },
+  code: { top: 0, bottom: 0 },
+  bulleted: { top: 4, bottom: 4 },
+  numbered: { top: 4, bottom: 4 },
+  todo: { top: 4, bottom: 4 },
+} as const;
 const graphemeSegmenter =
   typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
     ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
@@ -234,6 +271,21 @@ function blockText(block: FlowBlock): string {
   return "text" in block ? textOf(block) : "";
 }
 
+/** Content-exact mark identity for the layout reuse cache, without JSON. */
+function deltaAttributesKey(delta: DeltaOp[]): string {
+  let key = "";
+  for (const op of delta) {
+    const marks = op.attributes;
+    if (!marks) continue;
+    key += `${op.insert.length}:${marks.bold ? 1 : 0}${marks.italic ? 1 : 0}${marks.underline ? 1 : 0}${marks.strike ? 1 : 0}${marks.code ? 1 : 0}`;
+    if (marks.fontSize !== undefined) key += `f${marks.fontSize}`;
+    if (marks.link !== undefined) key += `l${marks.link.length}:${marks.link}`;
+    if (marks.color !== undefined) key += `c${marks.color.length}:${marks.color}`;
+    key += "\u0000";
+  }
+  return key;
+}
+
 function paintCodeBackground(
   graphics: Graphics,
   textX: number,
@@ -265,6 +317,8 @@ function paintFooterLine(graphics: Graphics, textX: number, textWidth: number): 
 interface BlockViewMeta {
   blockType: string;
   display: Container | undefined;
+  firstLine: number;
+  lastLine: number;
   codeBackground?: Graphics;
   quoteLine?: Graphics;
   footerLine?: Graphics;
@@ -338,7 +392,6 @@ export class DocumentEditor implements TextInputHost {
   private readonly selectedIdSet = new Set<string>();
   // Hover affordances are cached and repositioned, not rebuilt every frame.
   private hoverControls: Container | null = null;
-  private hoverControlKey = "";
   private readonly content = new Container();
   private readonly hoverLayer = new Container();
   private readonly overlay = new Graphics();
@@ -346,8 +399,14 @@ export class DocumentEditor implements TextInputHost {
   private readonly blockViews = new Map<string, Container>();
   private readonly blockViewMeta = new WeakMap<Container, BlockViewMeta>();
   private blockById = new Map<string, FlatBlock>();
+  private readonly textLayouts = new Map<string, RichTextLayout>();
+  private readonly textLayoutKeys = new Map<string, string>();
+  private readonly textCounts = new Map<string, { characters: number; words: number }>();
+  private readonly layoutDirty = new Set<string>();
+  private comments: CommentRecord[] = [];
+  private readonly commentRanges = new Map<string, { start: number; end: number }>();
   private titleView: Container | null = null;
-  private titleDirty = true;
+  private dropLabel: Text | null = null;
   private compositionText: string | null = null;
   private slash: SlashMenuState | null = null;
   private manualSlashStart: number | null = null;
@@ -390,6 +449,7 @@ export class DocumentEditor implements TextInputHost {
     this.undoManager = new UndoManager(doc, {
       mergeInterval: 600,
       maxUndoSteps: 200,
+      excludeOriginPrefixes: ["comment:"],
     });
     this.input.attach(this);
     const canvas = stage.app.canvas;
@@ -403,7 +463,7 @@ export class DocumentEditor implements TextInputHost {
     this.unsubscribeResize = this.stage.onResize(() => {
       if (this.destroyed || !this.snapshot) return;
       this.layout();
-      this.render(true);
+      this.render(this.layoutDirty);
       this.emitState();
     });
     this.unsubscribe = doc.subscribe((batch) => this.handleLoroBatch(batch));
@@ -1308,6 +1368,90 @@ export class DocumentEditor implements TextInputHost {
       if (this.undoManager.redo()) this.refresh();
     } catch (error) {
       console.warn("Redo failed", error);
+    }
+  }
+
+  addComment(body: string): boolean {
+    const text = body.trim();
+    if (!text || this.docRange) return false;
+    const target = this.commentTarget();
+    if (!target || target.end <= target.start) return false;
+    const user = localIdentity();
+    try {
+      createComment(this.doc, {
+        blockId: target.blockId,
+        start: target.start,
+        end: target.end,
+        quote: target.quote,
+        body: text,
+        authorId: this.doc.peerIdStr,
+        authorName: user.name,
+      });
+    } catch (error) {
+      console.warn("Comment creation failed", error);
+      return false;
+    }
+    this.refreshComments();
+    this.renderOverlay();
+    this.emitState();
+    return true;
+  }
+
+  resolveComment(commentId: string, resolved: boolean): void {
+    setCommentResolved(this.doc, commentId, resolved);
+    this.refreshComments();
+    this.renderOverlay();
+    this.emitState();
+  }
+
+  removeComment(commentId: string): void {
+    deleteComment(this.doc, commentId);
+    this.refreshComments();
+    this.renderOverlay();
+    this.emitState();
+  }
+
+  focusComment(commentId: string): void {
+    const comment = this.comments.find((item) => item.id === commentId);
+    const range = this.commentRanges.get(commentId);
+    if (!comment || !range || comment.blockId === null) return;
+    const block = this.findBlock(comment.blockId);
+    const y = block ? this.index.getY(block.block.id) : undefined;
+    if (y === undefined) return;
+    this.scrollY = Math.max(0, Math.min(this.maxScroll(), y - 80));
+    this.render();
+    this.emitState();
+  }
+
+  private commentTarget(): { blockId: string | null; start: number; end: number; quote: string } | null {
+    const active = this.active;
+    if (!active) {
+      if (this.selectedIds.length !== 1) return null;
+      const block = this.findBlock(this.selectedIds[0]);
+      if (!block || !("text" in block.block)) return null;
+      const text = textOf(block.block);
+      return { blockId: block.block.id, start: 0, end: text.length, quote: text };
+    }
+    if (active.kind === "title") {
+      const text = this.snapshot?.manifest.title ?? "";
+      const start = active.anchor === active.focus ? 0 : Math.min(active.anchor, active.focus);
+      const end = active.anchor === active.focus ? text.length : Math.max(active.anchor, active.focus);
+      return { blockId: null, start, end, quote: text.slice(start, end) };
+    }
+    const block = this.findBlock(active.blockId);
+    if (!block || !("text" in block.block)) return null;
+    const text = textOf(block.block);
+    const start = active.anchor === active.focus ? 0 : Math.min(active.anchor, active.focus);
+    const end = active.anchor === active.focus ? text.length : Math.max(active.anchor, active.focus);
+    return { blockId: active.blockId, start, end, quote: text.slice(start, end) };
+  }
+
+  private refreshComments(): void {
+    this.comments = readComments(this.doc).filter((comment) => !comment.deleted);
+    this.commentRanges.clear();
+    for (const comment of this.comments) {
+      const range = resolveCommentRange(this.doc, comment);
+      if (range) this.commentRanges.set(comment.id, range);
     }
   }
 
@@ -2721,7 +2865,7 @@ export class DocumentEditor implements TextInputHost {
   private updateDragTarget(point: { x: number; y: number }): void {
     if (!this.drag) return;
     const contentY = point.y + this.scrollY - this.contentTop;
-    const entry = this.index.placed().find((item) => contentY >= item.y && contentY < item.y + item.height);
+    const entry = this.index.entryAt(contentY);
     if (!entry) {
       this.drag.target = null;
     } else {
@@ -2744,9 +2888,7 @@ export class DocumentEditor implements TextInputHost {
     if (!this.textSelecting) return;
     if (this.textSelecting.kind === "flow" && this.textSelecting.blockId) {
       const contentY = point.y + this.scrollY - this.contentTop;
-      const entry = this.index
-        .placed()
-        .find((item) => contentY >= item.y && contentY < item.y + item.height);
+      const entry = this.index.entryAt(contentY);
       if (entry && entry.id !== this.textSelecting.blockId) {
         const anchorId = this.textSelecting.blockId;
         const target = this.findBlock(entry.id);
@@ -2986,9 +3128,7 @@ export class DocumentEditor implements TextInputHost {
       point.x > this.paperX + this.padding + this.contentWidth + 4;
     if (event.button === 0 && inMargin) {
       const marginY = point.y + this.scrollY - this.contentTop;
-      const marginBlock = this.index
-        .placed()
-        .find((item) => marginY >= item.y && marginY < item.y + item.height);
+      const marginBlock = this.index.entryAt(marginY);
       if (marginBlock && event.shiftKey) {
         const anchorId = this.blockSelectionAnchor ?? marginBlock.id;
         this.selectBlockIds(this.blockIdsBetween(anchorId, marginBlock.id), anchorId);
@@ -3030,8 +3170,7 @@ export class DocumentEditor implements TextInputHost {
       this.emitState();
       return;
     }
-    const placed = this.index.placed();
-    const item = placed.find((entry) => contentY >= entry.y && contentY < entry.y + entry.height);
+    const item = this.index.entryAt(contentY);
     if (!item) {
       this.blur();
       this.contextMenu = null;
@@ -3231,7 +3370,6 @@ export class DocumentEditor implements TextInputHost {
       (!this.active || this.active.anchor === this.active.focus),
     );
     const blockY = canShow && hoveredId ? this.index.getY(hoveredId) : undefined;
-    const key = canShow && hoveredId ? `${hoveredId}\u0000${blockY}` : "";
     if (!this.hoverControls) {
       this.hoverControls = new Container();
       this.hoverLayer.addChild(this.hoverControls);
@@ -3258,34 +3396,66 @@ export class DocumentEditor implements TextInputHost {
       }
       this.hoverControls.addChild(addPlate, plus, gripPlate, dots);
     }
-    if (this.hoverControlKey === key) return;
-    this.hoverControlKey = key;
-    this.hoverControls.visible = canShow;
-    if (!canShow || blockY === undefined) return;
+    if (!canShow || blockY === undefined) {
+      this.hoverControls.visible = false;
+      return;
+    }
+    this.hoverControls.visible = true;
     this.hoverControls.y = this.contentTop + blockY - this.scrollY + 2;
   }
 
   private renderDropIndicator(): void {
-    if (!this.drag?.moved || !this.drag.target) return;
-    const block = this.findBlock(this.drag.target.id);
-    const y = this.index.getY(this.drag.target.id);
-    if (!block || y === undefined) return;
-    const top = this.contentTop + y - this.scrollY + (this.drag.target.side === "after" ? block.height : 0);
+    const drag = this.drag;
+    if (!drag?.moved || !drag.target) {
+      if (this.dropLabel) this.dropLabel.visible = false;
+      return;
+    }
+    const block = this.findBlock(drag.target.id);
+    const y = this.index.getY(drag.target.id);
+    if (!block || y === undefined) {
+      if (this.dropLabel) this.dropLabel.visible = false;
+      return;
+    }
+    const top = this.contentTop + y - this.scrollY + (drag.target.side === "after" ? block.height : 0);
     this.overlay
       .rect(this.paperX + this.padding - 8, top, this.contentWidth + 16, 2)
       .fill({ color: 0x2b6b5e });
     this.overlay
       .circle(this.paperX + this.padding - 12, top + 1, 3)
       .fill({ color: 0x2b6b5e });
-    if (this.drag.ids.length > 1) {
-      const label = createText({
-        text: `MOVE ${this.drag.ids.length} BLOCKS`,
+    if (drag.ids.length <= 1) {
+      if (this.dropLabel) this.dropLabel.visible = false;
+      return;
+    }
+    if (!this.dropLabel) {
+      this.dropLabel = createText({
+        text: "",
         style: { fontFamily: "Fragment Mono", fontSize: 9, fill: 0x2b6b5e, letterSpacing: 0.6 },
       });
-      label.x = this.paperX + this.padding + 4;
-      label.y = top - 16;
-      this.hoverLayer.addChild(label);
+      this.hoverLayer.addChild(this.dropLabel);
     }
+    this.dropLabel.text = `MOVE ${drag.ids.length} BLOCKS`;
+    this.dropLabel.x = this.paperX + this.padding + 4;
+    this.dropLabel.y = top - 16;
+    this.dropLabel.visible = true;
+  }
+
+  private markFlowDirty(node: LoroTreeNode, dirty: Set<string>): boolean {
+    let current: LoroTreeNode | undefined = node;
+    while (current) {
+      try {
+        const id = String(current.data.get("id") ?? "");
+        if (id) dirty.add(id);
+      } catch {
+        return false;
+      }
+      try {
+        current = current.parent();
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   private handleLoroBatch(batch: LoroEventBatch): void {
@@ -3294,30 +3464,61 @@ export class DocumentEditor implements TextInputHost {
       return;
     }
     let structural = false;
+    let cacheSafe = true;
     let titleDirty = false;
+    let commentsDirty = false;
     const dirty = new Set<string>();
+    const structuralDirty = new Set<string>();
     const tree = this.doc.getTree("blocks");
 
     for (const event of batch.events) {
       const path = event.path as (string | number)[];
+      if (path[0] === "comments") {
+        commentsDirty = true;
+        continue;
+      }
       if (path[0] === "title") {
         titleDirty = true;
         continue;
       }
       if (path[0] !== "blocks") continue;
-      if (event.diff.type === "tree" || path.length < 3) {
+      if (event.diff.type === "tree") {
         structural = true;
+        for (const item of event.diff.diff) {
+          try {
+            const target = tree.getNodeByID(item.target);
+            if (target && !this.markFlowDirty(target, structuralDirty)) cacheSafe = false;
+            const parentId = "parent" in item ? item.parent : undefined;
+            const oldParentId = "oldParent" in item ? item.oldParent : undefined;
+            const parent = parentId ? tree.getNodeByID(parentId) : undefined;
+            if (parentId && !parent) cacheSafe = false;
+            if (parent && !this.markFlowDirty(parent, structuralDirty)) cacheSafe = false;
+            const oldParent = oldParentId ? tree.getNodeByID(oldParentId) : undefined;
+            if (oldParentId && !oldParent) cacheSafe = false;
+            if (oldParent && !this.markFlowDirty(oldParent, structuralDirty)) cacheSafe = false;
+            if (!target && !parent && !oldParent) cacheSafe = false;
+          } catch {
+            cacheSafe = false;
+          }
+        }
+        continue;
+      }
+      if (path.length < 3) {
+        structural = true;
+        cacheSafe = false;
         continue;
       }
       const node = tree.getNodeByID(String(path[1]) as TreeID);
       if (!node || node.isDeleted()) {
         structural = true;
+        cacheSafe = false;
         continue;
       }
       const id = String(node.data.get("id") ?? "");
       const flat = this.findBlock(id);
       if (!flat) {
         structural = true;
+        cacheSafe = false;
         continue;
       }
       try {
@@ -3328,7 +3529,18 @@ export class DocumentEditor implements TextInputHost {
             flat.block.text = applied ?? deltaFromLoroText(text);
           }
         } else {
-          flat.block = readFlowBlock(node);
+          const next = readFlowBlock(node);
+          flat.block = next;
+          if (flat.parentId) {
+            const parent = this.findBlock(flat.parentId);
+            if (parent && "children" in parent.block) {
+              const index = parent.block.children.findIndex((child) => child.id === id);
+              if (index >= 0) parent.block.children[index] = next;
+              else cacheSafe = false;
+            } else {
+              cacheSafe = false;
+            }
+          }
         }
         dirty.add(id);
       } catch {
@@ -3337,7 +3549,7 @@ export class DocumentEditor implements TextInputHost {
     }
 
     if (structural) {
-      this.refresh();
+      this.refresh(cacheSafe ? structuralDirty : undefined);
       return;
     }
 
@@ -3376,9 +3588,10 @@ export class DocumentEditor implements TextInputHost {
         };
       }
     }
+    if (commentsDirty) this.refreshComments();
     if (titleDirty || dirty.size > 0) this.statsDirty = true;
-    if (titleDirty || dirty.size > 0) {
-      this.render(false, dirty);
+    if (titleDirty || dirty.size > 0 || commentsDirty) {
+      this.render(dirty);
       this.updateSlashMenu();
       this.emitState();
       if (this.docRange) {
@@ -3389,12 +3602,31 @@ export class DocumentEditor implements TextInputHost {
     }
   }
 
-  private refresh(): void {
+  private refresh(dirty?: ReadonlySet<string>): void {
     if (this.destroyed) return;
-    const snapshot = materializeSnapshot(this.doc, this.documentId, "document");
+    let cache: FlowReadCache | undefined;
+    if (dirty) {
+      const previous = new Map<string, FlowBlock>();
+      for (const flat of this.blocks) previous.set(flat.block.id, flat.block);
+      cache = { previous, dirty };
+    }
+    const snapshot = materializeSnapshot(this.doc, this.documentId, "document", cache);
     this.snapshot = snapshot;
     this.blocks = this.flatten(snapshot.blocks.filter((block): block is FlowBlock => block.type !== "page"));
     const existing = new Set(this.blocks.map((item) => item.block.id));
+    for (const id of this.textLayouts.keys()) {
+      if (!existing.has(id)) this.textLayouts.delete(id);
+    }
+    for (const id of this.textLayoutKeys.keys()) {
+      if (!existing.has(id)) {
+        this.textLayoutKeys.delete(id);
+        this.textCounts.delete(id);
+      }
+    }
+    for (const flat of this.blocks) {
+      const previous = this.textLayouts.get(flat.block.id);
+      if (previous) flat.layout = previous;
+    }
     this.blockById = new Map(this.blocks.map((item) => [item.block.id, item]));
     this.selectedIds = this.selectedIds.filter((id) => existing.has(id));
     if (this.blockSelectionAnchor && !existing.has(this.blockSelectionAnchor)) {
@@ -3415,6 +3647,7 @@ export class DocumentEditor implements TextInputHost {
     }
     this.statsDirty = true;
     this.layout();
+    this.refreshComments();
     if (this.active) {
       if (this.active.kind === "flow") {
         const block = this.findBlock(this.active.blockId);
@@ -3437,7 +3670,7 @@ export class DocumentEditor implements TextInputHost {
         };
       }
     }
-    this.render(true);
+    this.render(this.layoutDirty);
     this.emitState();
     if (this.docRange) {
       if (this.editing) this.focusDocRangeInput();
@@ -3508,10 +3741,10 @@ export class DocumentEditor implements TextInputHost {
     this.contentTop = TITLE_TOP + this.titleLayout.height + 20;
     this.titleCharacterCount = countCharacters(title);
     this.titleWordCount = countWords(title);
-    this.titleDirty = true;
   }
 
   private layout(): void {
+    this.layoutDirty.clear();
     const width = this.stage.width;
     const height = this.stage.height;
     this.paperWidth = Math.max(360, Math.min(PAPER_MAX_WIDTH, width - 48));
@@ -3541,24 +3774,32 @@ export class DocumentEditor implements TextInputHost {
 
   private layoutBlock(flat: FlatBlock): void {
     const block = flat.block;
-    flat.layout = null;
     flat.style = null;
+    if (!("text" in block)) {
+      this.textLayouts.delete(block.id);
+      this.textLayoutKeys.delete(block.id);
+      this.textCounts.delete(block.id);
+      flat.layout = null;
+    }
     const indent = Math.min(flat.depth, 8) * 24;
     const markerOffset = flat.listMarker ? 28 : 0;
     const baseWidth = Math.max(80, this.contentWidth - indent);
     if (block.type === "divider") {
+      this.layoutDirty.add(block.id);
       flat.height = 37;
       flat.textX = this.paperX + this.padding + indent;
       flat.textWidth = baseWidth;
       return;
     }
     if (block.type === "container") {
+      this.layoutDirty.add(block.id);
       flat.height = 20;
       flat.textX = this.paperX + this.padding + indent;
       flat.textWidth = baseWidth;
       return;
     }
     if (block.type === "database") {
+      this.layoutDirty.add(block.id);
       flat.height = 92 + Math.min(block.props.rows.length, 4) * 30;
       flat.textX = this.paperX + this.padding + indent;
       flat.textWidth = baseWidth;
@@ -3568,31 +3809,33 @@ export class DocumentEditor implements TextInputHost {
     const styleKind = kind === "todo" ? "todo" : kind;
     const style = flowTextStyle(styleKind, block.props.align, baseWidth - markerOffset);
     const innerPadding = block.type === "code" ? 12 : 0;
-    const layout = layoutRichTextIncremental(
-      block.text,
-      style,
-      Math.max(40, baseWidth - markerOffset - innerPadding * 2),
-      this.measure,
-      flat.layout,
-    );
-    const spec = {
-      paragraph: { top: 4, bottom: 4 },
-      heading1: { top: 24, bottom: 8 },
-      heading2: { top: 20, bottom: 6 },
-      heading3: { top: 16, bottom: 4 },
-      quote: { top: 4, bottom: 4 },
-      code: { top: 0, bottom: 0 },
-      bulleted: { top: 4, bottom: 4 },
-      numbered: { top: 4, bottom: 4 },
-      todo: { top: 4, bottom: 4 },
-    }[
+    const maxWidth = Math.max(40, baseWidth - markerOffset - innerPadding * 2);
+    const text = textOf(block);
+    const markerState = `${flat.number}:${block.type === "todo" && block.props.checked ? 1 : 0}`;
+    const layoutKey = `${kind}\u0000${block.props.align}\u0000${this.paperX}\u0000${this.padding}\u0000${this.contentWidth}\u0000${indent}\u0000${markerOffset}\u0000${innerPadding}\u0000${maxWidth}\u0000${markerState}\u0000${deltaAttributesKey(block.text)}\u0000${text}`;
+    let layout: RichTextLayout;
+    let counts = this.textCounts.get(block.id);
+    if (flat.layout && this.textLayoutKeys.get(block.id) === layoutKey) {
+      layout = flat.layout;
+      if (!counts) {
+        counts = { characters: countCharacters(text), words: countWords(text) };
+        this.textCounts.set(block.id, counts);
+      }
+    } else {
+      layout = layoutRichTextIncremental(block.text, style, maxWidth, this.measure, flat.layout);
+      counts = { characters: countCharacters(text), words: countWords(text) };
+      this.textLayoutKeys.set(block.id, layoutKey);
+      this.textCounts.set(block.id, counts);
+      this.textLayouts.set(block.id, layout);
+      this.layoutDirty.add(block.id);
+    }
+    const spec = FLOW_SPEC[
       block.type === "todo" ? "todo" : (block.type as Exclude<typeof block.type, "divider" | "container" | "database">)
     ];
     flat.layout = layout;
     flat.style = style;
-    const text = textOf(block);
-    flat.characterCount = countCharacters(text);
-    flat.wordCount = countWords(text);
+    flat.characterCount = counts.characters;
+    flat.wordCount = counts.words;
     flat.marginTop = spec.top + (block.type === "code" ? 12 : 0);
     flat.textX = this.paperX + this.padding + indent + markerOffset + innerPadding;
     flat.textY = flat.marginTop + (block.type === "code" ? 12 : 0);
@@ -3618,20 +3861,17 @@ export class DocumentEditor implements TextInputHost {
       .stroke({ color: 0xe1e6df, width: 1 });
   }
 
-  private render(rebuildAll = false, dirty = new Set<string>()): void {
-    this.overlay.clear();
+  private render(dirty: ReadonlySet<string> = EMPTY_DIRTY): void {
     if (!this.snapshot || !this.titleLayout) return;
-    if (!this.titleView || rebuildAll || this.titleDirty) {
-      if (this.titleView) {
-        this.content.removeChild(this.titleView);
-        this.titleView.destroy({ children: true });
-      }
-      const titleDisplay = createRichTextDisplay(this.titleLayout, {
+    if (!this.titleView) {
+      this.titleView = createRichTextDisplay(this.titleLayout, {
         resolution: this.stage.app.renderer.resolution,
       });
-      this.titleView = titleDisplay;
-      this.content.addChild(titleDisplay);
-      this.titleDirty = false;
+      this.content.addChild(this.titleView);
+    } else {
+      updateRichTextDisplay(this.titleView, this.titleLayout, {
+        resolution: this.stage.app.renderer.resolution,
+      });
     }
     this.titleView.x = this.paperX + this.padding;
     this.titleView.y = TITLE_TOP - this.scrollY;
@@ -3647,17 +3887,25 @@ export class DocumentEditor implements TextInputHost {
       const block = this.findBlock(entry.id);
       if (!block) continue;
       visibleIds.add(block.block.id);
+      const window = this.blockLineWindow(block, entry.y);
       let view = this.blockViews.get(block.block.id);
-      if (view && !rebuildAll && dirty.has(block.block.id) && this.canUpdateBlockView(view, block)) {
-        this.updateBlockView(view, block);
-      } else {
-        if (view) {
-          this.content.removeChild(view);
-          view.destroy({ children: true });
+      const meta = view ? this.blockViewMeta.get(view) : undefined;
+      const windowChanged = Boolean(
+        meta && (meta.firstLine !== window.first || meta.lastLine !== window.last),
+      );
+      const dirtyBlock = dirty.has(block.block.id);
+      if (!view || dirtyBlock || windowChanged) {
+        if (view && this.canUpdateBlockView(view, block)) {
+          this.updateBlockView(view, block, window);
+        } else {
+          if (view) {
+            this.content.removeChild(view);
+            view.destroy({ children: true });
+          }
+          view = this.createBlockContainer(block, window);
+          this.blockViews.set(block.block.id, view);
+          this.content.addChild(view);
         }
-        view = this.createBlockContainer(block);
-        this.blockViews.set(block.block.id, view);
-        this.content.addChild(view);
       }
       view.y = this.contentTop + entry.y - this.scrollY;
     }
@@ -3697,7 +3945,7 @@ export class DocumentEditor implements TextInputHost {
     }
   }
 
-  private createBlockContainer(block: FlatBlock): Container {
+  private createBlockContainer(block: FlatBlock, window: { first: number; last: number }): Container {
     const container = new Container();
     if (!block.layout || !block.style) {
       this.drawSpecialBlock(block, 0, container);
@@ -3723,6 +3971,8 @@ export class DocumentEditor implements TextInputHost {
     }
     const display = createRichTextDisplay(block.layout, {
       resolution: this.stage.app.renderer.resolution,
+      firstLine: window.first,
+      lastLine: window.last,
     });
     display.x = block.textX;
     display.y = block.textY;
@@ -3730,6 +3980,8 @@ export class DocumentEditor implements TextInputHost {
     this.blockViewMeta.set(container, {
       blockType: block.block.type,
       display,
+      firstLine: window.first,
+      lastLine: window.last,
       codeBackground,
       quoteLine,
       footerLine,
@@ -3792,6 +4044,18 @@ export class DocumentEditor implements TextInputHost {
     };
   }
 
+  private blockLineWindow(block: FlatBlock, indexY: number): { first: number; last: number } {
+    const layout = block.layout;
+    if (!layout) return { first: 0, last: 0 };
+    const lastLine = layout.lines.length - 1;
+    if (lastLine <= 40) return { first: 0, last: Math.max(0, lastLine) };
+    const lineHeight = layout.lines[0]?.height ?? layout.style.fontSize * layout.style.lineHeight;
+    const viewTop = this.contentTop + indexY - this.scrollY + block.textY;
+    const first = Math.max(0, Math.floor(-viewTop / lineHeight) - 8);
+    const last = Math.min(lastLine, Math.ceil((this.stage.height - viewTop) / lineHeight) + 8);
+    return { first, last: Math.max(first, last) };
+  }
+
   private canUpdateBlockView(view: Container, block: FlatBlock): boolean {
     const meta = this.blockViewMeta.get(view);
     if (!meta || !block.layout || !block.style) return false;
@@ -3799,14 +4063,22 @@ export class DocumentEditor implements TextInputHost {
     return Boolean(meta.display);
   }
 
-  private updateBlockView(view: Container, block: FlatBlock): void {
+  private updateBlockView(
+    view: Container,
+    block: FlatBlock,
+    window: { first: number; last: number },
+  ): void {
     const meta = this.blockViewMeta.get(view);
     if (!meta || !block.layout || !block.style) return;
     const display = meta.display;
     if (display) {
       updateRichTextDisplay(display, block.layout, {
         resolution: this.stage.app.renderer.resolution,
+        firstLine: window.first,
+        lastLine: window.last,
       });
+      meta.firstLine = window.first;
+      meta.lastLine = window.last;
       display.x = block.textX;
       display.y = block.textY;
     }
@@ -4010,8 +4282,36 @@ export class DocumentEditor implements TextInputHost {
   }
 
   private renderOverlay(): void {
-    // The overlay is cleared once by render(); do not clear it again here.
+    this.overlay.clear();
     if (!this.snapshot) return;
+    for (const comment of this.comments) {
+      if (comment.resolved) continue;
+      const range = this.commentRanges.get(comment.id);
+      if (!range) continue;
+      if (comment.blockId === null) {
+        if (!this.titleLayout) continue;
+        for (const rect of this.titleLayout.selectionRects(range.start, range.end)) {
+          this.overlay
+            .rect(this.paperX + this.padding + rect.x, TITLE_TOP - this.scrollY + rect.y, rect.width, rect.height)
+            .fill({ color: 0x80581c, alpha: 0.14 });
+        }
+        continue;
+      }
+      const block = this.findBlock(comment.blockId);
+      if (!block?.layout) continue;
+      const blockY = this.index.getY(block.block.id);
+      if (blockY === undefined) continue;
+      for (const rect of block.layout.selectionRects(range.start, range.end)) {
+        this.overlay
+          .rect(
+            block.textX + rect.x,
+            this.contentTop + blockY - this.scrollY + block.textY + rect.y,
+            rect.width,
+            rect.height,
+          )
+          .fill({ color: 0x80581c, alpha: 0.14 });
+      }
+    }
     if (this.marquee) {
       const x = Math.min(this.marquee.startX, this.marquee.x);
       const y = Math.min(this.marquee.startY, this.marquee.y);
@@ -4636,6 +4936,15 @@ export class DocumentEditor implements TextInputHost {
     const state: DocumentUiState = {
       title: this.snapshot?.manifest.title ?? "",
       blockType: block?.type ?? (active?.kind === "title" ? "title" : "none"),
+      comments: this.comments.map((comment) => ({
+        id: comment.id,
+        authorName: comment.authorName,
+        body: comment.body,
+        quote: comment.quote,
+        resolved: comment.resolved,
+        orphaned: !this.commentRanges.has(comment.id),
+        createdAt: comment.createdAt,
+      })),
       marks,
       canUndo: this.undoManager.canUndo(),
       canRedo: this.undoManager.canRedo(),

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useTemplateRef, watch, type Component } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, useTemplateRef, watch, type Component } from "vue";
 import { AnimatePresence, motion } from "motion-v";
 import {
   AlignCenter,
@@ -24,6 +24,7 @@ import {
   List,
   ListChecks,
   ListOrdered,
+  MessageSquare,
   Minus,
   MousePointer2,
   MoreHorizontal,
@@ -45,7 +46,7 @@ import {
 import { springSnappy } from "@/motion";
 import type { LoroDoc } from "loro-crdt";
 import type { CollabSession } from "@/collab/session";
-import { createPixiStage, type PixiStage } from "@/editor/pixi";
+import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
   DocumentEditor,
   type DocumentUiState,
@@ -84,9 +85,10 @@ const blockMenuRef = useTemplateRef<HTMLDivElement>("blockMenuRef");
 const colorPaletteRef = useTemplateRef<HTMLDivElement>("colorPaletteRef");
 const contextMenuRef = useTemplateRef<HTMLDivElement>("contextMenuRef");
 
-const state = reactive<DocumentUiState>({
+const state = shallowReactive<DocumentUiState>({
   title: "Untitled",
   blockType: "none",
+  comments: [],
   marks: {},
   canUndo: false,
   canRedo: false,
@@ -122,6 +124,10 @@ let editor: DocumentEditor | null = null;
 const registry = createDocumentRegistry();
 
 const paletteOpen = ref(false);
+const commentOpen = ref(false);
+const commentBody = ref("");
+const commentsPanelOpen = ref(false);
+const commentList = computed(() => state.comments);
 const typeMenuOpen = ref(false);
 const toolbarMenu = ref<"text" | "block" | "insert" | "document" | null>(null);
 const contextConvertOpen = ref(false);
@@ -134,6 +140,7 @@ const notice = ref<string | null>(null);
 
 onMounted(async () => {
   if (!host.value) return;
+  await loadRenderFonts();
   stage = await createPixiStage(host.value);
   editor = new DocumentEditor(
     stage,
@@ -728,6 +735,25 @@ function cancelLink(): void {
   scheduleEditorFocus();
 }
 
+function openCommentDialog(): void {
+  if (!editor) return;
+  editor.commitCompositionAndInput();
+  closeAllOverlays(false);
+  commentBody.value = "";
+  commentOpen.value = true;
+}
+
+function applyComment(value: string): void {
+  if (!editor?.addComment(value)) notify("Select text or place the caret in a block");
+  else commentsPanelOpen.value = true;
+  scheduleEditorFocus();
+}
+
+function cancelComment(): void {
+  commentBody.value = "";
+  scheduleEditorFocus();
+}
+
 function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.key !== "Escape" || event.isComposing) return;
   if (linkOpen.value || document.querySelector("dialog[open]")) return;
@@ -909,6 +935,26 @@ const selectionStyle = computed(() => ({
         <button
           type="button"
           class="icon-button"
+          aria-label="Add comment"
+          title="Add comment"
+          @click.stop="openCommentDialog"
+        >
+          <MessageSquare :size="15" :stroke-width="1.8" aria-hidden="true" />
+        </button>
+        <button
+          v-if="commentList.length"
+          type="button"
+          class="icon-button comment-toggle"
+          aria-label="Comments"
+          title="Comments"
+          @click.stop="commentsPanelOpen = !commentsPanelOpen"
+        >
+          <MessageSquare :size="15" :stroke-width="1.8" aria-hidden="true" />
+          <span class="comment-count">{{ commentList.length }}</span>
+        </button>
+        <button
+          type="button"
+          class="icon-button"
           aria-label="Clear formatting"
           title="Clear formatting"
           :disabled="!commandEnabled('document.text.clearFormatting')"
@@ -1056,6 +1102,15 @@ const selectionStyle = computed(() => ({
           @click="runCommand(id)"
         >
           <component :is="commandIcon(id)" :size="15" :stroke-width="1.8" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="icon-button"
+          aria-label="Add comment"
+          title="Add comment"
+          @click.stop="openCommentDialog"
+        >
+          <MessageSquare :size="15" :stroke-width="1.8" aria-hidden="true" />
         </button>
         <button
           type="button"
@@ -1492,6 +1547,43 @@ const selectionStyle = computed(() => ({
       @confirm="applyLink"
       @cancel="cancelLink"
     />
+
+    <PromptDialog
+      v-model:open="commentOpen"
+      v-model:value="commentBody"
+      title="Add comment"
+      label="Comment"
+      description="Anchored to the current selection or block."
+      placeholder="Write a comment…"
+      confirm-label="Comment"
+      :requires-value="true"
+      @confirm="applyComment"
+      @cancel="cancelComment"
+    />
+
+    <aside v-if="commentsPanelOpen" class="comments-panel" aria-label="Comments">
+      <header class="comments-head">
+        <span>COMMENTS</span>
+        <button type="button" aria-label="Close comments" @click="commentsPanelOpen = false">Close</button>
+      </header>
+      <p v-if="commentList.length === 0" class="comments-empty">No comments yet.</p>
+      <article v-for="comment in commentList" :key="comment.id" class="comment-item">
+        <div class="comment-meta">
+          <span>{{ comment.authorName }}</span>
+          <span>{{ comment.resolved ? "Resolved" : "Open" }}</span>
+          <span v-if="comment.orphaned">Anchor lost</span>
+        </div>
+        <p v-if="comment.quote" class="comment-quote">“{{ comment.quote }}”</p>
+        <p class="comment-body">{{ comment.body }}</p>
+        <div class="comment-actions">
+          <button type="button" :disabled="comment.orphaned" @click="editor?.focusComment(comment.id)">Jump</button>
+          <button type="button" @click="editor?.resolveComment(comment.id, !comment.resolved)">
+            {{ comment.resolved ? "Reopen" : "Resolve" }}
+          </button>
+          <button type="button" @click="editor?.removeComment(comment.id)">Delete</button>
+        </div>
+      </article>
+    </aside>
 
     <div v-if="notice" class="surface-notice" role="status">{{ notice }}</div>
   </div>
@@ -1996,5 +2088,93 @@ button:disabled {
   letter-spacing: 0.03em;
   text-transform: uppercase;
   box-shadow: 0 6px 18px rgb(10 29 8 / 10%);
+}
+.comment-toggle {
+  position: relative;
+}
+.comment-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  display: grid;
+  place-items: center;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--color-forest-ink);
+  color: var(--color-linen);
+  font-family: var(--font-mono);
+  font-size: 8px;
+}
+.comments-panel {
+  position: absolute;
+  top: 112px;
+  right: 24px;
+  z-index: 6;
+  width: 300px;
+  max-height: calc(100% - 160px);
+  overflow-y: auto;
+  padding: 12px;
+  border: 1px solid var(--color-mist);
+  border-radius: 10px;
+  background: var(--color-surface-glow);
+  box-shadow: 0 10px 28px rgb(10 29 8 / 12%);
+}
+.comments-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  color: var(--color-sage-gray);
+}
+.comments-head button,
+.comment-actions button {
+  border: 0;
+  background: transparent;
+  color: var(--color-deep-teal);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  cursor: pointer;
+}
+.comments-empty {
+  margin: 12px 0;
+  color: var(--color-sage-gray);
+  font-size: 12px;
+}
+.comment-item {
+  padding: 10px 0;
+  border-top: 1px solid var(--color-mist);
+}
+.comment-meta {
+  display: flex;
+  gap: 8px;
+  color: var(--color-sage-gray);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  text-transform: uppercase;
+}
+.comment-quote {
+  margin: 6px 0 2px;
+  color: var(--color-amber-pin);
+  font-size: 12px;
+}
+.comment-body {
+  margin: 4px 0 8px;
+  color: var(--color-forest-ink);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.comment-actions {
+  display: flex;
+  gap: 12px;
+}
+.comment-actions button:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 </style>
