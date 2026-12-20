@@ -71,6 +71,7 @@ export class CollabSession {
   private ephemeralRoom: Awaited<ReturnType<LoroWebsocketClient["join"]>> | null = null;
   private localUnsubscribe: (() => void) | null = null;
   private readonly unsubscribes: (() => void)[] = [];
+  private readonly identity = localIdentity();
   private sequence = 1;
   private writes: Promise<void> = Promise.resolve();
   private presenceTarget: PresenceTarget | null = null;
@@ -85,9 +86,7 @@ export class CollabSession {
     configureDocument(this.doc);
     this.store = new EphemeralStore(PRESENCE_TTL);
     this.presenceHeartbeat = window.setInterval(() => {
-      if (!this.presencePublished) return;
-      this.writePresence();
-      this.emitPeers();
+      if (this.presencePublished) this.writePresence();
     }, PRESENCE_HEARTBEAT);
   }
 
@@ -191,7 +190,21 @@ export class CollabSession {
       if (!this.destroyed) this.options.onConnection("disconnected");
     }
 
-    const offStore = this.store.subscribe(() => this.emitPeers());
+    const offStore = this.store.subscribe((event) => {
+      if (event.by === "local") return;
+      const own = this.doc.peerIdStr;
+      let foreign = false;
+      for (const id of event.added) {
+        if (id !== own) foreign = true;
+      }
+      for (const id of event.updated) {
+        if (id !== own) foreign = true;
+      }
+      for (const id of event.removed) {
+        if (id !== own) foreign = true;
+      }
+      if (foreign) this.emitPeers();
+    });
     this.unsubscribes.push(offStore);
     this.emitPeers();
   }
@@ -206,7 +219,7 @@ export class CollabSession {
   private writePresence(): void {
     if (this.destroyed) return;
     this.store.set(this.doc.peerIdStr, {
-      user: localIdentity(),
+      user: this.identity,
       target: this.presenceTarget,
       updatedAt: Date.now(),
     } as unknown as Value);

@@ -210,6 +210,8 @@ type ActiveText =
 
 const PAPER_MAX_WIDTH = 860;
 const TITLE_TEXT_OWNER = "__title__";
+/** Selection bursts collapse to one awareness publish, below the sync ack. */
+const PRESENCE_PUBLISH_DELAY = 140;
 const EMPTY_DIRTY: ReadonlySet<string> = new Set();
 const TITLE_FONT_SIZE = 48;
 const TITLE_TOP = 64;
@@ -426,6 +428,8 @@ export class DocumentEditor implements TextInputHost {
   private localSelection: DocSelectionPresence | null = null;
   private localOrigin: LocalSelectionOrigin | null = null;
   private lastPresenceKey = "";
+  private presenceTimer: number | null = null;
+  private pendingPresence: DocumentPresence | null = null;
   private suppressPresence = false;
   private pendingFocusAfterComposition = false;
   private readonly compositionLayer = new Container();
@@ -515,6 +519,8 @@ export class DocumentEditor implements TextInputHost {
   destroy(): void {
     this.destroyed = true;
     if (this.blinkTimer) window.clearInterval(this.blinkTimer);
+    if (this.presenceTimer !== null) window.clearTimeout(this.presenceTimer);
+    this.presenceTimer = null;
     if (this.autoScrollFrame !== null) cancelAnimationFrame(this.autoScrollFrame);
     this.unsubscribe?.();
     this.unsubscribeResize?.();
@@ -3591,7 +3597,12 @@ export class DocumentEditor implements TextInputHost {
     if (key === this.lastPresenceKey) return;
     this.lastPresenceKey = key;
     this.localSelection = selection;
-    this.onPresence({ blockId, selection });
+    this.pendingPresence = { blockId, selection };
+    if (this.presenceTimer !== null) window.clearTimeout(this.presenceTimer);
+    this.presenceTimer = window.setTimeout(() => {
+      this.presenceTimer = null;
+      if (this.pendingPresence) this.onPresence(this.pendingPresence);
+    }, PRESENCE_PUBLISH_DELAY);
   }
 
   private restoreSelection(
@@ -3749,17 +3760,21 @@ export class DocumentEditor implements TextInputHost {
       this.suppressPresence = remote;
       this.refresh(cacheSafe ? structuralDirty : undefined);
       this.suppressPresence = false;
-      if (remote && active) {
-        const restored = this.restoreSelection(active.kind);
-        if (restored) {
-          this.active =
-            active.kind === "title"
-              ? { kind: "title", anchor: restored.anchor, focus: restored.focus }
-              : { kind: "flow", blockId: restored.blockId, anchor: restored.anchor, focus: restored.focus };
-          this.render();
-          this.emitState();
-          this.focusAfterRemote();
+      if (remote) {
+        if (active) {
+          const restored = this.restoreSelection(active.kind);
+          if (restored) {
+            this.active =
+              active.kind === "title"
+                ? { kind: "title", anchor: restored.anchor, focus: restored.focus }
+                : { kind: "flow", blockId: restored.blockId, anchor: restored.anchor, focus: restored.focus };
+            this.render();
+            this.focusAfterRemote();
+          }
         }
+        // `refresh` emitted while presence was suppressed; publish the
+        // clamped/restored selection once the projection is stable.
+        this.emitState();
       }
       return;
     }
