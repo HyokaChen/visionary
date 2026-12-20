@@ -45,7 +45,8 @@ import {
 } from "@lucide/vue";
 import { springSnappy } from "@/motion";
 import type { LoroDoc } from "loro-crdt";
-import type { CollabSession } from "@/collab/session";
+import type { CollabSession, PeerPresence } from "@/collab/session";
+import type { DocumentPresence } from "@/collab/docPresence";
 import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
   DocumentEditor,
@@ -75,6 +76,7 @@ const props = defineProps<{
   doc: LoroDoc;
   documentId: string;
   session: CollabSession;
+  peers: PeerPresence[];
 }>();
 const emit = defineEmits<{ "document-state": [DocumentUiState] }>();
 
@@ -150,16 +152,24 @@ onMounted(async () => {
       Object.assign(state, next);
       emit("document-state", { ...next });
     },
-    (blockId) => {
+    (presence: DocumentPresence) => {
       props.session.updatePresence(
-        blockId ? { kind: "flow", blockId } : { kind: "title" },
+        presence.blockId
+          ? { kind: "flow", blockId: presence.blockId, doc: presence.selection }
+          : { kind: "title", doc: presence.selection },
       );
     },
     () => openLinkDialog(),
   );
+  editor.setPeers(props.peers);
   window.addEventListener("keydown", handleGlobalKeydown);
   window.addEventListener("pointerdown", handleGlobalPointerDown, true);
 });
+
+watch(
+  () => props.peers,
+  (peers) => editor?.setPeers(peers),
+);
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", handleGlobalKeydown);

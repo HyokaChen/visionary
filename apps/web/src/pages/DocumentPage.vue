@@ -378,6 +378,7 @@ function avatarLabel(name: string) {
         :document-id="id"
         :kind="metadata.kind"
         :session="session"
+        :peers="peers"
         @presenting-change="presenting = $event"
         @document-state="documentState = $event"
       />

@@ -3,7 +3,7 @@ import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vu
 import type { LoroDoc } from "loro-crdt";
 import type { DocumentKind } from "@visionary/core";
 import { rootMeta } from "@visionary/core";
-import type { CollabSession } from "@/collab/session";
+import type { CollabSession, PeerPresence } from "@/collab/session";
 import DocumentSurface from "./DocumentSurface.vue";
 import type { DocumentUiState } from "@/editor/DocumentEditor";
 
@@ -15,6 +15,7 @@ const props = defineProps<{
   documentId: string;
   kind: DocumentKind;
   session: CollabSession;
+  peers: PeerPresence[];
 }>();
 const emit = defineEmits<{
   "presenting-change": [boolean];
@@ -51,6 +52,7 @@ watch(
         :doc="doc"
         :document-id="documentId"
         :session="session"
+        :peers="peers"
         @document-state="emit('document-state', $event)"
       />
       <DatabaseSurface v-else-if="kind === 'database'" :doc="doc" :document-id="documentId" :session="session" />

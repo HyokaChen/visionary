@@ -36,7 +36,16 @@ import {
   setCommentResolved,
   type CommentRecord,
 } from "@visionary/core";
-import { localIdentity } from "@/collab/session";
+import { localIdentity, type PeerPresence } from "@/collab/session";
+import {
+  encodeDocPoint,
+  insertedAtCaret,
+  relocatedOffset,
+  resolveDocPoint,
+  type DocPresencePoint,
+  type DocSelectionPresence,
+  type DocumentPresence,
+} from "@/collab/docPresence.js";
 import {
   FlowLayoutIndex,
   TextInputController,
@@ -200,6 +209,7 @@ type ActiveText =
   | { kind: "flow"; blockId: string; anchor: number; focus: number };
 
 const PAPER_MAX_WIDTH = 860;
+const TITLE_TEXT_OWNER = "__title__";
 const EMPTY_DIRTY: ReadonlySet<string> = new Set();
 const TITLE_FONT_SIZE = 48;
 const TITLE_TOP = 64;
@@ -314,6 +324,17 @@ function paintFooterLine(graphics: Graphics, textX: number, textWidth: number): 
     .fill({ color: 0xe1e6df });
 }
 
+interface LocalOriginPoint {
+  blockId: string | null;
+  offset: number;
+  text: string;
+}
+
+interface LocalSelectionOrigin {
+  anchor: LocalOriginPoint;
+  focus: LocalOriginPoint;
+}
+
 interface BlockViewMeta {
   blockType: string;
   display: Container | undefined;
@@ -334,7 +355,7 @@ export class DocumentEditor implements TextInputHost {
   private readonly undoManager: UndoManager;
   private readonly measure = createCanvasMeasure();
   private readonly onState: (state: DocumentUiState) => void;
-  private readonly onPresence: (blockId: string | null) => void;
+  private readonly onPresence: (presence: DocumentPresence) => void;
   private readonly onLinkRequest: (() => void) | null;
   private snapshot: DocumentSnapshot | null = null;
   private blocks: FlatBlock[] = [];
@@ -395,6 +416,18 @@ export class DocumentEditor implements TextInputHost {
   private readonly content = new Container();
   private readonly hoverLayer = new Container();
   private readonly overlay = new Graphics();
+  private readonly peerLayer = new Container();
+  private readonly peerGraphics = new Graphics();
+  private readonly peerLabels = new Container();
+  private readonly peerLabelViews = new Map<string, Text>();
+  private readonly textContainerOwners = new Map<string, string>();
+  private readonly blockTexts = new Map<string, LoroText>();
+  private peers: PeerPresence[] = [];
+  private localSelection: DocSelectionPresence | null = null;
+  private localOrigin: LocalSelectionOrigin | null = null;
+  private lastPresenceKey = "";
+  private suppressPresence = false;
+  private pendingFocusAfterComposition = false;
   private readonly compositionLayer = new Container();
   private readonly blockViews = new Map<string, Container>();
   private readonly blockViewMeta = new WeakMap<Container, BlockViewMeta>();
@@ -437,7 +470,7 @@ export class DocumentEditor implements TextInputHost {
     doc: LoroDoc,
     documentId: string,
     onState: (state: DocumentUiState) => void,
-    onPresence: (blockId: string | null) => void,
+    onPresence: (presence: DocumentPresence) => void,
     onLinkRequest?: () => void,
   ) {
     this.stage = stage;
@@ -457,7 +490,10 @@ export class DocumentEditor implements TextInputHost {
     canvas.setAttribute("role", "application");
     canvas.setAttribute("aria-label", "Document canvas");
     stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.selectionHighlights, this.content, this.hoverLayer, this.overlay, this.compositionLayer, this.scrollbar);
+    this.peerLayer.addChild(this.peerGraphics, this.peerLabels);
+    this.peerLayer.eventMode = "none";
+    this.peerLabels.eventMode = "none";
+    this.root.addChild(this.background, this.selectionHighlights, this.content, this.hoverLayer, this.overlay, this.peerLayer, this.compositionLayer, this.scrollbar);
     this.bindPointer();
     this.bindBlockSelectionKeyboard();
     this.unsubscribeResize = this.stage.onResize(() => {
@@ -1975,6 +2011,24 @@ export class DocumentEditor implements TextInputHost {
     this.renderCompositionPreview();
     this.emitState();
     this.stage.render();
+    if (text === null && this.pendingFocusAfterComposition) {
+      this.pendingFocusAfterComposition = false;
+      window.setTimeout(() => {
+        if (!this.destroyed && this.editing) this.focusAfterRemote();
+      }, 0);
+    }
+  }
+
+  private focusAfterRemote(): void {
+    if (this.input.isComposing || this.composing) {
+      this.pendingFocusAfterComposition = true;
+      return;
+    }
+    if (this.docRange) {
+      if (this.editing) this.focusDocRangeInput();
+    } else if (this.editing) {
+      this.focusInput();
+    }
   }
 
   private renderCompositionPreview(): void {
@@ -3227,7 +3281,6 @@ export class DocumentEditor implements TextInputHost {
       return;
     }
     this.selectedId = block.block.id;
-    this.onPresence(block.block.id);
     if (!block.layout) {
       this.active = null;
       this.editing = false;
@@ -3440,6 +3493,148 @@ export class DocumentEditor implements TextInputHost {
     this.dropLabel.visible = true;
   }
 
+  private indexTextContainers(): void {
+    this.textContainerOwners.clear();
+    this.blockTexts.clear();
+    const title = this.doc.getText("title");
+    this.textContainerOwners.set(title.id, TITLE_TEXT_OWNER);
+    const visit = (nodes: LoroTreeNode[]): void => {
+      for (const node of nodes) {
+        try {
+          const id = String(node.data.get("id") ?? "");
+          const text = node.data.get("text") as LoroText | undefined;
+          if (id && text) {
+            this.textContainerOwners.set(text.id, id);
+            this.blockTexts.set(id, text);
+          }
+          visit(node.children() ?? []);
+        } catch {
+          // A node being removed by a concurrent edit is already gone.
+        }
+      }
+    };
+    try {
+      visit(this.doc.getTree("blocks").roots());
+    } catch {
+      // The tree can be absent while another document kind is loading.
+    }
+  }
+
+  private captureLocalSelection(): DocSelectionPresence | null {
+    const active = this.active;
+    if (!active) {
+      this.localOrigin = null;
+      return null;
+    }
+    const text = active.kind === "title" ? this.doc.getText("title") : this.blockTexts.get(active.blockId);
+    if (!text) {
+      this.localOrigin = null;
+      return null;
+    }
+    const anchor = encodeDocPoint(text, active.anchor);
+    const focus = encodeDocPoint(text, active.focus);
+    if (!anchor || !focus) {
+      this.localOrigin = null;
+      return null;
+    }
+    if (active.kind === "title") {
+      const title = this.snapshot?.manifest.title ?? "";
+      this.localOrigin = {
+        anchor: { blockId: null, offset: active.anchor, text: title },
+        focus: { blockId: null, offset: active.focus, text: title },
+      };
+    } else {
+      const block = this.findBlock(active.blockId);
+      const source = block && "text" in block.block ? textOf(block.block) : "";
+      this.localOrigin = {
+        anchor: { blockId: active.blockId, offset: active.anchor, text: source },
+        focus: { blockId: active.blockId, offset: active.focus, text: source },
+      };
+    }
+    return { anchor, focus };
+  }
+
+  private refineStoredPoint(
+    point: { owner: string; offset: number },
+    origin: LocalOriginPoint | undefined,
+  ): { owner: string; offset: number } {
+    if (!origin || point.owner === TITLE_TEXT_OWNER || origin.blockId !== point.owner) return point;
+    const block = this.findBlock(point.owner);
+    if (!block || !("text" in block.block)) return point;
+    const current = textOf(block.block);
+    if (current === origin.text) return point;
+    if (insertedAtCaret(origin.text, current, origin.offset)) {
+      return { owner: point.owner, offset: origin.offset };
+    }
+    if (origin.offset <= current.length) return point;
+    for (const candidate of this.blocks) {
+      if (candidate.order <= block.order || candidate.parentId !== block.parentId) continue;
+      if (!("text" in candidate.block)) continue;
+      const relocated = relocatedOffset(
+        origin.text,
+        current,
+        origin.offset,
+        textOf(candidate.block),
+      );
+      if (relocated !== null) return { owner: candidate.block.id, offset: relocated };
+    }
+    return point;
+  }
+
+  private publishPresence(): void {
+    if (this.suppressPresence) return;
+    const selection = this.captureLocalSelection();
+    const blockId = this.active?.kind === "flow" ? this.active.blockId : null;
+    const key = selection
+      ? `${blockId ?? ""}\u0000${selection.anchor.cursor}\u0000${selection.focus.cursor}`
+      : "";
+    if (key === this.lastPresenceKey) return;
+    this.lastPresenceKey = key;
+    this.localSelection = selection;
+    this.onPresence({ blockId, selection });
+  }
+
+  private restoreSelection(
+    kind: "title" | "flow",
+  ): { blockId: string; anchor: number; focus: number } | null {
+    const selection = this.localSelection;
+    if (!selection) return null;
+    const anchorPosition = resolveDocPoint(this.doc, selection.anchor);
+    const focusPosition = resolveDocPoint(this.doc, selection.focus);
+    if (!anchorPosition || !focusPosition) return null;
+    const anchorOwner = this.textContainerOwners.get(anchorPosition.containerId);
+    const focusOwner = this.textContainerOwners.get(focusPosition.containerId);
+    if (!anchorOwner || !focusOwner) return null;
+    const anchor = this.refineStoredPoint(
+      { owner: anchorOwner, offset: anchorPosition.offset },
+      this.localOrigin?.anchor,
+    );
+    const focus = this.refineStoredPoint(
+      { owner: focusOwner, offset: focusPosition.offset },
+      this.localOrigin?.focus,
+    );
+    if (anchor.owner !== focus.owner) return null;
+    const owner = anchor.owner;
+    if (kind === "title") {
+      if (owner !== TITLE_TEXT_OWNER) return null;
+      const length = this.snapshot?.manifest.title.length ?? 0;
+      return {
+        blockId: "",
+        anchor: Math.min(anchor.offset, length),
+        focus: Math.min(focus.offset, length),
+      };
+    }
+    if (owner === TITLE_TEXT_OWNER) return null;
+    const block = this.findBlock(owner);
+    if (!block || !("text" in block.block)) return null;
+    const length = textOf(block.block).length;
+    return {
+      blockId: owner,
+      anchor: Math.min(anchor.offset, length),
+      focus: Math.min(focus.offset, length),
+    };
+  }
+
   private markFlowDirty(node: LoroTreeNode, dirty: Set<string>): boolean {
     let current: LoroTreeNode | undefined = node;
     while (current) {
@@ -3463,6 +3658,7 @@ export class DocumentEditor implements TextInputHost {
       this.refresh();
       return;
     }
+    const remote = batch.by === "import";
     let structural = false;
     let cacheSafe = true;
     let titleDirty = false;
@@ -3549,7 +3745,22 @@ export class DocumentEditor implements TextInputHost {
     }
 
     if (structural) {
+      const active = this.active;
+      this.suppressPresence = remote;
       this.refresh(cacheSafe ? structuralDirty : undefined);
+      this.suppressPresence = false;
+      if (remote && active) {
+        const restored = this.restoreSelection(active.kind);
+        if (restored) {
+          this.active =
+            active.kind === "title"
+              ? { kind: "title", anchor: restored.anchor, focus: restored.focus }
+              : { kind: "flow", blockId: restored.blockId, anchor: restored.anchor, focus: restored.focus };
+          this.render();
+          this.emitState();
+          this.focusAfterRemote();
+        }
+      }
       return;
     }
 
@@ -3561,12 +3772,15 @@ export class DocumentEditor implements TextInputHost {
       this.totalCharacterCount += this.titleCharacterCount - titleCharacters;
       this.totalWordCount += this.titleWordCount - titleWords;
       if (this.active?.kind === "title") {
+        const restored = remote ? this.restoreSelection("title") : null;
         const length = this.snapshot.manifest.title.length;
-        this.active = {
-          kind: "title",
-          anchor: Math.min(this.active.anchor, length),
-          focus: Math.min(this.active.focus, length),
-        };
+        this.active = restored
+          ? { kind: "title", anchor: restored.anchor, focus: restored.focus }
+          : {
+              kind: "title",
+              anchor: Math.min(this.active.anchor, length),
+              focus: Math.min(this.active.focus, length),
+            };
       }
     }
     for (const id of dirty) {
@@ -3579,13 +3793,16 @@ export class DocumentEditor implements TextInputHost {
       this.totalCharacterCount += flat.characterCount - characters;
       this.totalWordCount += flat.wordCount - words;
       if (this.active?.kind === "flow" && this.active.blockId === id) {
+        const restored = remote ? this.restoreSelection("flow") : null;
         const length = textOf(flat.block).length;
-        this.active = {
-          kind: "flow",
-          blockId: id,
-          anchor: Math.min(this.active.anchor, length),
-          focus: Math.min(this.active.focus, length),
-        };
+        this.active = restored
+          ? { kind: "flow", blockId: restored.blockId, anchor: restored.anchor, focus: restored.focus }
+          : {
+              kind: "flow",
+              blockId: id,
+              anchor: Math.min(this.active.anchor, length),
+              focus: Math.min(this.active.focus, length),
+            };
       }
     }
     if (commentsDirty) this.refreshComments();
@@ -3594,11 +3811,7 @@ export class DocumentEditor implements TextInputHost {
       this.render(dirty);
       this.updateSlashMenu();
       this.emitState();
-      if (this.docRange) {
-        if (this.editing) this.focusDocRangeInput();
-      } else if (this.editing) {
-        this.focusInput();
-      }
+      this.focusAfterRemote();
     }
   }
 
@@ -3628,6 +3841,7 @@ export class DocumentEditor implements TextInputHost {
       if (previous) flat.layout = previous;
     }
     this.blockById = new Map(this.blocks.map((item) => [item.block.id, item]));
+    this.indexTextContainers();
     this.selectedIds = this.selectedIds.filter((id) => existing.has(id));
     if (this.blockSelectionAnchor && !existing.has(this.blockSelectionAnchor)) {
       this.blockSelectionAnchor = this.selectedIds[0] ?? null;
@@ -3672,11 +3886,7 @@ export class DocumentEditor implements TextInputHost {
     }
     this.render(this.layoutDirty);
     this.emitState();
-    if (this.docRange) {
-      if (this.editing) this.focusDocRangeInput();
-    } else if (this.editing) {
-      this.focusInput();
-    }
+    this.focusAfterRemote();
   }
 
   private flatten(blocks: FlowBlock[]): FlatBlock[] {
@@ -4281,9 +4491,144 @@ export class DocumentEditor implements TextInputHost {
       .fill({ color: 0xa5ac9f });
   }
 
+  private peerPoint(point: DocPresencePoint): { owner: string; offset: number } | null {
+    const resolved = resolveDocPoint(this.doc, point);
+    if (!resolved) return null;
+    const owner = this.textContainerOwners.get(resolved.containerId);
+    if (!owner) return null;
+    return { owner, offset: resolved.offset };
+  }
+
+  private peerAnchor(owner: string): { layout: RichTextLayout; x: number; y: number; length: number; order: number } | null {
+    if (owner === TITLE_TEXT_OWNER) {
+      if (!this.titleLayout) return null;
+      return {
+        layout: this.titleLayout,
+        x: this.paperX + this.padding,
+        y: TITLE_TOP - this.scrollY,
+        length: this.snapshot?.manifest.title.length ?? 0,
+        order: -1,
+      };
+    }
+    const block = this.findBlock(owner);
+    const placedY = this.index.getY(owner);
+    if (!block?.layout || placedY === undefined) return null;
+    return {
+      layout: block.layout,
+      x: block.textX,
+      y: this.contentTop + placedY - this.scrollY + block.textY,
+      length: textOf(block.block).length,
+      order: block.order,
+    };
+  }
+
+  private drawPeerRange(owner: string, start: number, end: number, color: number): void {
+    const anchor = this.peerAnchor(owner);
+    if (!anchor || start === end) return;
+    for (const rect of anchor.layout.selectionRects(start, end)) {
+      this.peerGraphics
+        .rect(anchor.x + rect.x, anchor.y + rect.y, rect.width, rect.height)
+        .fill({ color, alpha: 0.18 });
+    }
+  }
+
+  private drawPeerSelection(
+    from: { owner: string; offset: number },
+    to: { owner: string; offset: number },
+    color: number,
+  ): void {
+    if (from.owner === to.owner) {
+      this.drawPeerRange(from.owner, Math.min(from.offset, to.offset), Math.max(from.offset, to.offset), color);
+      return;
+    }
+    let start = from;
+    let end = to;
+    const startAnchor = this.peerAnchor(start.owner);
+    const endAnchor = this.peerAnchor(end.owner);
+    if (!startAnchor || !endAnchor) return;
+    if (startAnchor.order > endAnchor.order) {
+      [start, end] = [end, start];
+    }
+    const fromAnchor = this.peerAnchor(start.owner);
+    const toAnchor = this.peerAnchor(end.owner);
+    if (!fromAnchor || !toAnchor) return;
+    this.drawPeerRange(start.owner, start.offset, fromAnchor.length, color);
+    for (const block of this.blocks) {
+      if (block.order > fromAnchor.order && block.order < toAnchor.order) {
+        this.drawPeerRange(block.block.id, 0, textOf(block.block).length, color);
+      }
+    }
+    this.drawPeerRange(end.owner, 0, end.offset, color);
+  }
+
+  private renderPeerCursors(): void {
+    this.peerGraphics.clear();
+    for (const label of this.peerLabelViews.values()) label.visible = false;
+    if (!this.snapshot) return;
+    const localOwner = this.active?.kind === "title"
+      ? TITLE_TEXT_OWNER
+      : this.active?.kind === "flow"
+        ? this.active.blockId
+        : null;
+    const visible = new Set<string>();
+    for (const peer of this.peers) {
+      const selection = peer.target?.doc;
+      if (!selection) continue;
+      const anchor = this.peerPoint(selection.anchor);
+      const focus = this.peerPoint(selection.focus);
+      if (!anchor || !focus) continue;
+      const color = Number.parseInt(peer.color.slice(1), 16);
+      this.drawPeerSelection(anchor, focus, color);
+      // The local caret wins when both clients sit on the exact same offset;
+      // otherwise the peer label paints over the caret being typed into.
+      if (localOwner === focus.owner && this.active?.focus === focus.offset) continue;
+
+      const focusAnchor = this.peerAnchor(focus.owner);
+      if (!focusAnchor) continue;
+      const caret = focusAnchor.layout.caretRect(focus.offset);
+      const x = focusAnchor.x + caret.x;
+      const y = focusAnchor.y + caret.y;
+      this.peerGraphics.rect(x, y, 2, caret.height).fill({ color });
+      let label = this.peerLabelViews.get(peer.peerId);
+      if (!label) {
+        label = createText({
+          text: "",
+          style: {
+            fontFamily: "Inter",
+            fontSize: 9.5,
+            fontWeight: 600,
+            fill: 0xffffff,
+          },
+        });
+        this.peerLabels.addChild(label);
+        this.peerLabelViews.set(peer.peerId, label);
+      }
+      label.text = peer.name || "Guest";
+      label.visible = true;
+      label.x = x + 4;
+      label.y = y - 15;
+      const labelY = Math.max(2, label.y - 2);
+      this.peerGraphics
+        .roundRect(x + 2, labelY, label.width + 8, 14, 4)
+        .fill({ color, alpha: 0.92 });
+      label.y = labelY + 1;
+      visible.add(peer.peerId);
+    }
+    for (const [id, label] of this.peerLabelViews) {
+      if (!visible.has(id)) label.visible = false;
+    }
+  }
+
+  setPeers(peers: PeerPresence[]): void {
+    this.peers = peers;
+    this.renderOverlay();
+    this.stage.render();
+  }
+
   private renderOverlay(): void {
     this.overlay.clear();
     if (!this.snapshot) return;
+    this.renderPeerCursors();
     for (const comment of this.comments) {
       if (comment.resolved) continue;
       const range = this.commentRanges.get(comment.id);
@@ -4986,6 +5331,7 @@ export class DocumentEditor implements TextInputHost {
       selectionDirection,
       scrollPercent,
     };
+    this.publishPresence();
     const key = JSON.stringify(state);
     if (key === this.lastStateKey) return;
     this.lastStateKey = key;

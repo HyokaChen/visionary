@@ -8,6 +8,8 @@ import {
   saveLocalCheckpoint,
 } from "./localStore.js";
 
+import type { DocSelectionPresence } from "./docPresence.js";
+
 export type ConnectionState = "connecting" | "connected" | "disconnected";
 
 export interface PresenceTarget {
@@ -18,6 +20,7 @@ export interface PresenceTarget {
   viewId?: string;
   rowId?: string;
   fieldId?: string;
+  doc?: DocSelectionPresence | null;
 }
 
 export interface PeerPresence {
@@ -43,6 +46,8 @@ export interface CollabSessionOptions {
 const NAME_KEY = "visionary.user.name";
 const COLOR_KEY = "visionary.user.color";
 const CHECKPOINT_INTERVAL = 100;
+const PRESENCE_TTL = 60_000;
+const PRESENCE_HEARTBEAT = 15_000;
 
 export function localIdentity(): { name: string; color: string } {
   const storedName = localStorage.getItem(NAME_KEY);
@@ -68,6 +73,9 @@ export class CollabSession {
   private readonly unsubscribes: (() => void)[] = [];
   private sequence = 1;
   private writes: Promise<void> = Promise.resolve();
+  private presenceTarget: PresenceTarget | null = null;
+  private presencePublished = false;
+  private presenceHeartbeat: number | null = null;
   private destroyed = false;
 
   constructor(options: CollabSessionOptions, doc?: LoroDoc) {
@@ -75,7 +83,12 @@ export class CollabSession {
     this.documentId = options.documentId;
     this.doc = doc ?? new LoroDoc();
     configureDocument(this.doc);
-    this.store = new EphemeralStore(30_000);
+    this.store = new EphemeralStore(PRESENCE_TTL);
+    this.presenceHeartbeat = window.setInterval(() => {
+      if (!this.presencePublished) return;
+      this.writePresence();
+      this.emitPeers();
+    }, PRESENCE_HEARTBEAT);
   }
 
   static async open(options: CollabSessionOptions): Promise<CollabSession> {
@@ -170,7 +183,7 @@ export class CollabSession {
         this.ephemeralRoom.waitForReachingServerVersion().catch(() => undefined),
       ]);
       if (this.destroyed) return;
-      this.setPresence(null);
+      this.setPresence(this.presenceTarget);
       this.options.onConnection("connected");
       await this.checkpoint(this.sequence - 1);
     } catch (error) {
@@ -185,10 +198,16 @@ export class CollabSession {
 
   setPresence(target: PresenceTarget | null): void {
     if (this.destroyed) return;
-    const user = localIdentity();
+    this.presenceTarget = target;
+    this.presencePublished = true;
+    this.writePresence();
+  }
+
+  private writePresence(): void {
+    if (this.destroyed) return;
     this.store.set(this.doc.peerIdStr, {
-      user,
-      target,
+      user: localIdentity(),
+      target: this.presenceTarget,
       updatedAt: Date.now(),
     } as unknown as Value);
   }
@@ -202,6 +221,7 @@ export class CollabSession {
     const peers: PeerPresence[] = [];
     for (const [peerId, record] of Object.entries(records)) {
       if (!record || peerId === this.doc.peerIdStr) continue;
+      if (Date.now() - (record.updatedAt ?? 0) >= PRESENCE_TTL) continue;
       const color = /^#[0-9A-Fa-f]{6}$/.test(record.user?.color ?? "")
         ? record.user.color
         : "#64748B";
@@ -224,6 +244,8 @@ export class CollabSession {
     if (this.destroyed) return;
     this.destroyed = true;
     this.localUnsubscribe?.();
+    if (this.presenceHeartbeat !== null) window.clearInterval(this.presenceHeartbeat);
+    this.presenceHeartbeat = null;
     for (const unsubscribe of this.unsubscribes) unsubscribe();
     void this.ephemeralRoom?.destroy().catch(() => undefined);
     void this.documentRoom?.destroy().catch(() => undefined);

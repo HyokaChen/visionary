@@ -36,5 +36,6 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     exclude: ["e2e/**", "node_modules/**", "dist/**"],
+    alias: [{ find: /^loro-crdt$/, replacement: "loro-crdt/nodejs" }],
   },
 });
