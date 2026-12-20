@@ -3601,7 +3601,7 @@ export class DocumentEditor implements TextInputHost {
     if (this.presenceTimer !== null) window.clearTimeout(this.presenceTimer);
     this.presenceTimer = window.setTimeout(() => {
       this.presenceTimer = null;
-      if (this.pendingPresence) this.onPresence(this.pendingPresence);
+      if (!this.destroyed && this.pendingPresence) this.onPresence(this.pendingPresence);
     }, PRESENCE_PUBLISH_DELAY);
   }
 
@@ -4635,6 +4635,7 @@ export class DocumentEditor implements TextInputHost {
   }
 
   setPeers(peers: PeerPresence[]): void {
+    if (this.destroyed) return;
     this.peers = peers;
     this.renderOverlay();
     this.stage.render();
