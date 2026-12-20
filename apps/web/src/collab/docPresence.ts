@@ -70,12 +70,9 @@ export function relocatedOffset(
   offset: number,
   nextText: string,
 ): number | null {
-  if (offset <= current.length || current.length === 0 || !origin.startsWith(current)) {
-    return null;
-  }
-  const index = nextText.indexOf(origin.slice(current.length));
-  if (index < 0) return null;
-  return index + offset - current.length;
+  if (offset <= current.length || !origin.startsWith(current)) return null;
+  const suffix = origin.slice(current.length);
+  return nextText.startsWith(suffix) ? offset - current.length : null;
 }
 
 export function resolveDocPoint(

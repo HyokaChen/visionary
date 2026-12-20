@@ -28,13 +28,11 @@ export interface PeerPresence {
   name: string;
   color: string;
   target: PresenceTarget | null;
-  updatedAt: number;
 }
 
 interface PresenceRecord {
   user: { name: string; color: string };
   target: PresenceTarget | null;
-  updatedAt: number;
 }
 
 export interface CollabSessionOptions {
@@ -221,7 +219,6 @@ export class CollabSession {
     this.store.set(this.doc.peerIdStr, {
       user: this.identity,
       target: this.presenceTarget,
-      updatedAt: Date.now(),
     } as unknown as Value);
   }
 
@@ -234,16 +231,15 @@ export class CollabSession {
     const peers: PeerPresence[] = [];
     for (const [peerId, record] of Object.entries(records)) {
       if (!record || peerId === this.doc.peerIdStr) continue;
-      if (Date.now() - (record.updatedAt ?? 0) >= PRESENCE_TTL) continue;
       const color = /^#[0-9A-Fa-f]{6}$/.test(record.user?.color ?? "")
         ? record.user.color
         : "#64748B";
+      const name = typeof record.user?.name === "string" ? record.user.name.trim() : "";
       peers.push({
         peerId,
-        name: record.user?.name?.trim() || "Anonymous",
+        name: name || "Anonymous",
         color,
         target: record.target ?? null,
-        updatedAt: record.updatedAt ?? 0,
       });
     }
     this.options.onPeers(peers);

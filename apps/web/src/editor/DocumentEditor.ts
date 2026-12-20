@@ -430,6 +430,7 @@ export class DocumentEditor implements TextInputHost {
   private lastPresenceKey = "";
   private presenceTimer: number | null = null;
   private pendingPresence: DocumentPresence | null = null;
+  private sentPresenceKey = "";
   private suppressPresence = false;
   private pendingFocusAfterComposition = false;
   private readonly compositionLayer = new Container();
@@ -1628,6 +1629,7 @@ export class DocumentEditor implements TextInputHost {
         this.selectedId = result.selection.focus.blockId;
         this.render();
         this.refocus();
+        this.emitState();
       }
     } catch (error) {
       if (!(error instanceof BlockCommandError)) throw error;
@@ -2106,6 +2108,7 @@ export class DocumentEditor implements TextInputHost {
         });
         this.render();
         this.refocus();
+        this.emitState();
         return;
       }
     }
@@ -2134,6 +2137,7 @@ export class DocumentEditor implements TextInputHost {
       }
       this.render();
       this.refocus();
+      this.emitState();
     } catch (error) {
       if (!(error instanceof BlockCommandError)) throw error;
     }
@@ -2156,6 +2160,7 @@ export class DocumentEditor implements TextInputHost {
       this.active = { kind: "title", anchor, focus };
       this.render();
       this.refocus();
+      this.emitState();
       return;
     }
     const block = this.findBlock(active.blockId);
@@ -2184,6 +2189,7 @@ export class DocumentEditor implements TextInputHost {
     this.active = { kind: "flow", blockId: active.blockId, anchor, focus };
     this.render();
     this.refocus();
+    this.emitState();
   }
 
   private moveToAdjacentBlock(block: FlatBlock, direction: -1 | 1, extend: boolean, toStart: boolean): void {
@@ -2218,6 +2224,7 @@ export class DocumentEditor implements TextInputHost {
     }
     this.render();
     this.refocus();
+    this.emitState();
   }
 
   changeBlockSelectionIndent(outdent: boolean): void {
@@ -3563,8 +3570,9 @@ export class DocumentEditor implements TextInputHost {
   private refineStoredPoint(
     point: { owner: string; offset: number },
     origin: LocalOriginPoint | undefined,
+    relocate: boolean,
   ): { owner: string; offset: number } {
-    if (!origin || point.owner === TITLE_TEXT_OWNER || origin.blockId !== point.owner) return point;
+    if (!origin || origin.blockId !== point.owner) return point;
     const block = this.findBlock(point.owner);
     if (!block || !("text" in block.block)) return point;
     const current = textOf(block.block);
@@ -3572,41 +3580,67 @@ export class DocumentEditor implements TextInputHost {
     if (insertedAtCaret(origin.text, current, origin.offset)) {
       return { owner: point.owner, offset: origin.offset };
     }
-    if (origin.offset <= current.length) return point;
+    if (!relocate || origin.offset <= current.length) return point;
+    const next = this.nextSiblingBlock(block);
+    if (!next || !("text" in next.block)) return point;
+    const relocated = relocatedOffset(origin.text, current, origin.offset, textOf(next.block));
+    return relocated === null
+      ? point
+      : { owner: next.block.id, offset: relocated };
+  }
+
+  private nextSiblingBlock(block: FlatBlock): FlatBlock | null {
     for (const candidate of this.blocks) {
-      if (candidate.order <= block.order || candidate.parentId !== block.parentId) continue;
-      if (!("text" in candidate.block)) continue;
-      const relocated = relocatedOffset(
-        origin.text,
-        current,
-        origin.offset,
-        textOf(candidate.block),
-      );
-      if (relocated !== null) return { owner: candidate.block.id, offset: relocated };
+      if (candidate.parentId === block.parentId && candidate.order > block.order) {
+        return candidate;
+      }
     }
-    return point;
+    return null;
+  }
+
+  private presenceKey(presence: DocumentPresence): string {
+    const selection = presence.selection;
+    return selection
+      ? `${presence.blockId ?? ""}\u0000${selection.anchor.cursor}\u0000${selection.focus.cursor}`
+      : (presence.blockId ?? "");
+  }
+
+  private flushPresence(): void {
+    const pending = this.pendingPresence;
+    if (this.destroyed || !pending) return;
+    const key = this.presenceKey(pending);
+    if (key === this.sentPresenceKey) return;
+    this.sentPresenceKey = key;
+    this.onPresence(pending);
   }
 
   private publishPresence(): void {
     if (this.suppressPresence) return;
     const selection = this.captureLocalSelection();
-    const blockId = this.active?.kind === "flow" ? this.active.blockId : null;
-    const key = selection
-      ? `${blockId ?? ""}\u0000${selection.anchor.cursor}\u0000${selection.focus.cursor}`
-      : "";
+    const blockId = this.active
+      ? this.active.kind === "flow"
+        ? this.active.blockId
+        : null
+      : this.docRange?.anchorBlockId ?? this.selectedId;
+    const pending: DocumentPresence = { blockId, selection };
+    const key = this.presenceKey(pending);
     if (key === this.lastPresenceKey) return;
     this.lastPresenceKey = key;
     this.localSelection = selection;
-    this.pendingPresence = { blockId, selection };
-    if (this.presenceTimer !== null) window.clearTimeout(this.presenceTimer);
+    this.pendingPresence = pending;
+    if (this.presenceTimer !== null) return;
+    this.flushPresence();
+    // Leading + trailing throttle: the first change is visible immediately,
+    // a sustained burst still publishes once per window.
     this.presenceTimer = window.setTimeout(() => {
       this.presenceTimer = null;
-      if (!this.destroyed && this.pendingPresence) this.onPresence(this.pendingPresence);
+      this.flushPresence();
     }, PRESENCE_PUBLISH_DELAY);
   }
 
   private restoreSelection(
     kind: "title" | "flow",
+    relocate = false,
   ): { blockId: string; anchor: number; focus: number } | null {
     const selection = this.localSelection;
     if (!selection) return null;
@@ -3619,10 +3653,12 @@ export class DocumentEditor implements TextInputHost {
     const anchor = this.refineStoredPoint(
       { owner: anchorOwner, offset: anchorPosition.offset },
       this.localOrigin?.anchor,
+      relocate,
     );
     const focus = this.refineStoredPoint(
       { owner: focusOwner, offset: focusPosition.offset },
       this.localOrigin?.focus,
+      relocate,
     );
     if (anchor.owner !== focus.owner) return null;
     const owner = anchor.owner;
@@ -3671,6 +3707,7 @@ export class DocumentEditor implements TextInputHost {
     }
     const remote = batch.by === "import";
     let structural = false;
+    let treeCreated = false;
     let cacheSafe = true;
     let titleDirty = false;
     let commentsDirty = false;
@@ -3692,6 +3729,7 @@ export class DocumentEditor implements TextInputHost {
       if (event.diff.type === "tree") {
         structural = true;
         for (const item of event.diff.diff) {
+          if (item.action === "create") treeCreated = true;
           try {
             const target = tree.getNodeByID(item.target);
             if (target && !this.markFlowDirty(target, structuralDirty)) cacheSafe = false;
@@ -3758,11 +3796,14 @@ export class DocumentEditor implements TextInputHost {
     if (structural) {
       const active = this.active;
       this.suppressPresence = remote;
-      this.refresh(cacheSafe ? structuralDirty : undefined);
-      this.suppressPresence = false;
+      try {
+        this.refresh(cacheSafe ? structuralDirty : undefined);
+      } finally {
+        this.suppressPresence = false;
+      }
       if (remote) {
         if (active) {
-          const restored = this.restoreSelection(active.kind);
+          const restored = this.restoreSelection(active.kind, treeCreated);
           if (restored) {
             this.active =
               active.kind === "title"
@@ -4514,15 +4555,13 @@ export class DocumentEditor implements TextInputHost {
     return { owner, offset: resolved.offset };
   }
 
-  private peerAnchor(owner: string): { layout: RichTextLayout; x: number; y: number; length: number; order: number } | null {
+  private peerAnchor(owner: string): { layout: RichTextLayout; x: number; y: number } | null {
     if (owner === TITLE_TEXT_OWNER) {
       if (!this.titleLayout) return null;
       return {
         layout: this.titleLayout,
         x: this.paperX + this.padding,
         y: TITLE_TOP - this.scrollY,
-        length: this.snapshot?.manifest.title.length ?? 0,
-        order: -1,
       };
     }
     const block = this.findBlock(owner);
@@ -4532,8 +4571,6 @@ export class DocumentEditor implements TextInputHost {
       layout: block.layout,
       x: block.textX,
       y: this.contentTop + placedY - this.scrollY + block.textY,
-      length: textOf(block.block).length,
-      order: block.order,
     };
   }
 
@@ -4552,28 +4589,8 @@ export class DocumentEditor implements TextInputHost {
     to: { owner: string; offset: number },
     color: number,
   ): void {
-    if (from.owner === to.owner) {
-      this.drawPeerRange(from.owner, Math.min(from.offset, to.offset), Math.max(from.offset, to.offset), color);
-      return;
-    }
-    let start = from;
-    let end = to;
-    const startAnchor = this.peerAnchor(start.owner);
-    const endAnchor = this.peerAnchor(end.owner);
-    if (!startAnchor || !endAnchor) return;
-    if (startAnchor.order > endAnchor.order) {
-      [start, end] = [end, start];
-    }
-    const fromAnchor = this.peerAnchor(start.owner);
-    const toAnchor = this.peerAnchor(end.owner);
-    if (!fromAnchor || !toAnchor) return;
-    this.drawPeerRange(start.owner, start.offset, fromAnchor.length, color);
-    for (const block of this.blocks) {
-      if (block.order > fromAnchor.order && block.order < toAnchor.order) {
-        this.drawPeerRange(block.block.id, 0, textOf(block.block).length, color);
-      }
-    }
-    this.drawPeerRange(end.owner, 0, end.offset, color);
+    if (from.owner !== to.owner) return;
+    this.drawPeerRange(from.owner, Math.min(from.offset, to.offset), Math.max(from.offset, to.offset), color);
   }
 
   private renderPeerCursors(): void {
@@ -4636,6 +4653,13 @@ export class DocumentEditor implements TextInputHost {
 
   setPeers(peers: PeerPresence[]): void {
     if (this.destroyed) return;
+    const live = new Set(peers.map((peer) => peer.peerId));
+    for (const [id, label] of this.peerLabelViews) {
+      if (live.has(id)) continue;
+      this.peerLabels.removeChild(label);
+      label.destroy();
+      this.peerLabelViews.delete(id);
+    }
     this.peers = peers;
     this.renderOverlay();
     this.stage.render();
