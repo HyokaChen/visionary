@@ -1774,7 +1774,16 @@ button:disabled {
 .rich-toolbar {
   top: 16px;
   left: 50%;
-  max-width: calc(100% - 32px);
+  width: max-content;
+  max-width: calc(100% - 24px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.rich-toolbar::-webkit-scrollbar {
+  display: none;
+}
+.rich-toolbar > * {
+  flex: none;
 }
 .rich-toolbar .toolbar-group {
   display: inline-flex;

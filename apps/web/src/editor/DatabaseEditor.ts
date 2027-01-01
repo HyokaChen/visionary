@@ -2413,9 +2413,16 @@ export class DatabaseEditor implements TextInputHost {
       .fill({ color: 0xfdfefb })
       .stroke({ color: 0xe1e6df, width: 1 });
 
-    const titleLabel = this.rootTitle();
-    const subtitleLabel = `${selected.props.rows.length} ROWS / ${selected.props.fields.length} FIELDS / ${view.name.toUpperCase()}`;
-    const titleKey = `${titleLabel}\u0000${this.layout.panelX}\u0000${subtitleLabel}`;
+    const compact = this.layout.panelWidth < 620;
+    const titleLabel = this.truncate(
+      this.rootTitle(),
+      `${CELL_FONT}|400|30`,
+      this.layout.panelWidth - 40,
+    );
+    const subtitleLabel = compact
+      ? ""
+      : `${selected.props.rows.length} ROWS / ${selected.props.fields.length} FIELDS / ${view.name.toUpperCase()}`;
+    const titleKey = `${titleLabel}\u0000${this.layout.panelX}\u0000${this.layout.panelWidth}\u0000${subtitleLabel}`;
     if (!this.panelTitle || this.panelTitleKey !== titleKey) {
       if (this.panelTitle) {
         this.content.removeChild(this.panelTitle);
@@ -2435,13 +2442,15 @@ export class DatabaseEditor implements TextInputHost {
       title.x = this.layout.panelX + 20;
       title.y = this.layout.panelY + 12;
       wrapper.addChild(title);
-      const subtitle = createText({
-        text: subtitleLabel,
-        style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.8 },
-      });
-      subtitle.x = title.x + title.width + 16;
-      subtitle.y = this.layout.panelY + 30;
-      wrapper.addChild(subtitle);
+      if (subtitleLabel) {
+        const subtitle = createText({
+          text: subtitleLabel,
+          style: { fontFamily: MONO_FONT, fontSize: 9, fill: 0x6b7860, letterSpacing: 0.8 },
+        });
+        subtitle.x = title.x + title.width + 16;
+        subtitle.y = this.layout.panelY + 30;
+        wrapper.addChild(subtitle);
+      }
       this.panelTitle = wrapper;
       this.panelTitleKey = titleKey;
     }

@@ -22,6 +22,21 @@ describe("presentation viewport helpers", () => {
     expect(view.y + 720 * view.scale).toBeLessThanOrEqual(900 - 150);
   });
 
+  it("fits the complete slide on a compact viewport", () => {
+    const view = computeFitViewport({
+      width: 390,
+      height: 780,
+      railWidth: 172,
+      inspectorWidth: 292,
+      bottomHeight: 150,
+      compact: true,
+    });
+    expect(view.scale).toBeCloseTo(Math.min((390 - 32) / 1280, (780 - 92) / 720), 6);
+    expect(view.x).toBeCloseTo((390 - 1280 * view.scale) / 2, 6);
+    expect(view.y).toBe(68);
+    expect(view.x + 1280 * view.scale).toBeLessThanOrEqual(390);
+  });
+
   it("contain-fits the presentation stage without reserving editor chrome", () => {
     const view = computeFitViewport({
       width: 1600,

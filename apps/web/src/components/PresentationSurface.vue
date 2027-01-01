@@ -114,6 +114,7 @@ const state = shallowReactive<PresentationUiState>({
 });
 let stage: PixiStage | null = null;
 let editor: PresentationEditor | null = null;
+const compact = ref(false);
 const leftCollapsed = ref(false);
 const rightCollapsed = ref(false);
 const notesDockOpen = ref(true);
@@ -183,12 +184,28 @@ const contextMenuStyle = computed(() => {
 function syncChrome(): void {
   editor?.setChrome(
     leftCollapsed.value,
-    rightCollapsed.value ? 0 : CHROME_INSPECTOR,
-    notesDockOpen.value ? NOTES_CHROME : 0,
+    compact.value || rightCollapsed.value ? 0 : CHROME_INSPECTOR,
+    compact.value ? 0 : notesDockOpen.value ? NOTES_CHROME : 0,
+    compact.value,
   );
 }
 
-watch([leftCollapsed, rightCollapsed, notesDockOpen], syncChrome);
+function applyCompact(next: boolean, force = false): void {
+  if (!force && compact.value === next) return;
+  compact.value = next;
+  if (next) {
+    leftCollapsed.value = true;
+    rightCollapsed.value = true;
+    notesDockOpen.value = false;
+  } else if (force) {
+    leftCollapsed.value = false;
+    rightCollapsed.value = false;
+    notesDockOpen.value = true;
+  }
+  syncChrome();
+}
+
+watch([leftCollapsed, rightCollapsed, notesDockOpen, compact], syncChrome);
 
 watch(
   () => state.presenting,
@@ -497,8 +514,15 @@ function setNotesDock(open: boolean): void {
   notesDockOpen.value = open;
 }
 
+let compactQuery: MediaQueryList | null = null;
+let compactListener: ((event: MediaQueryListEvent) => void) | null = null;
+
 onMounted(async () => {
   if (!host.value) return;
+  compactQuery = window.matchMedia("(max-width: 900px)");
+  compactListener = (event) => applyCompact(event.matches, !event.matches);
+  compactQuery.addEventListener("change", compactListener);
+  applyCompact(compactQuery.matches, true);
   await loadRenderFonts();
   stage = await createPixiStage(host.value);
   editor = new PresentationEditor(
@@ -523,6 +547,11 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (compactQuery && compactListener) {
+    compactQuery.removeEventListener("change", compactListener);
+  }
+  compactQuery = null;
+  compactListener = null;
   if (notesFocused.value) commitNotes();
   if (uploadNoticeTimer) window.clearTimeout(uploadNoticeTimer);
   if (controlsTimer) window.clearTimeout(controlsTimer);
@@ -780,7 +809,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
     </button>
 
     <button
-      v-if="!state.presenting && !leftCollapsed"
+      v-if="!state.presenting"
       type="button"
       class="rail-add"
       aria-label="Add slide"
@@ -2474,5 +2503,82 @@ button.present:hover {
   transform: translate(-50%, -50%);
   pointer-events: none;
   z-index: 6;
+}
+@media (max-width: 900px) {
+  .presentation-bar {
+    left: 14px;
+    right: 14px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .presentation-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .presentation-bar > * {
+    flex: none;
+  }
+  .presentation-bar .present {
+    margin-left: 0;
+  }
+  .presentation-surface.rail-collapsed .presentation-bar {
+    left: 14px;
+  }
+  .presentation-surface.inspector-collapsed .presentation-bar {
+    right: 14px;
+  }
+  .rail-toggle {
+    top: 60px;
+    left: 14px;
+  }
+  .presentation-surface.rail-collapsed .rail-toggle {
+    left: 14px;
+  }
+  .rail-add {
+    top: auto;
+    bottom: 72px;
+    left: 14px;
+  }
+  .inspector-panel {
+    top: 60px;
+    right: 12px;
+    bottom: 48px;
+    left: 12px;
+    width: auto;
+    z-index: 8;
+  }
+  .inspector-open {
+    top: 60px;
+    right: 12px;
+  }
+  .notes-shell {
+    left: 12px;
+    right: 12px;
+    bottom: 36px;
+    z-index: 6;
+  }
+  .notes-dock {
+    height: 96px;
+  }
+  .slide-status {
+    left: 16px;
+    bottom: 8px;
+    max-width: calc(100% - 170px);
+    overflow: hidden;
+    font-size: 8px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .presentation-surface.rail-collapsed .slide-status {
+    left: 16px;
+  }
+  .presentation-bar .present {
+    position: sticky;
+    right: 0;
+    z-index: 1;
+  }
+  .presenting-controls {
+    right: 12px;
+    bottom: 16px;
+  }
 }
 </style>

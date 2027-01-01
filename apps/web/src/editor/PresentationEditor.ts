@@ -272,6 +272,7 @@ export class PresentationEditor implements TextInputHost {
   private editView: ViewportRect | null = null;
   private railCollapsed = false;
   private inspectorWidth = 0;
+  private compact = false;
   private bottomHeight = 0;
   private activeTool: PresentationTool = { kind: "select" };
   private pendingInsert: PendingInsert | null = null;
@@ -999,17 +1000,24 @@ export class PresentationEditor implements TextInputHost {
     this.setFontSize(block.props.fontSize + delta);
   }
 
-  setChrome(railCollapsed: boolean, inspectorWidth: number, bottomHeight = 0): void {
+  setChrome(
+    railCollapsed: boolean,
+    inspectorWidth: number,
+    bottomHeight = 0,
+    compact = false,
+  ): void {
     if (
       this.railCollapsed === railCollapsed &&
       this.inspectorWidth === inspectorWidth &&
-      this.bottomHeight === bottomHeight
+      this.bottomHeight === bottomHeight &&
+      this.compact === compact
     ) {
       return;
     }
     this.railCollapsed = railCollapsed;
     this.inspectorWidth = inspectorWidth;
     this.bottomHeight = bottomHeight;
+    this.compact = compact;
     this.computeViewport(false);
     this.render();
     this.emitState();
@@ -1718,6 +1726,7 @@ export class PresentationEditor implements TextInputHost {
       inspectorWidth: this.inspectorWidth,
       bottomHeight: this.bottomHeight,
       presenting: this.presenting,
+      compact: this.compact,
     });
     const effective = this.presenting ? fit : (this.userView ?? fit);
     this.scale = effective.scale;

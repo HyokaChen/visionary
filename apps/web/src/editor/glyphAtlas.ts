@@ -2,6 +2,12 @@ import { CanvasSource, Texture } from "pixi.js";
 const ATLAS_SIZE = 1024;
 const PADDING = 3;
 
+/** Canvas glyphs are rasterized at device resolution, then sampled at logical size. */
+export function scaleFont(font: string, resolution: number): string {
+  if (resolution === 1) return font;
+  return font.replace(/(\d+(?:\.\d+)?)px/, (_, size: string) => `${Number(size) * resolution}px`);
+}
+
 export interface GlyphEntry {
   atlas: GlyphAtlas;
   offsetX: number;
@@ -78,7 +84,7 @@ export class GlyphAtlas {
     glyphCanvas.height = pixelHeight;
     const glyphContext = glyphCanvas.getContext("2d", { willReadFrequently: true })!;
     glyphContext.fillStyle = "#ffffff";
-    glyphContext.font = font;
+    glyphContext.font = scaleFont(font, resolution);
     glyphContext.textBaseline = "alphabetic";
     glyphContext.fillText(text, padding * resolution, (padding + ascent) * resolution);
 

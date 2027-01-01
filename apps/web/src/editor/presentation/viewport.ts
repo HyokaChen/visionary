@@ -17,6 +17,7 @@ export interface FitViewportInput {
   inspectorWidth: number;
   bottomHeight?: number;
   presenting?: boolean;
+  compact?: boolean;
   slideWidth?: number;
   slideHeight?: number;
 }
@@ -59,10 +60,17 @@ export function computeFitViewport(input: FitViewportInput): ViewportRect {
       y: (height - slideHeight * scale) / 2,
     };
   }
-  const railWidth = Math.max(0, input.railWidth);
-  const rightEdge = Math.max(railWidth + 1, width - Math.max(0, input.inspectorWidth));
-  const availableWidth = Math.max(160, rightEdge - railWidth - 116);
-  const availableHeight = Math.max(160, height - 140 - Math.max(0, input.bottomHeight ?? 0));
+  const compact = input.compact === true;
+  const railWidth = compact ? 0 : Math.max(0, input.railWidth);
+  const inspectorWidth = compact ? 0 : Math.max(0, input.inspectorWidth);
+  const rightEdge = Math.max(railWidth + 1, width - inspectorWidth);
+  const availableWidth = compact
+    ? Math.max(160, width - 32)
+    : Math.max(160, rightEdge - railWidth - 116);
+  const availableHeight = Math.max(
+    160,
+    height - (compact ? 92 : 140) - Math.max(0, input.bottomHeight ?? 0),
+  );
   const scale = clamp(
     Math.min(availableWidth / slideWidth, availableHeight / slideHeight),
     MIN_PRESENTATION_ZOOM,
@@ -70,8 +78,10 @@ export function computeFitViewport(input: FitViewportInput): ViewportRect {
   );
   return {
     scale,
-    x: railWidth + Math.max(20, (rightEdge - railWidth - slideWidth * scale) / 2),
-    y: 88,
+    x: compact
+      ? (width - slideWidth * scale) / 2
+      : railWidth + Math.max(20, (rightEdge - railWidth - slideWidth * scale) / 2),
+    y: compact ? 68 : 88,
   };
 }
 

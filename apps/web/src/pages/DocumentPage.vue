@@ -419,6 +419,7 @@ function avatarLabel(name: string) {
   align-items: center;
   gap: 22px;
   padding: 0 20px;
+  min-width: 0;
   background: var(--color-linen);
   border-bottom: 1px solid var(--color-mist);
   position: relative;
@@ -437,12 +438,15 @@ function avatarLabel(name: string) {
   color: #0a1d08;
   cursor: pointer;
   padding: 0;
+  flex: none;
 }
 
 .crumb {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
   font-size: 12px;
   color: #6b7860;
   border-left: 1px solid #e1e6df;
@@ -479,6 +483,7 @@ function avatarLabel(name: string) {
   display: flex;
   align-items: center;
   gap: 16px;
+  flex: none;
 }
 .presence {
   display: flex;
@@ -731,5 +736,23 @@ function avatarLabel(name: string) {
   .command-trigger span, .command-trigger kbd, .crumb .id, .presence { display: none; }
   .app-header { gap: 12px; padding: 0 12px; }
   .header-right { gap: 9px; }
+}
+@media (max-width: 640px) {
+  .app-header { gap: 8px; padding: 0 10px; }
+  .brand span { display: none; }
+  .brand { width: 30px; height: 30px; justify-content: center; }
+  .crumb { border-left: 0; padding-left: 0; gap: 6px; overflow: hidden; }
+  .crumb .kind { display: none; }
+  .crumb .title { max-width: none; flex: 1; min-width: 0; }
+  .command-trigger { display: none; }
+  .header-notice { display: none; }
+  .connection { width: 14px; gap: 0; font-size: 0; justify-content: center; }
+  .header-right { gap: 5px; }
+  .export { width: 32px; padding: 0; gap: 0; font-size: 0; justify-content: center; }
+  .export svg:last-child { display: none; }
+  .export-menu { width: 168px; }
+  .doc-status { gap: 8px; padding: 0 10px; font-size: 9px; }
+  .status-selection { max-width: 32vw; }
+  .status-mode { display: none; }
 }
 </style>

@@ -1,0 +1,26 @@
+import { expect, test } from "@playwright/test";
+
+test("creates a select option from a cell", async ({ page, request }) => {
+  const created = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "database", title: "Select option smoke" },
+  });
+  expect(created.status()).toBe(201);
+  const id = ((await created.json()) as { id: string }).id;
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+  await page.getByRole("button", { name: "New record" }).click();
+  await expect(page.locator(".database-status")).toContainText("1 record");
+
+  const canvas = page.locator("canvas");
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("Database canvas has no box");
+  const statusCell = { x: box.x + 400, y: box.y + 222 };
+  await page.mouse.click(statusCell.x, statusCell.y);
+  const search = page.getByRole("searchbox", { name: "Search options" });
+  await expect(search).toBeVisible();
+  await search.fill("Launched");
+  await page.getByRole("button", { name: "Create “Launched”" }).click();
+
+  await page.mouse.click(statusCell.x, statusCell.y);
+  await expect(page.locator(".cell-popover .option-row.selected")).toContainText("Launched");
+});

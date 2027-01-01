@@ -85,6 +85,7 @@ type PromptMode = "view" | "field" | "option";
 const host = useTemplateRef<HTMLDivElement>("host");
 const surface = useTemplateRef<HTMLDivElement>("surface");
 const quickQueryInput = useTemplateRef<HTMLInputElement>("quickQueryInput");
+const selectSearchInput = useTemplateRef<HTMLInputElement>("selectSearchInput");
 const state = shallowReactive<DatabaseUiState>({
   databaseName: "",
   views: [],
@@ -135,6 +136,7 @@ const menuTrigger = ref<Element | null>(null);
 const recordMenuOpen = ref(false);
 const addFieldOpen = ref(false);
 const cellMenu = ref<CellMenuRequest | null>(null);
+const selectQuery = ref("");
 const fieldMenu = ref<FieldMenuRequest | null>(null);
 const rowMenu = ref<RowMenuRequest | null>(null);
 const multiSelection = ref<string[]>([]);
@@ -295,6 +297,22 @@ const cellField = computed(() => {
   const request = cellMenu.value;
   if (!request) return null;
   return state.fields.find((field) => field.id === request.fieldId) ?? null;
+});
+const selectOptions = computed(() => {
+  const field = cellField.value;
+  if (!field || (field.type !== "singleSelect" && field.type !== "multiSelect")) return [];
+  const needle = selectQuery.value.trim().toLowerCase();
+  return needle
+    ? field.config.options.filter((option) => option.label.toLowerCase().includes(needle))
+    : field.config.options;
+});
+const createSelectLabel = computed(() => selectQuery.value.trim().slice(0, 50));
+const canCreateSelectOption = computed(() => {
+  const field = cellField.value;
+  const label = createSelectLabel.value.toLowerCase();
+  if (!field || (field.type !== "singleSelect" && field.type !== "multiSelect")) return false;
+  if (!label || field.config.options.length >= 50) return false;
+  return !field.config.options.some((option) => option.label.toLowerCase() === label);
 });
 const fieldMenuField = computed(() => {
   const request = fieldMenu.value;
@@ -966,8 +984,12 @@ function openCellMenu(request: CellMenuRequest): void {
   closeMenus();
   menuTrigger.value = document.activeElement instanceof Element ? document.activeElement : null;
   cellMenu.value = request;
+  selectQuery.value = "";
   if (request.kind === "select" || request.kind === "form-select") {
     multiSelection.value = Array.isArray(request.value) ? [...request.value] : [];
+    if (!window.matchMedia("(pointer: coarse)").matches) {
+      void nextTick(() => selectSearchInput.value?.focus({ preventScroll: true }));
+    }
   } else if (request.kind === "attachment") {
     attachmentUrl.value = "";
   } else {
@@ -997,6 +1019,32 @@ function hideField(fieldId: string): void {
 function deleteFieldFromMenu(fieldId: string): void {
   if (!state.canDeleteField) return;
   editor?.deleteField(fieldId);
+  closeMenus();
+}
+
+function createSelectOption() {
+  if (!editor || !cellField.value || !canCreateSelectOption.value) return;
+  const field = cellField.value;
+  if (field.type !== "singleSelect" && field.type !== "multiSelect") return;
+  const palette = ["#9CA3AF", "#F59E0B", "#10B981", "#729D92", "#C27C93", "#80581C"];
+  const option = {
+    id: crypto.randomUUID(),
+    label: createSelectLabel.value,
+    color: palette[field.config.options.length % palette.length],
+  };
+  editor.saveField({
+    ...field,
+    config: { options: [...field.config.options, option] },
+  });
+  selectQuery.value = "";
+  const request = cellMenu.value;
+  if (!request || (request.kind !== "select" && request.kind !== "form-select")) return;
+  if (request.multi) {
+    multiSelection.value = [...multiSelection.value, option.id];
+    return;
+  }
+  if (request.kind === "form-select") editor.approveFormSelect(request.fieldId, option.id);
+  else editor.approveSelect(request.rowId, request.fieldId, option.id);
   closeMenus();
 }
 
@@ -1415,7 +1463,14 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <PanelRight :size="15" :stroke-width="1.8" />
           Record
         </button>
-        <button v-if="state.viewType !== 'form'" type="button" class="primary" @click="addRow">
+        <button
+          v-if="state.viewType !== 'form'"
+          type="button"
+          class="primary"
+          aria-label="New record"
+          title="New record"
+          @click="addRow"
+        >
           <Plus :size="15" :stroke-width="1.9" />
           New record
         </button>
@@ -2114,8 +2169,17 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
         <small v-if="(cellMenu.kind === 'select' || cellMenu.kind === 'form-select') && cellMenu.multi">multi-select</small>
       </p>
       <template v-if="(cellMenu.kind === 'select' || cellMenu.kind === 'form-select') && (cellField.type === 'singleSelect' || cellField.type === 'multiSelect')">
+        <input
+          ref="selectSearchInput"
+          v-model="selectQuery"
+          type="search"
+          class="select-search"
+          placeholder="Search or create option"
+          aria-label="Search options"
+          autocomplete="off"
+        />
         <button
-          v-for="option in cellField.config.options"
+          v-for="option in selectOptions"
           :key="option.id"
           type="button"
           class="option-row"
@@ -2127,6 +2191,15 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <span v-if="cellMenu.multi && multiSelection.includes(option.id)" class="check">
             <Check :size="13" :stroke-width="2.2" />
           </span>
+        </button>
+        <button
+          v-if="canCreateSelectOption"
+          type="button"
+          class="option-row create-option"
+          @click="createSelectOption"
+        >
+          <Plus :size="13" :stroke-width="2" aria-hidden="true" />
+          Create “{{ createSelectLabel }}”
         </button>
         <div class="popover-actions">
           <button type="button" @click="clearSelect"><X :size="13" :stroke-width="1.8" aria-hidden="true" /> Clear</button>
@@ -3395,6 +3468,28 @@ button:disabled {
   position: fixed;
   z-index: 21;
   width: 230px;
+  max-height: min(360px, calc(100dvh - 80px));
+  overflow-y: auto;
+}
+.select-search {
+  width: 100%;
+  height: 30px;
+  margin: 2px 0 4px;
+  padding: 0 9px;
+  border: 1px solid #e1e6df;
+  border-radius: 999px;
+  background: #fdfefb;
+  color: #2b390a;
+  font: inherit;
+  font-size: 12px;
+}
+.select-search:focus {
+  border-color: #2b6b5e;
+  outline: 2px solid #c9d5c5;
+}
+.create-option {
+  color: #2b6b5e;
+  font-weight: 500;
 }
 .field-popover {
   position: fixed;
@@ -3536,5 +3631,46 @@ button:disabled {
 }
 .context-bar button.danger {
   color: var(--color-crimson-specimen);
+}
+@media (max-width: 640px) {
+  .view-rail {
+    padding: 0 10px;
+  }
+  .view-tab {
+    padding: 0 8px;
+  }
+  .view-commandbar {
+    gap: 6px;
+    padding: 0 10px;
+  }
+  .quick-search {
+    min-width: 0;
+    max-width: none;
+    height: 28px;
+    padding: 0 8px;
+  }
+  .quick-search kbd {
+    display: none;
+  }
+  .toolbar-actions {
+    gap: 2px;
+  }
+  .toolbar-actions button {
+    gap: 0;
+    padding: 0 7px;
+    font-size: 0;
+  }
+  .toolbar-actions button .badge {
+    margin-left: 2px;
+    font-size: 9px;
+  }
+  .toolbar-actions .primary {
+    padding: 0 9px;
+  }
+  .database-status {
+    gap: 8px;
+    padding: 0 10px;
+    font-size: 8px;
+  }
 }
 </style>
