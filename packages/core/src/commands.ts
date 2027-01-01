@@ -1151,9 +1151,14 @@ function resolveText(doc: LoroDoc, kind: DocumentKind, target: TextTarget): Loro
 
 function requireDatabaseMap(doc: LoroDoc, kind: DocumentKind, databaseId: string): LoroMap {
   if (kind === "database") {
-    const map = doc.getMap("databases").get("main") as LoroMap | undefined;
-    if (!map) missingCommand("Database root is missing");
-    return map;
+    const databases = doc.getMap("databases");
+    for (const key of databases.keys()) {
+      const map = databases.get(key) as LoroMap | undefined;
+      if (map && String(map.get("id")) === databaseId) return map;
+    }
+    const main = databases.get("main") as LoroMap | undefined;
+    if (!main) missingCommand("Database root is missing");
+    return main;
   }
   if (kind === "document") {
     for (const node of allTreeNodes(flowTree(doc))) {

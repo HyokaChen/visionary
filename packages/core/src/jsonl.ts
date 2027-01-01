@@ -109,15 +109,14 @@ function assertKindBoundary(kind: DocumentKind, blocks: RootBlock[]) {
     throw new SchemaValidationError("Presentation requires at least one page");
   }
   if (kind === "database") {
-    if (blocks.length !== 1) throw new SchemaValidationError("Database requires exactly one block");
-    const block = blocks[0];
-    if (block.type !== "database") {
-      throw new SchemaValidationError("Database snapshot root must be a database block");
+    if (blocks.length === 0) throw new SchemaValidationError("Database requires at least one block");
+    if (blocks.some((block) => block.type !== "database")) {
+      throw new SchemaValidationError("Database snapshot roots must be database blocks");
     }
-    if (block.props.id !== "main") {
-      throw new SchemaValidationError("Database snapshot root id must equal main");
+    if (!blocks.some((block) => block.type === "database" && block.props.id === "main")) {
+      throw new SchemaValidationError("Database snapshot must contain the main database block");
     }
-    if (block.children.length !== 0) {
+    if (blocks.some((block) => block.type === "database" && block.children.length !== 0)) {
       throw new SchemaValidationError("Database snapshot root children must be empty");
     }
   }

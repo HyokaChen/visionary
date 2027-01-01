@@ -8,6 +8,7 @@ import {
   cellText,
   effectiveCellValue,
   defaultGridView,
+  createFormulaTables,
 } from "../src/index.js";
 
 const fields: Field[] = [
@@ -161,6 +162,92 @@ function database(view = defaultGridView("grid")): DatabaseData {
   };
 }
 
+const targetFields: Field[] = [
+  { id: "target-name", name: "Name", type: "text", config: {} },
+  { id: "target-score", name: "Score", type: "number", config: { precision: 0 } },
+  {
+    id: "target-status",
+    name: "Status",
+    type: "singleSelect",
+    config: {
+      options: [
+        { id: "open", label: "Open", color: "#9CA3AF" },
+        { id: "done", label: "Done", color: "#10B981" },
+      ],
+    },
+  },
+  {
+    id: "target-bonus",
+    name: "Bonus",
+    type: "formula",
+    config: { expression: "{Score} * 2" },
+  },
+];
+
+const targetRows: Row[] = [
+  { id: "t1", createdAt: 1, cells: { "target-name": "One", "target-score": 100, "target-status": "done" } },
+  { id: "t2", createdAt: 2, cells: { "target-name": "Two", "target-score": 40, "target-status": "open" } },
+  { id: "t3", createdAt: 3, cells: { "target-name": "Three", "target-score": 10, "target-status": "done" } },
+];
+
+function crossDatabase(): { source: DatabaseData; target: DatabaseData } {
+  const sourceFields: Field[] = [
+    { id: "source-name", name: "Name", type: "text", config: {} },
+    {
+      id: "cross-sum",
+      name: "Cross sum",
+      type: "formula",
+      config: { expression: "SUM([Targets].[Score])" },
+    },
+    {
+      id: "cross-method",
+      name: "Cross method",
+      type: "formula",
+      config: { expression: "[Targets].[Score].SUM()" },
+    },
+    {
+      id: "cross-count",
+      name: "Cross count",
+      type: "formula",
+      config: { expression: "COUNTIF([Targets].[Status], CurrentValue.[Status] = \"Done\")" },
+    },
+    {
+      id: "cross-sumif",
+      name: "Cross sumif",
+      type: "formula",
+      config: { expression: 'SUMIF([Targets].[Status], "Done", [Targets].[Score])' },
+    },
+    {
+      id: "cross-bonus",
+      name: "Cross bonus",
+      type: "formula",
+      config: { expression: "SUM([Targets].[Bonus])" },
+    },
+    {
+      id: "cross-missing",
+      name: "Cross missing",
+      type: "formula",
+      config: { expression: "SUM([Missing].[Score])" },
+    },
+  ];
+  return {
+    source: {
+      id: "source",
+      name: "Source",
+      fields: sourceFields,
+      rows: [{ id: "s1", createdAt: 1, cells: { "source-name": "Source row" } }],
+      views: [],
+    },
+    target: {
+      id: "target",
+      name: "Targets",
+      fields: targetFields,
+      rows: targetRows,
+      views: [],
+    },
+  };
+}
+
 describe("formula engine", () => {
   it("evaluates arithmetic, functions, fields and zero", () => {
     const data = database();
@@ -213,6 +300,71 @@ describe("formula engine", () => {
 
   it("collects range dependencies for projection invalidation", () => {
     expect(formulaReferences("SUM([Amount]:[Qty])", fields)).toEqual(["amount", "qty"]);
+  });
+
+  it("resolves fields and formulas from another table", () => {
+    const { source, target } = crossDatabase();
+    const tables = createFormulaTables([source, target]);
+    const row = source.rows[0];
+    expect(formulaValueOf(source, row, "cross-sum", undefined, undefined, tables)).toBe(150);
+    expect(formulaValueOf(source, row, "cross-method", undefined, undefined, tables)).toBe(150);
+    expect(formulaValueOf(source, row, "cross-count", undefined, undefined, tables)).toBe(2);
+    expect(formulaValueOf(source, row, "cross-sumif", undefined, undefined, tables)).toBe(110);
+    expect(formulaValueOf(source, row, "cross-bonus", undefined, undefined, tables)).toBe(300);
+    expect(formulaValueOf(source, row, "cross-missing", undefined, undefined, tables)).toBe("#REF!");
+    expect(
+      validateFormula(
+        "SUM([Targets].[Score])",
+        source.fields,
+        "cross-sum",
+        source.name,
+        tables,
+      ),
+    ).toBeNull();
+    expect(
+      validateFormula(
+        "SUM([Missing].[Score])",
+        source.fields,
+        "cross-sum",
+        source.name,
+        tables,
+      ),
+    ).toBe("Unknown table Missing");
+  });
+
+  it("detects cycles that cross table boundaries", () => {
+    const source: DatabaseData = {
+      id: "cycle-source",
+      name: "Cycle source",
+      fields: [
+        {
+          id: "source-cycle",
+          name: "Cycle",
+          type: "formula",
+          config: { expression: "SUM([Cycle target].[Cycle])" },
+        },
+      ],
+      rows: [{ id: "s1", createdAt: 1, cells: {} }],
+      views: [],
+    };
+    const target: DatabaseData = {
+      id: "cycle-target",
+      name: "Cycle target",
+      fields: [
+        {
+          id: "target-cycle",
+          name: "Cycle",
+          type: "formula",
+          config: { expression: "SUM([Cycle source].[Cycle])" },
+        },
+      ],
+      rows: [{ id: "t1", createdAt: 1, cells: {} }],
+      views: [],
+    };
+    const tables = createFormulaTables([source, target]);
+    expect(
+      formulaValueOf(source, source.rows[0], "source-cycle", undefined, undefined, tables),
+    ).toBe("#CYCLE!");
   });
 
   it("validates unknown fields and formula cycles", () => {

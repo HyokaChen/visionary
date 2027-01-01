@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Visionary.Server;
 using Visionary.Server.Background;
 using Visionary.Server.Collaboration;
+using Visionary.Server.EnterpriseDirectory;
 using Visionary.Server.Documents;
 using Visionary.Server.Dtos;
 using Visionary.Server.Persistence;
@@ -40,6 +41,23 @@ if (!string.IsNullOrEmpty(dataDirectory))
 var mediaDirectory = Path.Combine(serverProjectDirectory, "App_Data", "media");
 Directory.CreateDirectory(mediaDirectory);
 
+var configuredDirectoryPath = builder.Configuration["Directory:Path"];
+var directoryPath = string.IsNullOrWhiteSpace(configuredDirectoryPath)
+    ? Path.Combine(dataDirectory ?? serverProjectDirectory, "directory.json")
+    : Path.GetFullPath(configuredDirectoryPath);
+var configuredDirectorySource = builder.Configuration["Directory:SourcePath"];
+var directorySourcePath = string.IsNullOrWhiteSpace(configuredDirectorySource)
+    ? null
+    : Path.GetFullPath(configuredDirectorySource, serverProjectDirectory);
+var directoryOptions = new EnterpriseDirectoryOptions(
+    directoryPath,
+    directorySourcePath,
+    builder.Configuration["Directory:SourceUrl"],
+    builder.Configuration["Directory:SourceToken"],
+    builder.Configuration["Directory:SyncToken"],
+    builder.Configuration.GetValue("Directory:SyncMinutes", 0)
+);
+
 builder.Services.AddSingleton(new ServerOptions(databasePath, seedDirectory));
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddDbContextFactory<VisionaryDbContext>(options =>
@@ -50,7 +68,11 @@ builder.Services.AddSingleton<DocumentStore>();
 builder.Services.AddSingleton<DocumentService>();
 builder.Services.AddSingleton<DocumentRoomRegistry>();
 builder.Services.AddSingleton<EphemeralRoomRegistry>();
+builder.Services.AddHttpClient();
+builder.Services.AddSingleton(directoryOptions);
+builder.Services.AddSingleton<EnterpriseDirectoryStore>();
 builder.Services.AddHostedService<CheckpointBackgroundService>();
+builder.Services.AddHostedService<EnterpriseDirectorySyncService>();
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
     options.SerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.KebabCaseLower;
@@ -116,6 +138,61 @@ app.MapGet(
     {
         var document = await store.GetSummaryAsync(id, cancellationToken);
         return document is null ? Results.NotFound() : Results.Ok(document);
+    }
+);
+
+app.MapGet(
+    "/api/directory",
+    async (EnterpriseDirectoryStore directory, CancellationToken cancellationToken) =>
+        Results.Ok(await directory.GetAsync(cancellationToken))
+);
+
+app.MapGet(
+    "/api/directory/users",
+    async (
+        string? q,
+        int? limit,
+        EnterpriseDirectoryStore directory,
+        CancellationToken cancellationToken
+    ) => Results.Ok(await directory.SearchAsync(q, limit ?? 50, cancellationToken))
+);
+
+app.MapPost(
+    "/api/directory/sync",
+    async (
+        HttpRequest request,
+        EnterpriseDirectoryStore directory,
+        CancellationToken cancellationToken
+    ) =>
+    {
+        if (
+            !string.IsNullOrEmpty(directoryOptions.SyncToken)
+            && !string.Equals(
+                request.Headers["X-Directory-Token"].ToString(),
+                directoryOptions.SyncToken,
+                StringComparison.Ordinal
+            )
+        )
+        {
+            return Results.Unauthorized();
+        }
+
+        try
+        {
+            return Results.Ok(await directory.SyncAsync(cancellationToken));
+        }
+        catch (Exception exception)
+            when (exception is InvalidOperationException or IOException or JsonException)
+        {
+            return Results.Conflict(new { error = exception.Message });
+        }
+        catch (HttpRequestException exception)
+        {
+            return Results.Problem(
+                detail: exception.Message,
+                statusCode: StatusCodes.Status502BadGateway
+            );
+        }
     }
 );
 

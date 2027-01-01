@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import {
+  createFormulaTables,
   formulaValueOf,
   projectRows,
   type DatabaseData,
@@ -113,10 +114,41 @@ function evaluateFormulaRows(database: DatabaseData): void {
 console.log("\nformula ranges: SUM(whole column) + SUMIF(CurrentValue)");
 const formula1k = makeFormulaDatabase(1_000);
 const formula10k = makeFormulaDatabase(10_000);
-measure("1k rows x 2 formulas", 60, () => evaluateFormulaRows(formula1k));
-measure("10k rows x 2 formulas", 20, () => evaluateFormulaRows(formula10k));
+ measure("1k rows x 2 formulas", 60, () => evaluateFormulaRows(formula1k));
+ measure("10k rows x 2 formulas", 20, () => evaluateFormulaRows(formula10k));
 
-console.log("\nrich-text layout: 800px, body 16px, sans");
+console.log("\ncross-table formula: SUM + COUNTIF over 10k target rows");
+const crossTarget = { ...makeDatabase(10_000), id: "targets", name: "Targets" };
+const crossFields: Field[] = [
+  ...fields,
+  {
+    id: "cross-sum",
+    name: "Cross sum",
+    type: "formula",
+    config: { expression: "SUM([Targets].[Score])" },
+  },
+  {
+    id: "cross-count",
+    name: "Cross count",
+    type: "formula",
+    config: { expression: 'COUNTIF([Targets].[Status], "done")' },
+  },
+];
+const crossSource: DatabaseData = {
+  id: "source",
+  name: "Source",
+  fields: crossFields,
+  rows: [{ id: "s1", createdAt: 1, cells: { name: "Source row", score: 1, status: "todo" } }],
+  views: [],
+};
+const crossTables = createFormulaTables([crossSource, crossTarget]);
+measure("10k rows x 2 cross-table formulas", 20, () => {
+  const cache = new Map<string, string | number | boolean | null>();
+  formulaValueOf(crossSource, crossSource.rows[0], "cross-sum", cache, undefined, crossTables);
+  formulaValueOf(crossSource, crossSource.rows[0], "cross-count", cache, undefined, crossTables);
+});
+
+ console.log("\nrich-text layout: 800px, body 16px, sans");
 const style = canvasVariantStyle("body", 16, "sans", "left", 800);
 const measureText = fixedMeasure();
 const text1k = "The quick brown fox jumps over the lazy dog. ".repeat(24);

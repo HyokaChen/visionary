@@ -3,9 +3,12 @@ import { LoroDoc } from "loro-crdt";
 import type { DatabaseBlock, Field, View } from "../src/index.js";
 import {
   checkSnapshot,
+  defaultDatabaseData,
+  encodeDocument,
   executeCommand,
   initializeDocument,
   materializeSnapshot,
+  writeDatabaseMap,
 } from "../src/index.js";
 
 const documentId = "22222222-2222-4222-8222-222222222222";
@@ -43,6 +46,16 @@ const formulaField: Field = {
 };
 
 describe("person, link and formula fields", () => {
+  it("exports every data table in a database document", () => {
+    const doc = databaseDoc();
+    const target = doc.getMap("databases").ensureMergeableMap("targets");
+    writeDatabaseMap(target, { ...defaultDatabaseData("targets"), name: "Targets" });
+    const snapshot = materializeSnapshot(doc, documentId, "database");
+    expect(snapshot.blocks.map((block) => block.id)).toEqual(["block-default", "targets"]);
+    expect(() => checkSnapshot(snapshot)).not.toThrow();
+    expect(encodeDocument(doc, "database", documentId)).toContain("Targets");
+  });
+
   it("round-trips values through Loro and validates snapshots", () => {
     const doc = databaseDoc();
     for (const field of [personField, linkField, formulaField]) {

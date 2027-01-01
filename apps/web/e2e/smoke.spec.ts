@@ -126,6 +126,39 @@ test("context menu focuses its first item and navigates with the keyboard", asyn
   await expect(page.locator(".context-menu")).toHaveCount(0);
 });
 
+test("creates another data table and evaluates a cross-table formula", async ({ page, request }) => {
+  const database = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "database", title: "Multi table smoke" },
+  });
+  expect(database.status()).toBe(201);
+  const body = (await database.json()) as { id: string };
+  await page.goto(`/d/${body.id}`);
+  const table = page.getByRole("combobox", { name: "Data table" });
+  await expect(table.locator("option:checked")).toHaveText("Untitled database");
+  await page.getByRole("button", { name: "New table" }).click();
+  await expect(table.locator("option:checked")).toHaveText("Table 2");
+  await page.getByRole("button", { name: "New record" }).click();
+  await page.keyboard.type("Alpha");
+  await page.keyboard.press("Enter");
+  await table.selectOption({ label: "Untitled database" });
+  await expect(table.locator("option:checked")).toHaveText("Untitled database");
+
+  await page.getByRole("button", { name: "Show and hide fields" }).click();
+  await page.locator(".fields-popover").getByRole("button", { name: "Add field" }).click();
+  const fieldForm = page.locator(".add-field");
+  await fieldForm.locator("select").selectOption("formula");
+  await fieldForm.locator("input").fill("Count A");
+  await fieldForm.locator("textarea").fill('COUNTIF([Table 2].[Name], CurrentValue != "")');
+  await fieldForm.getByRole("button", { name: "Add", exact: true }).click();
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "New record" }).click();
+  await page.getByRole("button", { name: "Open record details" }).click();
+  await expect(
+    page.locator(".record-fields li", { hasText: "Count A" }).locator(".record-formula"),
+  ).toHaveText("1");
+});
+
 test("database views and presentation stage stay canvas-rendered", async ({ page, request }) => {
   const database = await request.post("http://127.0.0.1:5100/api/documents", {
     data: { kind: "database", title: "View smoke" },

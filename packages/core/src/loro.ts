@@ -954,16 +954,28 @@ export function materializeSnapshot(
   }
   if (kind === "database") {
     const databases = doc.getMap("databases");
-    const main = databases.get("main") as LoroMap | undefined;
-    const database = readDatabaseMap(main, "main");
-    const block: DatabaseBlock = {
-      id: "block-default",
-      type: "database",
-      v: 1,
-      props: database,
-      children: [],
-    };
-    return { manifest, blocks: [block] };
+    const blocks: DatabaseBlock[] = [];
+    for (const key of databases.keys()) {
+      const map = databases.get(key) as LoroMap | undefined;
+      if (!map) continue;
+      blocks.push({
+        id: key === "main" ? "block-default" : key,
+        type: "database",
+        v: 1,
+        props: readDatabaseMap(map, key),
+        children: [],
+      });
+    }
+    if (blocks.length === 0) {
+      blocks.push({
+        id: "block-default",
+        type: "database",
+        v: 1,
+        props: readDatabaseMap(undefined, "main"),
+        children: [],
+      });
+    }
+    return { manifest, blocks };
   }
   const presentation = doc.getMap("presentation");
   const slides = readPresentationSlides(presentation);

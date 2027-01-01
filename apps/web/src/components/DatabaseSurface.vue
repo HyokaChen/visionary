@@ -14,6 +14,7 @@ import {
   Columns3,
   Copy,
   CopyPlus,
+  Database as DatabaseIcon,
   EyeOff,
   FormInput,
   Grid3x3,
@@ -29,6 +30,7 @@ import {
   PanelRight,
   Pencil,
   Plus,
+  RefreshCw,
   Rows3,
   Search,
   Settings2,
@@ -58,8 +60,9 @@ import type {
   ViewType,
 } from "@visionary/core";
 import { validateFormula } from "@visionary/core";
-import type { CollabSession } from "@/collab/session";
-import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
+ import type { CollabSession } from "@/collab/session";
+ import { searchEnterpriseDirectory, syncEnterpriseDirectory } from "@/api/directory";
+ import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
   DatabaseEditor,
   type CellMenuRequest,
@@ -101,6 +104,8 @@ const selectSearchInput = useTemplateRef<HTMLInputElement>("selectSearchInput");
 const state = shallowReactive<DatabaseUiState>({
   databaseName: "",
   tableName: "",
+  tables: [],
+  activeDatabaseKey: "main",
   views: [],
   activeViewId: "",
   viewType: null,
@@ -153,7 +158,12 @@ const cellMenu = ref<CellMenuRequest | null>(null);
 const selectQuery = ref("");
  const personQuery = ref("");
  const personSelection = ref<PersonValue[]>([]);
-const peopleDirectory = ref<DirectoryPerson[]>([]);
+ const peopleDirectory = ref<DirectoryPerson[]>([]);
+ const enterprisePeople = ref<DirectoryPerson[]>([]);
+ const directoryNotice = ref("");
+ const directorySyncing = ref(false);
+ let directoryRequest = 0;
+ let directoryTimer: number | null = null;
 const linkText = ref("");
 const linkUrl = ref("");
 const cellError = ref("");
@@ -383,7 +393,6 @@ onMounted(async () => {
   editor = new DatabaseEditor(
     stage,
     props.doc,
-    props.documentId,
     (next) => Object.assign(state, next),
     (request) => openCellMenu(request),
     (request) => openFieldMenu(request),
@@ -407,9 +416,10 @@ onMounted(async () => {
   window.addEventListener("resize", syncViewport);
 });
 
-onBeforeUnmount(() => {
-  if (toastTimer) window.clearTimeout(toastTimer);
-  window.removeEventListener("keydown", onGlobalKeydown);
+ onBeforeUnmount(() => {
+   if (toastTimer) window.clearTimeout(toastTimer);
+   if (directoryTimer !== null) window.clearTimeout(directoryTimer);
+   window.removeEventListener("keydown", onGlobalKeydown);
   window.removeEventListener("resize", syncViewport);
   editor?.destroy();
   stage?.destroy();
@@ -951,7 +961,13 @@ function saveFormulaExpression(field: Field, event: Event): void {
   if (field.type !== "formula") return;
   const expression = (event.target as HTMLTextAreaElement).value.trim();
   if (expression.length > 0) {
-    const error = validateFormula(expression, state.fields, field.id, state.tableName);
+    const error = validateFormula(
+      expression,
+      state.fields,
+      field.id,
+      state.tableName,
+      editor?.formulaTables(),
+    );
     if (error) {
       fieldConfigError.value = error;
       return;
@@ -1070,7 +1086,13 @@ function addField() {
   const name = newFieldName.value.trim() || fieldTypeLabel(type);
   const expression = newFieldExpression.value.trim();
   if (type === "formula" && expression.length > 0) {
-    const error = validateFormula(expression, state.fields, undefined, state.tableName);
+    const error = validateFormula(
+      expression,
+      state.fields,
+      undefined,
+      state.tableName,
+      editor?.formulaTables(),
+    );
     if (error) {
       newFieldError.value = error;
       return;
@@ -1113,11 +1135,13 @@ function openCellMenu(request: CellMenuRequest): void {
     }
   } else if (request.kind === "attachment") {
     attachmentUrl.value = "";
-  } else if (request.kind === "person" || request.kind === "form-person") {
-    personSelection.value = [...request.value];
-    personQuery.value = "";
-    refreshPeopleDirectory();
-  } else if (request.kind === "link" || request.kind === "form-link") {
+   } else if (request.kind === "person" || request.kind === "form-person") {
+     personSelection.value = [...request.value];
+     personQuery.value = "";
+     refreshPeopleDirectory();
+     directoryNotice.value = "";
+     void loadEnterprisePeople("");
+   } else if (request.kind === "link" || request.kind === "form-link") {
     linkText.value = request.value?.text ?? "";
     linkUrl.value = request.value?.url ?? "";
   } else {
@@ -1125,13 +1149,64 @@ function openCellMenu(request: CellMenuRequest): void {
   }
 }
 
-function refreshPeopleDirectory(): void {
-  const live = props.session.directory();
-  const database = editor?.peopleDirectory() ?? [];
-  const stored = loadPeopleDirectory();
-  peopleDirectory.value = mergePeople(live, database, stored, personSelection.value);
-  rememberPeople([...live, ...database]);
-}
+ function refreshPeopleDirectory(): void {
+   const live = props.session.directory();
+   const database = editor?.peopleDirectory() ?? [];
+   const stored = loadPeopleDirectory();
+   peopleDirectory.value = mergePeople(
+     live,
+     database,
+     stored,
+     enterprisePeople.value,
+     personSelection.value,
+   );
+   rememberPeople([...live, ...database]);
+ }
+
+ async function loadEnterprisePeople(query: string): Promise<void> {
+   const request = ++directoryRequest;
+   try {
+     const result = await searchEnterpriseDirectory(query);
+     if (request !== directoryRequest) return;
+     enterprisePeople.value = result.users.map((user) => ({
+       id: user.id,
+       name: user.name,
+     }));
+     refreshPeopleDirectory();
+   } catch {
+     if (request !== directoryRequest) return;
+     enterprisePeople.value = [];
+     refreshPeopleDirectory();
+   }
+ }
+
+ watch(personQuery, (value) => {
+   const kind = cellMenu.value?.kind;
+   if (kind !== "person" && kind !== "form-person") return;
+   if (directoryTimer !== null) window.clearTimeout(directoryTimer);
+   directoryTimer = window.setTimeout(() => {
+     directoryTimer = null;
+     void loadEnterprisePeople(value);
+   }, 180);
+ });
+
+ async function syncPeopleDirectory(): Promise<void> {
+   if (directorySyncing.value) return;
+   directorySyncing.value = true;
+   directoryNotice.value = "";
+   try {
+     const result = await syncEnterpriseDirectory();
+     await loadEnterprisePeople(personQuery.value);
+     directoryNotice.value = `Synced ${result.userCount} people`;
+   } catch (error) {
+     directoryNotice.value =
+       error instanceof Error && error.message.length > 0
+         ? error.message.slice(0, 160)
+         : "Directory sync failed";
+   } finally {
+     directorySyncing.value = false;
+   }
+ }
 
 function openFieldMenu(request: FieldMenuRequest): void {
   closeMenus();
@@ -1236,6 +1311,18 @@ function clearDate() {
 
 function addRow() {
   editor?.addRow();
+}
+
+function switchDatabase(event: Event): void {
+  const key = (event.target as HTMLSelectElement).value;
+  closeMenus();
+  editor?.openDatabase(key);
+}
+
+function createTable(): void {
+  if (!editor) return;
+  editor.createDatabaseTable();
+  showToast("Table added");
 }
 
 function calendarMove(delta: number) {
@@ -1622,6 +1709,27 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 
     <div v-toolbar class="view-commandbar" role="toolbar" aria-label="View tools">
       <div class="toolbar-actions command-primary">
+        <label class="table-switch" title="Data table">
+          <DatabaseIcon :size="14" :stroke-width="1.8" aria-hidden="true" />
+          <select
+            :value="state.activeDatabaseKey"
+            aria-label="Data table"
+            @change="switchDatabase"
+          >
+            <option v-for="table in state.tables" :key="table.key" :value="table.key">
+              {{ table.name }}
+            </option>
+          </select>
+        </label>
+        <button
+          type="button"
+          class="table-add"
+          aria-label="New table"
+          title="New table"
+          @click="createTable"
+        >
+          <Plus :size="14" :stroke-width="1.8" aria-hidden="true" />
+        </button>
         <label v-if="state.viewType !== 'form'" class="quick-search">
           <Search :size="14" :stroke-width="1.8" aria-hidden="true" />
           <input
@@ -2443,6 +2551,10 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
             and <code>[数据表].[Field]</code> for a whole column. <code>SUMIF</code> /
             <code>COUNTIF</code> read each range item through <code>CurrentValue</code>.
           </p>
+          <p v-if="state.tables.length > 1" class="config-note">
+            Other tables:
+            <code v-for="table in state.tables.filter((item) => item.key !== state.activeDatabaseKey)" :key="table.key">[{{ table.name }}]</code>
+          </p>
           <textarea
             class="formula-input"
             rows="4"
@@ -2581,6 +2693,17 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
             >{{ person.name.slice(0, 1).toUpperCase() }}</span>
             <span>{{ person.name }}</span>
           </button>
+        </div>
+        <div class="directory-sync-row">
+          <button
+            type="button"
+            :disabled="directorySyncing"
+            @click="syncPeopleDirectory"
+          >
+            <RefreshCw :size="12" :stroke-width="1.8" aria-hidden="true" />
+            {{ directorySyncing ? "Syncing…" : "Refresh directory" }}
+          </button>
+          <span v-if="directoryNotice" class="directory-notice">{{ directoryNotice }}</span>
         </div>
         <div class="popover-actions">
           <button type="button" @click="clearPeople"><X :size="13" :stroke-width="1.8" aria-hidden="true" /> Clear</button>
@@ -2885,6 +3008,37 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
 }
 .quick-search input::placeholder {
   color: var(--color-sage-mist);
+}
+ .table-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-mist);
+  border-radius: 8px;
+  background: var(--color-surface-glow);
+  color: var(--color-sage-gray);
+  flex: none;
+}
+.table-switch select {
+  max-width: 132px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color-forest-ink);
+  font-size: 12px;
+  font-weight: 500;
+}
+.table-add {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  justify-content: center;
+  border: 1px solid var(--color-mist) !important;
+  border-radius: 8px;
+  background: var(--color-surface-glow);
+  color: var(--color-deep-teal);
 }
 .quick-search kbd,
 .search-count {
@@ -4032,6 +4186,28 @@ button:disabled {
   height: 18px;
   font-size: 8px;
 }
+.directory-sync-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 0;
+}
+.directory-sync-row button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: auto;
+  padding: 0 8px;
+  font-size: 11px;
+}
+.directory-notice {
+  min-width: 0;
+  color: var(--color-sage-gray);
+  font-size: 10px;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
  .record-formula {
    display: block;
    padding: 5px 0;
@@ -4097,6 +4273,17 @@ button:disabled {
     max-width: none;
     height: 28px;
     padding: 0 8px;
+  }
+  .table-switch {
+    max-width: 116px;
+    height: 28px;
+  }
+  .table-switch select {
+    max-width: 84px;
+  }
+  .table-add {
+    width: 28px;
+    height: 28px;
   }
   .quick-search kbd {
     display: none;

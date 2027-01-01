@@ -39,9 +39,12 @@ import {
   buildKanbanGroups,
   cellText as formatCellText,
   cellToTsv,
+  createFormulaTables,
   dateFieldOf,
   decodeTsv,
+  defaultDatabaseData,
   encodeTsv,
+  formulaTableKey,
   gridGroupCount,
   matchingConditionalColor,
   parseTsvCell,
@@ -49,7 +52,6 @@ import {
   formatDate,
   formulaValueOf,
   formulaReferences,
-  materializeSnapshot,
   newBlockId,
   readDatabaseMap,
   readFields,
@@ -57,6 +59,7 @@ import {
   readViews,
   projectRows,
   resolveGroupFieldIds,
+  writeDatabaseMap,
 } from "@visionary/core";
 import {
   TextInputController,
@@ -81,6 +84,8 @@ import {
 export type DatabaseUiState = {
   databaseName: string;
   tableName: string;
+  tables: { key: string; id: string; name: string }[];
+  activeDatabaseKey: string;
   views: { id: string; name: string; type: View["type"] }[];
   activeViewId: string;
   viewType: View["type"] | null;
@@ -366,7 +371,6 @@ function buildView(type: ViewType, fields: Field[]): View {
 export class DatabaseEditor implements TextInputHost {
   private readonly stage: PixiStage;
   private readonly doc: LoroDoc;
-  private readonly documentId: string;
   private readonly onState: (state: DatabaseUiState) => void;
   private readonly onCellMenu: (request: CellMenuRequest) => void;
   private readonly onFieldMenu: (request: FieldMenuRequest) => void;
@@ -396,6 +400,9 @@ export class DatabaseEditor implements TextInputHost {
   private snapshot: DatabaseBlock | null = null;
   /** True when the editor snapshot matches the current Loro state. */
   private snapshotSynced = false;
+  private databaseKey = "main";
+  private formulaTableMap = new Map<string, DatabaseData>();
+  private tableSummaries: { key: string; id: string; name: string }[] = [];
   private activeViewId: string | null = null;
   private selectedCell: { rowId: string; fieldId: string } | null = null;
   private selectionAnchor: { rowId: string; fieldId: string } | null = null;
@@ -541,7 +548,6 @@ export class DatabaseEditor implements TextInputHost {
   constructor(
     stage: PixiStage,
     doc: LoroDoc,
-    documentId: string,
     onState: (state: DatabaseUiState) => void,
     onCellMenu: (request: CellMenuRequest) => void,
     onFieldMenu: (request: FieldMenuRequest) => void,
@@ -549,7 +555,6 @@ export class DatabaseEditor implements TextInputHost {
   ) {
     this.stage = stage;
     this.doc = doc;
-    this.documentId = documentId;
     this.onState = onState;
     this.onCellMenu = onCellMenu;
     this.onFieldMenu = onFieldMenu;
@@ -618,6 +623,60 @@ export class DatabaseEditor implements TextInputHost {
     if (this.sidePanelWidth === next) return;
     this.sidePanelWidth = next;
     this.refresh();
+  }
+
+  formulaTables(): ReadonlyMap<string, DatabaseData> {
+    return this.formulaTableMap;
+  }
+
+  databaseTables(): { key: string; id: string; name: string }[] {
+    return this.tableSummaries;
+  }
+
+  openDatabase(key: string): void {
+    if (!key || key === this.databaseKey) return;
+    if (!this.doc.getMap("databases").get(key)) return;
+    this.databaseKey = key;
+    this.snapshot = null;
+    this.snapshotSynced = false;
+    this.activeViewId = null;
+    this.selectedCell = null;
+    this.selectionAnchor = null;
+    this.activeCell = null;
+    this.selectedRowId = null;
+    this.recordOpen = false;
+    this.recordReturnFocus = null;
+    this.drafts.clear();
+    this.quickQueries.clear();
+    this.collapsedGroupsByView.clear();
+    this.viewCache = null;
+    this.draftRevision += 1;
+    this.gridScrollY = 0;
+    this.gridScrollX = 0;
+    this.ganttScrollY = 0;
+    this.galleryScrollY = 0;
+    this.formScroll = 0;
+    this.formulaCache = new Map();
+    this.projectionCache = null;
+    this.gridItemsCache = null;
+    this.lastStateKey = "";
+    this.refresh();
+  }
+
+  createDatabaseTable(): string {
+    const databases = this.doc.getMap("databases");
+    const existing = new Set(
+      this.tableSummaries.map((table) => table.name.trim().toLowerCase()),
+    );
+    let index = 2;
+    while (existing.has(`table ${index}`)) index += 1;
+    const id = newBlockId();
+    const map = databases.ensureMergeableMap(id);
+    writeDatabaseMap(map, { ...defaultDatabaseData(id), name: `Table ${index}` });
+    this.doc.commit();
+    this.refreshFormulaTables();
+    this.openDatabase(id);
+    return id;
   }
 
   scrollToTop(): void {
@@ -1994,6 +2053,18 @@ export class DatabaseEditor implements TextInputHost {
       this.refresh();
       return;
     }
+    const externalDirty = batch.events.some(
+      (event) =>
+        event.path[0] === "databases" &&
+        event.path[1] !== this.databaseKey,
+    );
+    if (externalDirty) {
+      this.formulaCache = new Map();
+      this.dataRevision += 1;
+      this.projectionCache = null;
+      this.gridItemsCache = null;
+      this.refreshFormulaTables();
+    }
     let cellOnly = batch.events.length > 0;
     let collectionsOnly = batch.events.length > 0;
     let rowListChanged = false;
@@ -2048,6 +2119,7 @@ export class DatabaseEditor implements TextInputHost {
       // Cell edits mutate rows in place, so the snapshot remains current.
       this.snapshotSynced = true;
       this.formulaCache = new Map();
+      this.refreshCurrentFormulaTable();
       // Any cell edit changes what the non-grid views paint, even when the
       // field is not part of the current grid projection.
       this.dataRevision += 1;
@@ -2084,7 +2156,7 @@ export class DatabaseEditor implements TextInputHost {
       event.diff.type !== "text" ||
       path.length !== 6 ||
       path[0] !== "databases" ||
-      path[1] !== "main" ||
+      path[1] !== this.databaseKey ||
       path[2] !== "rows" ||
       typeof path[3] !== "number" ||
       path[4] !== "cells" ||
@@ -2101,7 +2173,7 @@ export class DatabaseEditor implements TextInputHost {
     if (!row || !field || (field.type !== "text" && field.type !== "url")) {
       return false;
     }
-    const main = this.doc.getMap("databases").get("main") as LoroMap | undefined;
+    const main = this.databaseMap();
     const rows = main?.get("rows") as LoroMovableList | undefined;
     const rowMap = rows?.get(index) as LoroMap | undefined;
     if (!rowMap || String(rowMap.get("id")) !== row.id) return false;
@@ -2121,7 +2193,7 @@ export class DatabaseEditor implements TextInputHost {
       event.diff.type !== "map" ||
       path.length !== 5 ||
       path[0] !== "databases" ||
-      path[1] !== "main" ||
+      path[1] !== this.databaseKey ||
       path[2] !== "rows" ||
       typeof path[3] !== "number" ||
       path[4] !== "cells"
@@ -2132,7 +2204,7 @@ export class DatabaseEditor implements TextInputHost {
     if (!snapshot) return false;
     const row = snapshot.props.rows[path[3]];
     if (!row) return false;
-    const main = this.doc.getMap("databases").get("main") as LoroMap | undefined;
+    const main = this.databaseMap();
     const rows = main?.get("rows") as LoroMovableList | undefined;
     const rowMap = rows?.get(path[3]) as LoroMap | undefined;
     if (!rowMap || String(rowMap.get("id")) !== row.id) return false;
@@ -2171,7 +2243,7 @@ export class DatabaseEditor implements TextInputHost {
       event.diff.type !== "list" ||
       path.length !== 3 ||
       path[0] !== "databases" ||
-      path[1] !== "main" ||
+      path[1] !== this.databaseKey ||
       path[2] !== "rows"
     ) {
       return false;
@@ -2209,7 +2281,7 @@ export class DatabaseEditor implements TextInputHost {
     const path = event.path as (string | number)[];
     return (
       path[0] === "databases" &&
-      path[1] === "main" &&
+      path[1] === this.databaseKey &&
       (path[2] === "fields" || path[2] === "views")
     );
   }
@@ -2275,7 +2347,9 @@ export class DatabaseEditor implements TextInputHost {
         field.config.expression,
         fields,
         this.snapshot?.props.name,
+        this.formulaTableMap,
       )) {
+        if (!fieldById.has(reference)) continue;
         projection.add(reference);
         visit(reference);
       }
@@ -2283,12 +2357,41 @@ export class DatabaseEditor implements TextInputHost {
     for (const fieldId of roots) visit(fieldId);
   }
 
+  private databaseMap(): LoroMap | undefined {
+    return this.doc.getMap("databases").get(this.databaseKey) as LoroMap | undefined;
+  }
+
+  private refreshFormulaTables(): void {
+    const databases = this.doc.getMap("databases");
+    const entries: { key: string; data: DatabaseData }[] = [];
+    for (const key of databases.keys()) {
+      const map = databases.get(key) as LoroMap | undefined;
+      if (!map) continue;
+      entries.push({ key, data: readDatabaseMap(map, key) });
+    }
+    if (this.snapshot && !entries.some((entry) => entry.key === this.databaseKey)) {
+      entries.push({ key: this.databaseKey, data: this.snapshot.props });
+    }
+    this.formulaTableMap = createFormulaTables(entries.map((entry) => entry.data));
+    this.tableSummaries = entries.map((entry) => ({
+      key: entry.key,
+      id: entry.data.id,
+      name: entry.data.name,
+    }));
+  }
+
+  private refreshCurrentFormulaTable(): void {
+    if (!this.snapshot) return;
+    const key = formulaTableKey(this.snapshot.props.name);
+    if (this.formulaTableMap.get(key) === this.snapshot.props) return;
+    this.formulaTableMap = new Map(this.formulaTableMap);
+    this.formulaTableMap.set(key, this.snapshot.props);
+  }
+
   private syncDatabase(): void {
     if (!this.snapshot) return;
     const block = this.snapshot;
-    const databases = this.doc.getMap("databases");
-    const main = databases.get("main") as LoroMap | undefined;
-    const props = readDatabaseMap(main, block.props.id);
+    const props = readDatabaseMap(this.databaseMap(), this.databaseKey);
     this.snapshot = { ...block, props };
     this.adoptDatabase(props);
     this.snapshotSynced = true;
@@ -2298,11 +2401,11 @@ export class DatabaseEditor implements TextInputHost {
   private syncCollections(): void {
     const block = this.snapshot;
     if (!block) return;
-    const main = this.doc.getMap("databases").get("main") as LoroMap | undefined;
+    const map = this.databaseMap();
     const props = {
       ...block.props,
-      fields: readFields(main),
-      views: readViews(main),
+      fields: readFields(map),
+      views: readViews(map),
     };
     this.snapshot = { ...block, props };
     this.adoptDatabase(props);
@@ -2366,6 +2469,8 @@ export class DatabaseEditor implements TextInputHost {
         this.selectedRowId = first.rowId;
       }
     }
+    this.refreshFormulaTables();
+    this.refreshCurrentFormulaTable();
     this.rebuildViewDependencies();
     this.computeLayout();
   }
@@ -2373,9 +2478,13 @@ export class DatabaseEditor implements TextInputHost {
   private refresh(): void {
     if (this.destroyed) return;
     if (!this.snapshot) {
-      const snapshot = materializeSnapshot(this.doc, this.documentId, "database");
-      const block = snapshot.blocks[0];
-      if (!block || block.type !== "database") return;
+      const block: DatabaseBlock = {
+        id: "block-default",
+        type: "database",
+        v: 1,
+        props: readDatabaseMap(this.databaseMap(), this.databaseKey),
+        children: [],
+      };
       this.snapshot = block;
       this.adoptDatabase(block.props);
       this.snapshotSynced = true;
@@ -4523,6 +4632,8 @@ export class DatabaseEditor implements TextInputHost {
     const state: DatabaseUiState = {
       databaseName: this.rootTitle(),
       tableName: this.snapshot.props.name,
+      tables: this.tableSummaries,
+      activeDatabaseKey: this.databaseKey,
       views: this.snapshot.props.views.map((item) => ({ id: item.id, name: item.name, type: item.type })),
       activeViewId: view?.id ?? "",
       viewType: view?.type ?? null,
@@ -5420,7 +5531,14 @@ export class DatabaseEditor implements TextInputHost {
   private cellValue(row: Row, field: Field): CellValue {
     if (!this.snapshot) return null;
     return field.type === "formula"
-      ? formulaValueOf(this.snapshot.props, row, field.id, this.formulaCache)
+      ? formulaValueOf(
+          this.snapshot.props,
+          row,
+          field.id,
+          this.formulaCache,
+          undefined,
+          this.formulaTableMap,
+        )
       : (row.cells[field.id] ?? null);
   }
 

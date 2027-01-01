@@ -1332,9 +1332,15 @@ export function checkSnapshot(value: unknown): DocumentSnapshot {
   }
   if (manifest.kind === "database") {
     const databases = blocks.filter((block) => block.type === "database");
-    if (databases.length !== 1) fail("database snapshot must contain exactly one database block");
-    const database = databases[0] as DatabaseBlock;
-    if (database.children.length !== 0) fail("database block children must be empty");
+    if (databases.length === 0 || databases.length !== blocks.length) {
+      fail("database snapshot must contain only database blocks");
+    }
+    if (!databases.some((block) => block.props.id === "main")) {
+      fail("database snapshot must contain the main database block");
+    }
+    for (const database of databases as DatabaseBlock[]) {
+      if (database.children.length !== 0) fail("database block children must be empty");
+    }
   }
   return { manifest, blocks };
 }
