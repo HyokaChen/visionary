@@ -80,6 +80,7 @@ import {
 
 export type DatabaseUiState = {
   databaseName: string;
+  tableName: string;
   views: { id: string; name: string; type: View["type"] }[];
   activeViewId: string;
   viewType: View["type"] | null;
@@ -529,7 +530,7 @@ export class DatabaseEditor implements TextInputHost {
   private columnPreview = new Map<string, number>();
   private columnDrag: { fieldId: string; startX: number; startWidth: number; maxWidth: number } | null = null;
   private rowHeight = DEFAULT_GRID_ROW;
-  private readonly formulaCache = new Map<string, FormulaValue>();
+  private formulaCache = new Map<string, FormulaValue>();
   private fillDrag: FillDrag | null = null;
   private fillHandleRect: { x: number; y: number; width: number; height: number } | null = null;
   private renderFrame: number | null = null;
@@ -1505,6 +1506,25 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
+  peopleDirectory(): PersonValue[] {
+    if (!this.snapshot) return [];
+    const people = new Map<string, PersonValue>();
+    for (const field of this.snapshot.props.fields) {
+      if (field.type !== "person") continue;
+      for (const row of this.snapshot.props.rows) {
+        const value = row.cells[field.id];
+        if (!value) continue;
+        const values = Array.isArray(value) ? (value as PersonValue[]) : [value as PersonValue];
+        for (const person of values) {
+          if (typeof person?.id === "string" && person.name) {
+            people.set(person.id, { id: person.id, name: person.name });
+          }
+        }
+      }
+    }
+    return [...people.values()].sort((left, right) => left.name.localeCompare(right.name));
+  }
+
   setCellValue(rowId: string, fieldId: string, value: CellValue): void {
     if (!this.snapshot) return;
     executeCommand(this.doc, {
@@ -2016,7 +2036,7 @@ export class DatabaseEditor implements TextInputHost {
       const snapshot = this.snapshot;
       if (!snapshot) return;
       this.snapshotSynced = true;
-      this.formulaCache.clear();
+      this.formulaCache = new Map();
       this.adoptDatabase(snapshot.props);
       this.render();
       this.emitState();
@@ -2027,7 +2047,7 @@ export class DatabaseEditor implements TextInputHost {
     if (cellOnly) {
       // Cell edits mutate rows in place, so the snapshot remains current.
       this.snapshotSynced = true;
-      this.formulaCache.clear();
+      this.formulaCache = new Map();
       // Any cell edit changes what the non-grid views paint, even when the
       // field is not part of the current grid projection.
       this.dataRevision += 1;
@@ -2251,7 +2271,11 @@ export class DatabaseEditor implements TextInputHost {
       seen.add(fieldId);
       const field = fieldById.get(fieldId);
       if (!field || field.type !== "formula") return;
-      for (const reference of formulaReferences(field.config.expression, fields)) {
+      for (const reference of formulaReferences(
+        field.config.expression,
+        fields,
+        this.snapshot?.props.name,
+      )) {
         projection.add(reference);
         visit(reference);
       }
@@ -2268,7 +2292,7 @@ export class DatabaseEditor implements TextInputHost {
     this.snapshot = { ...block, props };
     this.adoptDatabase(props);
     this.snapshotSynced = true;
-    this.formulaCache.clear();
+    this.formulaCache = new Map();
   }
 
   private syncCollections(): void {
@@ -2283,7 +2307,7 @@ export class DatabaseEditor implements TextInputHost {
     this.snapshot = { ...block, props };
     this.adoptDatabase(props);
     this.snapshotSynced = true;
-    this.formulaCache.clear();
+    this.formulaCache = new Map();
   }
 
   private adoptDatabase(props: DatabaseData): void {
@@ -4498,6 +4522,7 @@ export class DatabaseEditor implements TextInputHost {
     const query = this.quickQuery();
     const state: DatabaseUiState = {
       databaseName: this.rootTitle(),
+      tableName: this.snapshot.props.name,
       views: this.snapshot.props.views.map((item) => ({ id: item.id, name: item.name, type: item.type })),
       activeViewId: view?.id ?? "",
       viewType: view?.type ?? null,

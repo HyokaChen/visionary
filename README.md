@@ -7,7 +7,7 @@ Every visible character, cell, table, shape and slide is drawn on a Pixi canvas.
 ## What is implemented
 
 - **Word-like document**: Notion-style flow blocks (paragraph, headings, lists, todo, quote, code, divider, container, embedded database), slash commands, hover add/drag handles with reordering, selection toolbar, Markdown shortcuts, rich-text marks, IME-safe input, undo/redo, block split/merge/indent, embedded table blocks.
-- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment, person, link, formula), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search, view-local configuration, Notion-style click-select/double-click-edit, fill handle, frozen columns, keyboard navigation, and rectangular TSV copy/paste.
+- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment, person, link, formula), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search, view-local configuration, Notion-style click-select/double-click-edit, fill handle, frozen columns, keyboard navigation, and rectangular TSV copy/paste. Formulas support current-row `[Field]` and `[Start]:[End]` ranges, whole-column `[数据表].[Field]`, `CurrentValue`, `SUMIF`, `COUNTIF`, and aggregate methods. People fields use a persistent directory seeded from live collaborators and existing records.
 - **Presentation**: 1280×720 free canvas, slide rail, text/shape/image blocks, group/ungroup, resize/rotate, z-order, duplicated slides, animated inspector, empty-stage guidance and fullscreen-style presentation mode.
 - **Collaboration**: official Loro protocol over WebSockets, server-side `LoroCs` room, presence via an ephemeral store, IndexedDB local updates/checkpoints, reconnect and offline editing.
 - **Export**: canonical JSONL (one outermost block/page per line) and PagePack `.vspk` (MessagePack records + offset index + CRC32).
@@ -92,3 +92,5 @@ The server exposes:
 - Loro sync protocol: <https://github.com/loro-dev/protocol/blob/main/protocol.md>
 - loro-cs: <https://github.com/sensslen/loro-cs>
 - ASP.NET Core WebSockets: <https://learn.microsoft.com/aspnet/core/fundamentals/websockets>
+- Feishu Bitable formula semantics: [SUMIF](https://www.feishu.cn/hc/zh-CN/articles/318245300449), [COUNTIF](https://www.feishu.cn/hc/zh-CN/articles/690657049884), [CurrentValue](https://www.feishu.cn/hc/zh-CN/articles/129846167324)
+- Feishu Bitable people fields: <https://www.feishu.cn/hc/zh-CN/articles/588912197499>

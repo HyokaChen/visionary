@@ -3,6 +3,7 @@ import type { DatabaseData, Field, Row } from "../src/index.js";
 import {
   formulaValueOf,
   projectRows,
+  formulaReferences,
   validateFormula,
   cellText,
   effectiveCellValue,
@@ -35,6 +36,74 @@ const fields: Field[] = [
   { id: "formatted", name: "Formatted", type: "formula", config: { expression: 'TEXT(1234.5, "0.00")' } },
   { id: "cycleA", name: "Cycle A", type: "formula", config: { expression: "{Cycle B}" } },
   { id: "cycleB", name: "Cycle B", type: "formula", config: { expression: "{Cycle A}" } },
+  {
+    id: "bracket-range",
+    name: "Bracket range",
+    type: "formula",
+    config: { expression: "SUM([Amount]:[Qty])" },
+  },
+  {
+    id: "column-total",
+    name: "Column total",
+    type: "formula",
+    config: { expression: "SUM([Formula database].[Amount])" },
+  },
+  {
+    id: "column-range",
+    name: "Column range",
+    type: "formula",
+    config: { expression: "SUM([Formula database].[Amount]:[Qty])" },
+  },
+  {
+    id: "sumif",
+    name: "Sum if",
+    type: "formula",
+    config: { expression: "SUMIF([Amount], CurrentValue > 50)" },
+  },
+  {
+    id: "sumif-three",
+    name: "Sum if three",
+    type: "formula",
+    config: { expression: "SUMIF([Amount], CurrentValue >= 40, [Qty])" },
+  },
+  {
+    id: "countif",
+    name: "Count if",
+    type: "formula",
+    config: { expression: "COUNTIF([Amount], CurrentValue >= 40)" },
+  },
+  {
+    id: "countif-table",
+    name: "Count if table",
+    type: "formula",
+    config: {
+      expression: "[Formula database].COUNTIF(CurrentValue.[Amount] >= 40)",
+    },
+  },
+  {
+    id: "sumif-outer",
+    name: "Sum if outer",
+    type: "formula",
+    config: { expression: "SUMIF([Amount], CurrentValue >= [Amount])" },
+  },
+  {
+    id: "countif-method",
+    name: "Count if method",
+    type: "formula",
+    config: { expression: "[Amount].COUNTIF(CurrentValue >= 40)" },
+  },
+  {
+    id: "column-sum-method",
+    name: "Column sum method",
+    type: "formula",
+    config: { expression: "[Formula database].[Amount].SUM()" },
+  },
+  {
+    id: "missing-table",
+    name: "Missing table",
+    type: "formula",
+    config: { expression: "SUM([Missing].[Amount])" },
+  },
 ];
 
 const rows: Row[] = [
@@ -124,6 +193,10 @@ describe("formula engine", () => {
     expect(formulaValueOf(data, rows[0], "cycleB")).toBe("#CYCLE!");
   });
 
+  it("collects range dependencies for projection invalidation", () => {
+    expect(formulaReferences("SUM([Amount]:[Qty])", fields)).toEqual(["amount", "qty"]);
+  });
+
   it("validates unknown fields and formula cycles", () => {
     expect(validateFormula("SUM({Missing})", fields)).toBe("Unknown field Missing");
     expect(validateFormula("{Cycle B}", fields, "cycleA")).toBe("Formula cycle detected");
@@ -154,6 +227,29 @@ describe("formula engine", () => {
       "r1",
       "r2",
     ]);
+  });
+
+  it("evaluates field ranges, table columns and conditional aggregates", () => {
+    const data = database();
+    expect(formulaValueOf(data, rows[0], "bracket-range")).toBe(102);
+    expect(formulaValueOf(data, rows[0], "column-total")).toBe(140);
+    expect(formulaValueOf(data, rows[0], "column-range")).toBe(148);
+    expect(formulaValueOf(data, rows[0], "sumif")).toBe(100);
+    expect(formulaValueOf(data, rows[0], "sumif-three")).toBe(8);
+    expect(formulaValueOf(data, rows[0], "countif")).toBe(2);
+    expect(formulaValueOf(data, rows[0], "countif-table")).toBe(2);
+    expect(formulaValueOf(data, rows[0], "sumif-outer")).toBe(100);
+    expect(formulaValueOf(data, rows[1], "sumif-outer")).toBe(140);
+    expect(formulaValueOf(data, rows[0], "countif-method")).toBe(2);
+    expect(formulaValueOf(data, rows[0], "column-sum-method")).toBe(140);
+    expect(formulaValueOf(data, rows[0], "missing-table")).toBe("#REF!");
+  });
+
+  it("rejects references to a different table", () => {
+    const data = database();
+    expect(validateFormula("SUM([Missing].[Amount])", fields, undefined, data.name)).toBe(
+      "Unknown table Missing",
+    );
   });
 
   it("filters person and link cells by their display text", () => {

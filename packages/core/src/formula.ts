@@ -18,15 +18,26 @@ export interface FormulaContext {
   visiting?: Set<string>;
 }
 
+interface EvalContext {
+  cache: Map<string, FormulaValue>;
+  visiting: Set<string>;
+  cursorRow?: Row;
+  cursorField?: Field;
+  cursorValue?: FormulaValue;
+}
+
 type TokenType =
   | "number"
   | "string"
   | "identifier"
   | "field"
+  | "bracket"
   | "operator"
   | "lparen"
   | "rparen"
   | "comma"
+  | "dot"
+  | "colon"
   | "eof";
 
 interface Token {
@@ -37,6 +48,12 @@ interface Token {
 export type FormulaAst =
   | { kind: "literal"; value: FormulaValue }
   | { kind: "field"; fieldId: string }
+  | { kind: "fieldRange"; fieldIds: string[] }
+  | { kind: "tableField"; tableName: string; fieldId: string }
+  | { kind: "tableFieldRange"; tableName: string; fieldIds: string[] }
+  | { kind: "table"; tableName: string }
+  | { kind: "currentValue" }
+  | { kind: "currentValueField"; fieldId: string }
   | { kind: "unary"; operator: "-" | "+" | "!"; operand: FormulaAst }
   | { kind: "binary"; operator: string; left: FormulaAst; right: FormulaAst }
   | { kind: "call"; name: string; args: FormulaAst[] };
@@ -85,6 +102,8 @@ const FUNCTIONS: Record<string, FunctionSpec> = {
   SQRT: { minArgs: 1, maxArgs: 1 },
   SUBSTITUTE: { minArgs: 3, maxArgs: 4 },
   SUM: { minArgs: 1, maxArgs: 255 },
+  SUMIF: { minArgs: 2, maxArgs: 3 },
+  COUNTIF: { minArgs: 2, maxArgs: 2 },
   TEXT: { minArgs: 1, maxArgs: 2 },
   TODAY: { minArgs: 0, maxArgs: 0 },
   TRIM: { minArgs: 1, maxArgs: 1 },
@@ -99,6 +118,7 @@ const FORMULA_ERRORS = new Set([
   "#CYCLE!",
   "#DIV/0!",
   "#N/A",
+  "#REF!",
   "#VALUE!",
   "#NUM!",
 ]);
@@ -133,6 +153,31 @@ function tokenize(expression: string): Token[] {
       if (reference.length === 0) throw new Error("Field reference is empty");
       tokens.push({ type: "field", value: reference });
       index = end + 1;
+      continue;
+    }
+    if (char === "[") {
+      let cursor = index + 1;
+      let reference = "";
+      let closed = false;
+      while (cursor < expression.length) {
+        const current = expression[cursor];
+        if (current === "\\" && expression[cursor + 1] === "]") {
+          reference += "]";
+          cursor += 2;
+          continue;
+        }
+        if (current === "]") {
+          closed = true;
+          cursor += 1;
+          break;
+        }
+        reference += current;
+        cursor += 1;
+      }
+      if (!closed) throw new Error("Field reference is missing ]");
+      if (reference.trim().length === 0) throw new Error("Field reference is empty");
+      tokens.push({ type: "bracket", value: reference.trim() });
+      index = cursor;
       continue;
     }
     if (char === '"' || char === "'") {
@@ -192,6 +237,10 @@ function tokenize(expression: string): Token[] {
       index = cursor;
       continue;
     }
+    if (char === "@") {
+      index += 1;
+      continue;
+    }
     if (/[A-Za-z_]/.test(char)) {
       let cursor = index + 1;
       while (cursor < expression.length && /[A-Za-z0-9_]/.test(expression[cursor])) {
@@ -213,6 +262,16 @@ function tokenize(expression: string): Token[] {
     }
     if (char === ",") {
       tokens.push({ type: "comma", value: char });
+      index += 1;
+      continue;
+    }
+    if (char === ".") {
+      tokens.push({ type: "dot", value: char });
+      index += 1;
+      continue;
+    }
+    if (char === ":") {
+      tokens.push({ type: "colon", value: char });
       index += 1;
       continue;
     }
@@ -241,12 +300,24 @@ function tokenize(expression: string): Token[] {
   return tokens;
 }
 
+const METHOD_NAMES = new Set([
+  "SUM",
+  "AVERAGE",
+  "COUNT",
+  "COUNTA",
+  "MIN",
+  "MAX",
+  "SUMIF",
+  "COUNTIF",
+]);
+
 class Parser {
   private index = 0;
 
   constructor(
     private readonly tokens: Token[],
     private readonly fields: readonly Field[],
+    private readonly tableName?: string,
   ) {}
 
   parse(): FormulaAst {
@@ -344,6 +415,122 @@ class Parser {
     return this.parsePrimary();
   }
 
+  private fieldByName(name: string): Field {
+    const field =
+      this.fields.find((candidate) => candidate.id === name) ??
+      this.fields.find((candidate) => candidate.name === name);
+    if (!field) throw new Error(`Unknown field ${name}`);
+    return field;
+  }
+
+  private matchesTable(name: string): boolean {
+    return isKnownTable(name, this.tableName);
+  }
+
+  private bracketReference(name: string): FormulaAst {
+    if (/^@?currentvalue$/i.test(name.trim())) return { kind: "currentValue" };
+    const field =
+      this.fields.find((candidate) => candidate.id === name) ??
+      this.fields.find((candidate) => candidate.name === name);
+    if (field) return { kind: "field", fieldId: field.id };
+    if (this.matchesTable(name)) return { kind: "table", tableName: name };
+    throw new Error(`Unknown field ${name}`);
+  }
+
+  private rangeFieldIds(leftId: string, rightId: string): string[] {
+    const left = this.fields.findIndex((candidate) => candidate.id === leftId);
+    const right = this.fields.findIndex((candidate) => candidate.id === rightId);
+    if (left < 0 || right < 0) throw new Error("Range references an unknown field");
+    const start = Math.min(left, right);
+    const end = Math.max(left, right);
+    return this.fields.slice(start, end + 1).map((field) => field.id);
+  }
+
+  private parsePostfix(initial: FormulaAst): FormulaAst {
+    let node = initial;
+    while (true) {
+      if (this.peek().type === "colon") {
+        const right = this.tokens[this.index + 1];
+        if (!right || right.type !== "bracket") {
+          throw new Error("Range must end with a field reference");
+        }
+        const rightField = this.fieldByName(right.value);
+        this.index += 2;
+        if (node.kind === "field") {
+          node = {
+            kind: "fieldRange",
+            fieldIds: this.rangeFieldIds(node.fieldId, rightField.id),
+          };
+          continue;
+        }
+        if (node.kind === "tableField") {
+          node = {
+            kind: "tableFieldRange",
+            tableName: node.tableName,
+            fieldIds: this.rangeFieldIds(node.fieldId, rightField.id),
+          };
+          continue;
+        }
+        throw new Error("Range must start with a field reference");
+      }
+      if (this.peek().type !== "dot") break;
+      this.consume();
+      const next = this.peek();
+      if (next.type === "bracket") {
+        this.consume();
+        const field = this.fieldByName(next.value);
+        if (node.kind === "currentValue") {
+          node = { kind: "currentValueField", fieldId: field.id };
+          continue;
+        }
+        if (node.kind === "table") {
+          node = { kind: "tableField", tableName: node.tableName, fieldId: field.id };
+          continue;
+        }
+        throw new Error("Dot access requires a table or CurrentValue");
+      }
+      if (next.type === "identifier") {
+        this.consume();
+        const method = next.value.toUpperCase();
+        if (!METHOD_NAMES.has(method)) throw new Error(`Unknown method ${next.value}`);
+        const spec = FUNCTIONS[method];
+        if (!spec) throw new Error(`Unknown method ${next.value}`);
+        if (this.peek().type !== "lparen") throw new Error(`Method ${method} is missing (`);
+        const args = this.parseArguments(method, spec, 1);
+        node = { kind: "call", name: method, args: [node, ...args] };
+        continue;
+      }
+      throw new Error("Dot access requires a field or method");
+    }
+    return node;
+  }
+
+  private parseArguments(name: string, spec: FunctionSpec, prefix = 0): FormulaAst[] {
+    if (this.peek().type !== "lparen") throw new Error(`Function ${name} is missing (`);
+    this.consume();
+    const args: FormulaAst[] = [];
+    if (this.peek().type !== "rparen") {
+      while (true) {
+        args.push(this.parseOr());
+        if (this.peek().type === "comma") {
+          this.consume();
+          continue;
+        }
+        break;
+      }
+    }
+    if (this.peek().type !== "rparen") throw new Error(`Function ${name} is missing )`);
+    this.consume();
+    const total = args.length + prefix;
+    if (total < spec.minArgs || total > spec.maxArgs) {
+      throw new Error(`${name} expects ${spec.minArgs}..${spec.maxArgs} arguments`);
+    }
+    if (name === "IFS" && total % 2 !== 0) {
+      throw new Error("IFS requires condition/result pairs");
+    }
+    return args;
+  }
+
   private parsePrimary(): FormulaAst {
     const token = this.consume();
     switch (token.type) {
@@ -351,41 +538,32 @@ class Parser {
         return { kind: "literal", value: Number(token.value) };
       case "string":
         return { kind: "literal", value: token.value };
-      case "field": {
-        const field =
-          this.fields.find((candidate) => candidate.id === token.value) ??
-          this.fields.find((candidate) => candidate.name === token.value);
-        if (!field) throw new Error(`Unknown field ${token.value}`);
-        return { kind: "field", fieldId: field.id };
+      case "field":
+        return this.parsePostfix({ kind: "field", fieldId: this.fieldByName(token.value).id });
+      case "bracket": {
+        const next = this.tokens[this.index + 1];
+        if (this.peek().type === "dot" && next?.type === "bracket") {
+          this.consume();
+          const fieldToken = this.consume();
+          if (fieldToken.type !== "bracket") throw new Error("Table field is missing");
+          const field = this.fieldByName(fieldToken.value);
+          return this.parsePostfix({
+            kind: "tableField",
+            tableName: token.value,
+            fieldId: field.id,
+          });
+        }
+        return this.parsePostfix(this.bracketReference(token.value));
       }
       case "identifier": {
         const name = token.value.toUpperCase();
         if (name === "TRUE") return { kind: "literal", value: true };
         if (name === "FALSE") return { kind: "literal", value: false };
         if (name === "NULL") return { kind: "literal", value: null };
+        if (name === "CURRENTVALUE") return this.parsePostfix({ kind: "currentValue" });
         const spec = FUNCTIONS[name];
         if (!spec) throw new Error(`Unknown function ${token.value}`);
-        if (this.peek().type !== "lparen") throw new Error(`Unknown identifier ${token.value}`);
-        this.consume();
-        const args: FormulaAst[] = [];
-        if (this.peek().type !== "rparen") {
-          while (true) {
-            args.push(this.parseOr());
-            if (this.peek().type === "comma") {
-              this.consume();
-              continue;
-            }
-            break;
-          }
-        }
-        if (this.peek().type !== "rparen") throw new Error(`Function ${name} is missing )`);
-        this.consume();
-        if (args.length < spec.minArgs || args.length > spec.maxArgs) {
-          throw new Error(`${name} expects ${spec.minArgs}..${spec.maxArgs} arguments`);
-        }
-        if (name === "IFS" && args.length % 2 !== 0) {
-          throw new Error("IFS requires condition/result pairs");
-        }
+        const args = this.parseArguments(name, spec);
         return { kind: "call", name, args };
       }
       case "lparen": {
@@ -400,10 +578,24 @@ class Parser {
   }
 }
 
-export function parseFormula(expression: string, fields: readonly Field[]): FormulaAst {
+function isKnownTable(name: string, tableName?: string): boolean {
+  const normalized = name.trim().toLowerCase();
+  if (!tableName) return normalized === "table" || normalized === "数据表";
+  return (
+    normalized === tableName.trim().toLowerCase() ||
+    normalized === "table" ||
+    normalized === "数据表"
+  );
+}
+
+export function parseFormula(
+  expression: string,
+  fields: readonly Field[],
+  tableName?: string,
+): FormulaAst {
   const source = expression.trim().replace(/^=/, "").trim();
   if (source.length === 0) throw new Error("Formula is empty");
-  return new Parser(tokenize(source), fields).parse();
+  return new Parser(tokenize(source), fields, tableName).parse();
 }
 
 function fieldsSignature(fields: readonly Field[]): string {
@@ -417,15 +609,19 @@ function fieldsSignature(fields: readonly Field[]): string {
     .join("|");
 }
 
-export function compileFormula(expression: string, fields: readonly Field[]): FormulaAst {
-  const key = `${fieldsSignature(fields)}\u0001${expression}`;
+export function compileFormula(
+  expression: string,
+  fields: readonly Field[],
+  tableName?: string,
+): FormulaAst {
+  const key = `${fieldsSignature(fields)}\u0001${tableName ?? ""}\u0001${expression}`;
   const cached = astCache.get(key);
   if (cached) {
     astCache.delete(key);
     astCache.set(key, cached);
     return cached;
   }
-  const ast = parseFormula(expression, fields);
+  const ast = parseFormula(expression, fields, tableName);
   astCache.set(key, ast);
   if (astCache.size > MAX_AST_CACHE) {
     const oldest = astCache.keys().next().value;
@@ -434,10 +630,14 @@ export function compileFormula(expression: string, fields: readonly Field[]): Fo
   return ast;
 }
 
-export function formulaReferences(expression: string, fields: readonly Field[]): string[] {
+export function formulaReferences(
+  expression: string,
+  fields: readonly Field[],
+  tableName?: string,
+): string[] {
   try {
     const refs = new Set<string>();
-    collectFieldRefs(parseFormula(expression, fields), refs);
+    collectFieldRefs(parseFormula(expression, fields, tableName), refs);
     return [...refs];
   } catch {
     return [];
@@ -447,7 +647,13 @@ export function formulaReferences(expression: string, fields: readonly Field[]):
 function collectFieldRefs(ast: FormulaAst, refs: Set<string>): void {
   switch (ast.kind) {
     case "field":
+    case "tableField":
+    case "currentValueField":
       refs.add(ast.fieldId);
+      return;
+    case "fieldRange":
+    case "tableFieldRange":
+      for (const fieldId of ast.fieldIds) refs.add(fieldId);
       return;
     case "unary":
       collectFieldRefs(ast.operand, refs);
@@ -464,17 +670,47 @@ function collectFieldRefs(ast: FormulaAst, refs: Set<string>): void {
   }
 }
 
+function validateTableRefs(ast: FormulaAst, tableName?: string): string | null {
+  if (!tableName) return null;
+  switch (ast.kind) {
+    case "table":
+    case "tableField":
+    case "tableFieldRange":
+      return isKnownTable(ast.tableName, tableName)
+        ? null
+        : `Unknown table ${ast.tableName}`;
+    case "unary":
+      return validateTableRefs(ast.operand, tableName);
+    case "binary":
+      return (
+        validateTableRefs(ast.left, tableName) ??
+        validateTableRefs(ast.right, tableName)
+      );
+    case "call":
+      for (const arg of ast.args) {
+        const error = validateTableRefs(arg, tableName);
+        if (error) return error;
+      }
+      return null;
+    default:
+      return null;
+  }
+}
+
 export function validateFormula(
   expression: string,
   fields: readonly Field[],
   fieldId?: string,
+  tableName?: string,
 ): string | null {
   let ast: FormulaAst;
   try {
-    ast = parseFormula(expression, fields);
+    ast = parseFormula(expression, fields, tableName);
   } catch (error) {
     return error instanceof Error ? error.message : "Invalid formula";
   }
+  const tableError = validateTableRefs(ast, tableName);
+  if (tableError) return tableError;
   const refs = new Set<string>();
   collectFieldRefs(ast, refs);
   if (fieldId && refs.has(fieldId)) return "Formula cannot reference itself";
@@ -492,7 +728,7 @@ export function validateFormula(
     visiting.add(target);
     let targetAst: FormulaAst;
     try {
-      targetAst = parseFormula(field.config.expression, fields);
+      targetAst = parseFormula(field.config.expression, fields, tableName);
     } catch (error) {
       visiting.delete(target);
       return error instanceof Error ? error.message : "Invalid formula";
@@ -550,7 +786,7 @@ function readFieldValue(
   database: DatabaseData,
   row: Row,
   field: Field,
-  context: Required<FormulaContext>,
+  context: EvalContext,
 ): FormulaValue {
   if (field.type === "formula") {
     return formulaValueOf(database, row, field.id, context.cache, context.visiting);
@@ -634,28 +870,386 @@ function numberArgs(values: FormulaValue[]): number[] {
   return result;
 }
 
+interface FormulaScope {
+  calls: Map<FormulaAst, FormulaValue>;
+  lists: Map<string, FormulaValue[]>;
+  dependencies: WeakMap<FormulaAst, boolean>;
+}
+
+const scopeByCache = new WeakMap<Map<string, FormulaValue>, FormulaScope>();
+
+function scopeFor(cache: Map<string, FormulaValue>): FormulaScope {
+  let scope = scopeByCache.get(cache);
+  if (!scope) {
+    scope = {
+      calls: new Map(),
+      lists: new Map(),
+      dependencies: new WeakMap(),
+    };
+    scopeByCache.set(cache, scope);
+  }
+  return scope;
+}
+
+function dependsOnCurrentRow(ast: FormulaAst, scope: FormulaScope): boolean {
+  const cached = scope.dependencies.get(ast);
+  if (cached !== undefined) return cached;
+  let result: boolean;
+  switch (ast.kind) {
+    case "field":
+    case "fieldRange":
+      result = true;
+      break;
+    case "tableField":
+    case "tableFieldRange":
+    case "table":
+    case "currentValue":
+    case "currentValueField":
+    case "literal":
+      result = false;
+      break;
+    case "unary":
+      result = dependsOnCurrentRow(ast.operand, scope);
+      break;
+    case "binary":
+      result =
+        dependsOnCurrentRow(ast.left, scope) ||
+        dependsOnCurrentRow(ast.right, scope);
+      break;
+    case "call": {
+      if (ast.name === "TODAY" || ast.name === "NOW") {
+        result = true;
+        break;
+      }
+      const start = ast.name === "SUMIF" || ast.name === "COUNTIF" ? 1 : 0;
+      result = ast.args
+        .slice(start)
+        .some((arg) => dependsOnCurrentRow(arg, scope));
+      break;
+    }
+  }
+  scope.dependencies.set(ast, result);
+  return result;
+}
+
+function hasInvalidTableRef(ast: FormulaAst, database: DatabaseData): boolean {
+  switch (ast.kind) {
+    case "table":
+    case "tableField":
+    case "tableFieldRange":
+      return !isKnownTable(ast.tableName, database.name);
+    case "unary":
+      return hasInvalidTableRef(ast.operand, database);
+    case "binary":
+      return (
+        hasInvalidTableRef(ast.left, database) ||
+        hasInvalidTableRef(ast.right, database)
+      );
+    case "call":
+      return ast.args.some((arg) => hasInvalidTableRef(arg, database));
+    default:
+      return false;
+  }
+}
+
+function resolveTableField(
+  database: DatabaseData,
+  tableName: string,
+  fieldId: string,
+): Field | null {
+  if (!isKnownTable(tableName, database.name)) return null;
+  return database.fields.find((field) => field.id === fieldId) ?? null;
+}
+
+function tableFieldValues(
+  database: DatabaseData,
+  tableName: string,
+  field: Field,
+  context: EvalContext,
+): FormulaValue[] {
+  const key = `${tableName}\u0000${field.id}`;
+  const scope = scopeFor(context.cache);
+  const cached = scope.lists.get(key);
+  if (cached) return cached;
+  const values: FormulaValue[] = [];
+  for (const row of database.rows) {
+    values.push(readFieldValue(database, row, field, context));
+  }
+  scope.lists.set(key, values);
+  return values;
+}
+
+interface AggregateRange {
+  values: FormulaValue[];
+  rows: (Row | undefined)[];
+  fields: (Field | undefined)[];
+}
+
+function aggregateRange(
+  database: DatabaseData,
+  row: Row,
+  ast: FormulaAst,
+  context: EvalContext,
+): AggregateRange | null {
+  if (ast.kind === "field") {
+    const field = database.fields.find((candidate) => candidate.id === ast.fieldId);
+    if (!field) return null;
+    const values: FormulaValue[] = [];
+    const rows: Row[] = [];
+    for (const target of database.rows) {
+      values.push(readFieldValue(database, target, field, context));
+      rows.push(target);
+    }
+    return { values, rows, fields: values.map(() => field) };
+  }
+  if (ast.kind === "fieldRange") {
+    const fields = ast.fieldIds
+      .map((fieldId) => database.fields.find((candidate) => candidate.id === fieldId))
+      .filter((field): field is Field => Boolean(field));
+    return {
+      values: fields.map((field) => readFieldValue(database, row, field, context)),
+      rows: fields.map(() => row),
+      fields,
+    };
+  }
+  if (ast.kind === "tableField") {
+    const field = resolveTableField(database, ast.tableName, ast.fieldId);
+    if (!field) return null;
+    const values = tableFieldValues(database, ast.tableName, field, context);
+    return {
+      values,
+      rows: database.rows.slice(0, values.length),
+      fields: values.map(() => field),
+    };
+  }
+  if (ast.kind === "tableFieldRange") {
+    const fields = ast.fieldIds
+      .map((fieldId) => resolveTableField(database, ast.tableName, fieldId))
+      .filter((field): field is Field => Boolean(field));
+    if (fields.length === 0) return null;
+    const values: FormulaValue[] = [];
+    const rows: Row[] = [];
+    const rowFields: Field[] = [];
+    for (const target of database.rows) {
+      for (const field of fields) {
+        values.push(readFieldValue(database, target, field, context));
+        rows.push(target);
+        rowFields.push(field);
+      }
+    }
+    return { values, rows, fields: rowFields };
+  }
+  if (ast.kind === "table") {
+    if (!isKnownTable(ast.tableName, database.name)) return null;
+    return {
+      values: database.rows.map(() => null),
+      rows: database.rows,
+      fields: database.rows.map(() => undefined),
+    };
+  }
+  return null;
+}
+
+function operandValues(
+  database: DatabaseData,
+  row: Row,
+  ast: FormulaAst,
+  context: EvalContext,
+): FormulaValue[] | null {
+  if (
+    ast.kind === "fieldRange" ||
+    ast.kind === "tableField" ||
+    ast.kind === "tableFieldRange"
+  ) {
+    return aggregateRange(database, row, ast, context)?.values ?? null;
+  }
+  if (ast.kind === "table") return null;
+  return [evaluateAst(database, row, ast, context)];
+}
+
+function evaluateAggregate(
+  name: string,
+  ast: Extract<FormulaAst, { kind: "call" }>,
+  database: DatabaseData,
+  row: Row,
+  context: EvalContext,
+): FormulaValue {
+  const values: FormulaValue[] = [];
+  for (const arg of ast.args) {
+    const list = operandValues(database, row, arg, context);
+    if (!list) {
+      return hasInvalidTableRef(arg, database) ? "#REF!" : "#VALUE!";
+    }
+    for (const value of list) values.push(value);
+  }
+  return applyFunction(name, values);
+}
+
+function evaluateConditionalAggregate(
+  name: "SUMIF" | "COUNTIF",
+  ast: Extract<FormulaAst, { kind: "call" }>,
+  database: DatabaseData,
+  row: Row,
+  context: EvalContext,
+): FormulaValue {
+  const target = aggregateRange(database, row, ast.args[0], context);
+  if (!target) {
+    return hasInvalidTableRef(ast.args[0], database) ? "#REF!" : "#VALUE!";
+  }
+  if (name === "SUMIF" && target.fields.every((field) => !field)) {
+    return "#VALUE!";
+  }
+  const criteria = ast.args[1];
+  const sumValues =
+    name === "SUMIF" && ast.args.length === 3
+      ? aggregateRange(database, row, ast.args[2], context)?.values ?? null
+      : null;
+  if (name === "SUMIF" && ast.args.length === 3 && !sumValues) return "#VALUE!";
+  let total = 0;
+  let count = 0;
+  for (let index = 0; index < target.values.length; index += 1) {
+    const value = target.values[index] ?? null;
+    const cursorContext: EvalContext = {
+      ...context,
+      cursorRow: target.rows[index],
+      cursorField: target.fields[index],
+      cursorValue: value,
+    };
+    const condition = evaluateAst(database, row, criteria, cursorContext);
+    if (isFormulaError(condition)) return condition;
+    const direct =
+      criteria.kind === "literal" ||
+      criteria.kind === "field" ||
+      criteria.kind === "currentValue" ||
+      criteria.kind === "currentValueField";
+    const matches = direct
+      ? isTruthy(evaluateBinary("=", value, condition))
+      : isTruthy(condition);
+    if (!matches) continue;
+    if (name === "COUNTIF") {
+      count += 1;
+      continue;
+    }
+    const sumValue = sumValues ? (sumValues[index] ?? null) : value;
+    const number = toNumber(sumValue);
+    if (number !== null) total += number;
+  }
+  return name === "COUNTIF" ? count : total;
+}
+
+function evaluateCall(
+  ast: Extract<FormulaAst, { kind: "call" }>,
+  database: DatabaseData,
+  row: Row,
+  context: EvalContext,
+): FormulaValue {
+  if (ast.name === "IF") {
+    const condition = evaluateAst(database, row, ast.args[0], context);
+    if (isFormulaError(condition)) return condition;
+    const branch = isTruthy(condition) ? ast.args[1] : ast.args[2];
+    if (!branch) return isTruthy(condition);
+    return evaluateAst(database, row, branch, context);
+  }
+  if (ast.name === "IFERROR") {
+    const value = evaluateAst(database, row, ast.args[0], context);
+    return isFormulaError(value)
+      ? evaluateAst(database, row, ast.args[1], context)
+      : value;
+  }
+  if (ast.name === "AND" || ast.name === "OR") {
+    const isAnd = ast.name === "AND";
+    for (const arg of ast.args) {
+      const value = evaluateAst(database, row, arg, context);
+      if (isFormulaError(value)) return value;
+      if (isAnd && !isTruthy(value)) return false;
+      if (!isAnd && isTruthy(value)) return true;
+    }
+    return isAnd;
+  }
+  if (ast.name === "IFS") {
+    for (let index = 0; index + 1 < ast.args.length; index += 2) {
+      const condition = evaluateAst(database, row, ast.args[index], context);
+      if (isFormulaError(condition)) return condition;
+      if (isTruthy(condition)) {
+        return evaluateAst(database, row, ast.args[index + 1], context);
+      }
+    }
+    return "#N/A";
+  }
+  if (ast.name === "SUMIF" || ast.name === "COUNTIF") {
+    return evaluateConditionalAggregate(ast.name, ast, database, row, context);
+  }
+  if (
+    ast.name === "SUM" ||
+    ast.name === "AVERAGE" ||
+    ast.name === "MIN" ||
+    ast.name === "MAX" ||
+    ast.name === "COUNT" ||
+    ast.name === "COUNTA"
+  ) {
+    return evaluateAggregate(ast.name, ast, database, row, context);
+  }
+  const args = ast.args.map((arg) =>
+    evaluateAst(database, row, arg, context),
+  );
+  const error = args.find(isFormulaError);
+  if (error) return error;
+  const result = applyFunction(ast.name, args);
+  return typeof result === "number" && !Number.isFinite(result) ? "#NUM!" : result;
+}
+
 function applyFunction(name: string, args: FormulaValue[]): FormulaValue {
   switch (name) {
     case "SUM": {
-      const values = numberArgs(args);
-      return values.reduce((sum, value) => sum + value, 0);
+      let total = 0;
+      for (const value of args) {
+        const number = toNumber(value);
+        if (number !== null) total += number;
+      }
+      return total;
     }
     case "AVERAGE": {
-      const values = numberArgs(args);
-      return values.length === 0 ? "#DIV/0!" : values.reduce((sum, value) => sum + value, 0) / values.length;
+      let total = 0;
+      let count = 0;
+      for (const value of args) {
+        const number = toNumber(value);
+        if (number !== null) {
+          total += number;
+          count += 1;
+        }
+      }
+      return count === 0 ? "#DIV/0!" : total / count;
     }
     case "MIN": {
-      const values = numberArgs(args);
-      return values.length === 0 ? 0 : Math.min(...values);
+      let result: number | null = null;
+      for (const value of args) {
+        const number = toNumber(value);
+        if (number !== null && (result === null || number < result)) result = number;
+      }
+      return result ?? 0;
     }
     case "MAX": {
-      const values = numberArgs(args);
-      return values.length === 0 ? 0 : Math.max(...values);
+      let result: number | null = null;
+      for (const value of args) {
+        const number = toNumber(value);
+        if (number !== null && (result === null || number > result)) result = number;
+      }
+      return result ?? 0;
     }
-    case "COUNT":
-      return numberArgs(args).length;
-    case "COUNTA":
-      return args.filter((value) => value !== null && value !== "").length;
+    case "COUNT": {
+      let count = 0;
+      for (const value of args) {
+        if (toNumber(value) !== null) count += 1;
+      }
+      return count;
+    }
+    case "COUNTA": {
+      let count = 0;
+      for (const value of args) {
+        if (value !== null && value !== "") count += 1;
+      }
+      return count;
+    }
     case "ABS":
       return Math.abs(toNumber(args[0]) ?? 0);
     case "CEILING": {
@@ -872,7 +1466,7 @@ function evaluateAst(
   database: DatabaseData,
   row: Row,
   ast: FormulaAst,
-  context: Required<FormulaContext>,
+  context: EvalContext,
 ): FormulaValue {
   switch (ast.kind) {
     case "literal":
@@ -881,6 +1475,21 @@ function evaluateAst(
       const field = database.fields.find((candidate) => candidate.id === ast.fieldId);
       return field ? readFieldValue(database, row, field, context) : "#N/A";
     }
+    case "currentValue":
+      return context.cursorValue ?? null;
+    case "currentValueField": {
+      if (!context.cursorRow) return "#VALUE!";
+      const field = database.fields.find((candidate) => candidate.id === ast.fieldId);
+      return field
+        ? readFieldValue(database, context.cursorRow, field, context)
+        : "#N/A";
+    }
+    case "fieldRange":
+    case "tableField":
+    case "tableFieldRange":
+      return "#VALUE!";
+    case "table":
+      return isKnownTable(ast.tableName, database.name) ? "#VALUE!" : "#REF!";
     case "unary": {
       const value = evaluateAst(database, row, ast.operand, context);
       if (ast.operator === "!") return !isTruthy(value);
@@ -906,99 +1515,109 @@ function evaluateAst(
       return evaluateBinary(ast.operator, left, right);
     }
     case "call": {
-      if (ast.name === "IF") {
-        const condition = evaluateAst(database, row, ast.args[0], context);
-        if (isFormulaError(condition)) return condition;
-        const branch = isTruthy(condition) ? ast.args[1] : ast.args[2];
-        if (!branch) return isTruthy(condition);
-        return evaluateAst(database, row, branch, context);
+      const scope = scopeFor(context.cache);
+      const cacheable = !dependsOnCurrentRow(ast, scope);
+      if (cacheable && scope.calls.has(ast)) {
+        return scope.calls.get(ast) ?? null;
       }
-      if (ast.name === "IFERROR") {
-        const value = evaluateAst(database, row, ast.args[0], context);
-        return isFormulaError(value) ? evaluateAst(database, row, ast.args[1], context) : value;
-      }
-      if (ast.name === "AND" || ast.name === "OR") {
-        const isAnd = ast.name === "AND";
-        for (const arg of ast.args) {
-          const value = evaluateAst(database, row, arg, context);
-          if (isFormulaError(value)) return value;
-          if (isAnd && !isTruthy(value)) return false;
-          if (!isAnd && isTruthy(value)) return true;
-        }
-        return isAnd;
-      }
-      if (ast.name === "IFS") {
-        for (let index = 0; index + 1 < ast.args.length; index += 2) {
-          const condition = evaluateAst(database, row, ast.args[index], context);
-          if (isFormulaError(condition)) return condition;
-          if (isTruthy(condition)) {
-            return evaluateAst(database, row, ast.args[index + 1], context);
-          }
-        }
-        return "#N/A";
-      }
-      const args = ast.args.map((arg) => evaluateAst(database, row, arg, context));
-      const error = args.find(isFormulaError);
-      if (error) return error;
-      const result = applyFunction(ast.name, args);
-      return typeof result === "number" && !Number.isFinite(result) ? "#NUM!" : result;
+      const result = evaluateCall(ast, database, row, context);
+      if (cacheable && !isFormulaError(result)) scope.calls.set(ast, result);
+      return result;
     }
   }
 }
 
-function astIsVolatile(ast: FormulaAst, fields: Field[], seen: Set<string>): boolean {
+function astIsVolatile(
+  ast: FormulaAst,
+  fields: Field[],
+  seen: Set<string>,
+  tableName?: string,
+): boolean {
   switch (ast.kind) {
     case "call":
       if (ast.name === "TODAY" || ast.name === "NOW") return true;
-      return ast.args.some((arg) => astIsVolatile(arg, fields, seen));
-    case "field": {
+      return ast.args.some((arg) => astIsVolatile(arg, fields, seen, tableName));
+    case "field":
+    case "tableField":
+    case "currentValueField": {
       if (seen.has(ast.fieldId)) return false;
       seen.add(ast.fieldId);
       const field = fields.find((candidate) => candidate.id === ast.fieldId);
       if (!field || field.type !== "formula") return false;
       try {
-        return astIsVolatile(compiledFieldAst(field, fields), fields, seen);
+        return astIsVolatile(compiledFieldAst(field, fields, tableName), fields, seen, tableName);
       } catch {
         return false;
       }
     }
+    case "fieldRange":
+    case "tableFieldRange":
+      return ast.fieldIds.some((fieldId) => {
+        if (seen.has(fieldId)) return false;
+        seen.add(fieldId);
+        const field = fields.find((candidate) => candidate.id === fieldId);
+        if (!field || field.type !== "formula") return false;
+        try {
+          return astIsVolatile(compiledFieldAst(field, fields, tableName), fields, seen, tableName);
+        } catch {
+          return false;
+        }
+      });
     case "unary":
-      return astIsVolatile(ast.operand, fields, seen);
+      return astIsVolatile(ast.operand, fields, seen, tableName);
     case "binary":
-      return astIsVolatile(ast.left, fields, seen) || astIsVolatile(ast.right, fields, seen);
+      return (
+        astIsVolatile(ast.left, fields, seen, tableName) ||
+        astIsVolatile(ast.right, fields, seen, tableName)
+      );
     default:
       return false;
   }
 }
 
-function compiledFieldAst(field: FormulaField, fields: readonly Field[]): FormulaAst {
+function compiledFieldAst(
+  field: FormulaField,
+  fields: readonly Field[],
+  tableName?: string,
+): FormulaAst {
   let cache = fieldAstCache.get(fields);
   if (!cache) {
     cache = new Map();
     fieldAstCache.set(fields, cache);
   }
-  const cached = cache.get(field.id);
+  const key = `${field.id}\u0000${tableName ?? ""}`;
+  const cached = cache.get(key);
   if (cached && cached.expression === field.config.expression) return cached.ast;
-  const ast = parseFormula(field.config.expression, fields);
-  cache.set(field.id, { expression: field.config.expression, ast });
+  const ast = parseFormula(field.config.expression, fields, tableName);
+  cache.set(key, { expression: field.config.expression, ast });
   return ast;
 }
 
-function formulaIsVolatile(field: FormulaField, fields: Field[]): boolean {
+function formulaIsVolatile(
+  field: FormulaField,
+  fields: Field[],
+  tableName?: string,
+): boolean {
   let cache = fieldVolatileCache.get(fields);
   if (!cache) {
     cache = new Map();
     fieldVolatileCache.set(fields, cache);
   }
-  const cached = cache.get(field.id);
+  const key = `${field.id}\u0000${tableName ?? ""}`;
+  const cached = cache.get(key);
   if (cached && cached.expression === field.config.expression) return cached.volatile;
   let volatile = false;
   try {
-    volatile = astIsVolatile(compiledFieldAst(field, fields), fields, new Set());
+    volatile = astIsVolatile(
+      compiledFieldAst(field, fields, tableName),
+      fields,
+      new Set(),
+      tableName,
+    );
   } catch {
     volatile = false;
   }
-  cache.set(field.id, { expression: field.config.expression, volatile });
+  cache.set(key, { expression: field.config.expression, volatile });
   return volatile;
 }
 
@@ -1012,7 +1631,7 @@ export function formulaValueOf(
   const field = database.fields.find((candidate) => candidate.id === fieldId);
   if (!field || field.type !== "formula") return null;
   const key = `${row.id}\u0000${fieldId}`;
-  const volatile = formulaIsVolatile(field, database.fields);
+  const volatile = formulaIsVolatile(field, database.fields, database.name);
   const cached = cache.get(key);
   if (!volatile && cached !== undefined) return cached;
   if (visiting.has(fieldId)) {
@@ -1027,7 +1646,7 @@ export function formulaValueOf(
   visiting.add(fieldId);
   let result: FormulaValue;
   try {
-    const ast = compiledFieldAst(field, database.fields);
+    const ast = compiledFieldAst(field, database.fields, database.name);
     result = evaluateAst(database, row, ast, { cache, visiting });
   } catch {
     result = "#ERROR!";

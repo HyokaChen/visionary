@@ -9,6 +9,7 @@ import {
 } from "./localStore.js";
 
 import type { DocSelectionPresence } from "./docPresence.js";
+import { mergePeople, type DirectoryPerson } from "@/people/directory";
 
 export type ConnectionState = "connecting" | "connected" | "disconnected";
 
@@ -25,13 +26,14 @@ export interface PresenceTarget {
 
 export interface PeerPresence {
   peerId: string;
+  userId: string;
   name: string;
   color: string;
   target: PresenceTarget | null;
 }
 
 interface PresenceRecord {
-  user: { name: string; color: string };
+  user: { id?: string; name: string; color: string };
   target: PresenceTarget | null;
 }
 
@@ -41,22 +43,29 @@ export interface CollabSessionOptions {
   onPeers: (peers: PeerPresence[]) => void;
 }
 
+const ID_KEY = "visionary.user.id";
 const NAME_KEY = "visionary.user.name";
 const COLOR_KEY = "visionary.user.color";
 const CHECKPOINT_INTERVAL = 100;
 const PRESENCE_TTL = 60_000;
 const PRESENCE_HEARTBEAT = 15_000;
 
-export function localIdentity(): { name: string; color: string } {
+export function localIdentity(): { id: string; name: string; color: string } {
+  const storedId = localStorage.getItem(ID_KEY);
   const storedName = localStorage.getItem(NAME_KEY);
   const storedColor = localStorage.getItem(COLOR_KEY);
-  if (storedName && storedColor) return { name: storedName, color: storedColor };
-  const name = `Guest ${Math.floor(Math.random() * 900 + 100)}`;
+  if (storedId && storedName && storedColor) {
+    return { id: storedId, name: storedName, color: storedColor };
+  }
+  const id = storedId ?? crypto.randomUUID();
+  const name = storedName ?? `Guest ${Math.floor(Math.random() * 900 + 100)}`;
   const palette = ["#0D9488", "#4F46E5", "#C2410C", "#7C3AED", "#0369A1", "#BE123C"];
-  const color = palette[Math.floor(Math.random() * palette.length)];
+  const color =
+    storedColor ?? palette[Math.floor(Math.random() * palette.length)];
+  localStorage.setItem(ID_KEY, id);
   localStorage.setItem(NAME_KEY, name);
   localStorage.setItem(COLOR_KEY, color);
-  return { name, color };
+  return { id, name, color };
 }
 
 export class CollabSession {
@@ -226,6 +235,21 @@ export class CollabSession {
     this.setPresence(target);
   }
 
+  directory(): DirectoryPerson[] {
+    const records = this.store.getAllStates() as Record<string, PresenceRecord | undefined>;
+    const people: DirectoryPerson[] = [
+      { id: this.identity.id, name: this.identity.name, color: this.identity.color },
+    ];
+    for (const record of Object.values(records)) {
+      const user = record?.user;
+      if (!user) continue;
+      if (typeof user.id === "string" && typeof user.name === "string" && user.name.trim()) {
+        people.push({ id: user.id, name: user.name.trim(), color: user.color });
+      }
+    }
+    return mergePeople(people);
+  }
+
   private emitPeers(): void {
     const records = this.store.getAllStates() as Record<string, PresenceRecord | undefined>;
     const peers: PeerPresence[] = [];
@@ -237,6 +261,10 @@ export class CollabSession {
       const name = typeof record.user?.name === "string" ? record.user.name.trim() : "";
       peers.push({
         peerId,
+        userId:
+          typeof record.user?.id === "string" && record.user.id
+            ? record.user.id
+            : peerId,
         name: name || "Anonymous",
         color,
         target: record.target ?? null,

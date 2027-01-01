@@ -94,6 +94,96 @@ test("database parity fields, fill handle and record values", async ({ page, req
   await expect(page.locator(".record-fields li", { hasText: "Reference" })).toContainText("Spec");
 });
 
+test("formula ranges and the people directory work end to end", async ({ page, request }) => {
+  const id = await createDatabase(request, "Range database");
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+
+  for (let index = 0; index < 3; index += 1) {
+    await page.getByRole("button", { name: "New record" }).click();
+  }
+  await expect(page.locator(".database-status")).toContainText("3 records");
+
+  await page.getByRole("button", { name: "Show and hide fields" }).click();
+  await addField(page, "Number", "Score");
+  await addField(
+    page,
+    "Formula",
+    "All scores",
+    "SUM([数据表].[Score])",
+  );
+  await addField(
+    page,
+    "Formula",
+    "Big scores",
+    "SUMIF([Score], CurrentValue > 50)",
+  );
+  await addField(
+    page,
+    "Formula",
+    "Big count",
+    "COUNTIF([Score], CurrentValue > 50)",
+  );
+  await addField(page, "People", "Owner");
+  await page.keyboard.press("Escape");
+
+  const canvas = page.locator("canvas");
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("database canvas has no box");
+  const cell = (column: number, row: number) => ({
+    x: box.x + 40 + 48 + column * 160 + 80,
+    y: box.y + 104 + 58 + 40 + row * 36 + 18,
+  });
+
+  await page.mouse.click(box.x + 20, box.y + 560);
+  for (const [row, name, score] of [
+    [0, "Alpha", "100"],
+    [1, "Beta", "40"],
+    [2, "Gamma", "0"],
+  ] as const) {
+    await page.mouse.click(cell(0, row).x, cell(0, row).y);
+    await page.keyboard.type(name);
+    await page.keyboard.press("Enter");
+    await page.mouse.click(cell(2, row).x, cell(2, row).y);
+    await page.keyboard.type(score);
+    await page.keyboard.press("Enter");
+  }
+
+  await page.mouse.click(cell(0, 0).x, cell(0, 0).y);
+  await page.getByRole("button", { name: "Open record details" }).click();
+  await expect(page.locator('.record-fields input[aria-label="Score"]')).toHaveValue("100");
+  await expect(
+    page.locator(".record-fields li", { hasText: "All scores" }).locator(".record-formula"),
+  ).toHaveText("140");
+  await expect(
+    page.locator(".record-fields li", { hasText: "Big scores" }).locator(".record-formula"),
+  ).toHaveText("100");
+  await expect(
+    page.locator(".record-fields li", { hasText: "Big count" }).locator(".record-formula"),
+  ).toHaveText("1");
+  await page.getByRole("button", { name: "Close record details" }).click();
+  await expect(page.locator(".record-panel")).toHaveCount(0);
+
+  await page.mouse.click(cell(6, 0).x, cell(6, 0).y);
+  const cellPopover = page.locator(".cell-popover");
+  await expect(cellPopover).toBeVisible();
+  await cellPopover.getByLabel("Person name").fill("Ada");
+  await cellPopover.getByRole("button", { name: "Add", exact: true }).click();
+  await cellPopover.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(cellPopover).toHaveCount(0);
+
+  await page.mouse.click(cell(6, 1).x, cell(6, 1).y);
+  await expect(cellPopover).toBeVisible();
+  await expect(cellPopover.locator(".person-suggestions")).toContainText("Ada");
+  await cellPopover.locator(".person-suggestions .person-option", { hasText: "Ada" }).click();
+  await cellPopover.getByRole("button", { name: "Apply", exact: true }).click();
+  await expect(cellPopover).toHaveCount(0);
+
+  await page.mouse.click(cell(0, 1).x, cell(0, 1).y);
+  await page.getByRole("button", { name: "Open record details" }).click();
+  await expect(page.locator(".record-fields li", { hasText: "Owner" })).toContainText("Ada");
+});
+
 test("frozen columns stay fixed while the grid scrolls", async ({ page, request }) => {
   const id = await createDatabase(request, "Freeze database");
   await page.goto(`/d/${id}`);

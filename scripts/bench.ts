@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import {
+  formulaValueOf,
   projectRows,
   type DatabaseData,
   type Field,
@@ -82,6 +83,38 @@ const database1k = makeDatabase(1_000);
 const database10k = makeDatabase(10_000);
 measure("1k rows", 60, () => projectRows(database1k, view, { query: "row 1" }));
 measure("10k rows", 20, () => projectRows(database10k, view, { query: "row 1" }));
+
+const formulaFields: Field[] = [
+  ...fields,
+  {
+    id: "column-total",
+    name: "Column total",
+    type: "formula",
+    config: { expression: "SUM([数据表].[Score])" },
+  },
+  {
+    id: "big-total",
+    name: "Big total",
+    type: "formula",
+    config: { expression: "SUMIF([Score], CurrentValue >= 50)" },
+  },
+];
+function makeFormulaDatabase(count: number): DatabaseData {
+  const base = makeDatabase(count);
+  return { ...base, fields: formulaFields, views: [] };
+}
+function evaluateFormulaRows(database: DatabaseData): void {
+  const cache = new Map<string, string | number | boolean | null>();
+  for (const row of database.rows) {
+    formulaValueOf(database, row, "column-total", cache);
+    formulaValueOf(database, row, "big-total", cache);
+  }
+}
+console.log("\nformula ranges: SUM(whole column) + SUMIF(CurrentValue)");
+const formula1k = makeFormulaDatabase(1_000);
+const formula10k = makeFormulaDatabase(10_000);
+measure("1k rows x 2 formulas", 60, () => evaluateFormulaRows(formula1k));
+measure("10k rows x 2 formulas", 20, () => evaluateFormulaRows(formula10k));
 
 console.log("\nrich-text layout: 800px, body 16px, sans");
 const style = canvasVariantStyle("body", 16, "sans", "left", 800);

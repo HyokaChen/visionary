@@ -1427,7 +1427,7 @@ export class DocumentEditor implements TextInputHost {
         end: target.end,
         quote: target.quote,
         body: text,
-        authorId: this.doc.peerIdStr,
+        authorId: user.id,
         authorName: user.name,
       });
     } catch (error) {

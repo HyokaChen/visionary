@@ -68,6 +68,13 @@ import {
   type RowMenuRequest,
 } from "@/editor/DatabaseEditor";
 import PromptDialog from "@/components/PromptDialog.vue";
+import {
+  loadPeopleDirectory,
+  mergePeople,
+  rememberPeople,
+  rememberPerson,
+  type DirectoryPerson,
+} from "@/people/directory";
 import { restoreFocus, shouldUseGlobalShortcut } from "@/interaction/keyboard";
 
 const props = defineProps<{
@@ -93,6 +100,7 @@ const quickQueryInput = useTemplateRef<HTMLInputElement>("quickQueryInput");
 const selectSearchInput = useTemplateRef<HTMLInputElement>("selectSearchInput");
 const state = shallowReactive<DatabaseUiState>({
   databaseName: "",
+  tableName: "",
   views: [],
   activeViewId: "",
   viewType: null,
@@ -143,8 +151,9 @@ const recordMenuOpen = ref(false);
 const addFieldOpen = ref(false);
 const cellMenu = ref<CellMenuRequest | null>(null);
 const selectQuery = ref("");
-const personQuery = ref("");
-const personSelection = ref<PersonValue[]>([]);
+ const personQuery = ref("");
+ const personSelection = ref<PersonValue[]>([]);
+const peopleDirectory = ref<DirectoryPerson[]>([]);
 const linkText = ref("");
 const linkUrl = ref("");
 const cellError = ref("");
@@ -337,6 +346,21 @@ const selectOptions = computed(() => {
   return needle
     ? field.config.options.filter((option) => option.label.toLowerCase().includes(needle))
     : field.config.options;
+});
+const personOptions = computed(() => {
+  const needle = personQuery.value.trim().toLowerCase();
+  const selectedIds = new Set(personSelection.value.map((person) => person.id));
+  const selectedNames = new Set(
+    personSelection.value.map((person) => person.name.toLowerCase()),
+  );
+  return peopleDirectory.value
+    .filter(
+      (person) =>
+        !selectedIds.has(person.id) &&
+        !selectedNames.has(person.name.toLowerCase()) &&
+        (!needle || person.name.toLowerCase().includes(needle)),
+    )
+    .slice(0, 8);
 });
 const createSelectLabel = computed(() => selectQuery.value.trim().slice(0, 50));
 const canCreateSelectOption = computed(() => {
@@ -927,7 +951,7 @@ function saveFormulaExpression(field: Field, event: Event): void {
   if (field.type !== "formula") return;
   const expression = (event.target as HTMLTextAreaElement).value.trim();
   if (expression.length > 0) {
-    const error = validateFormula(expression, state.fields, field.id);
+    const error = validateFormula(expression, state.fields, field.id, state.tableName);
     if (error) {
       fieldConfigError.value = error;
       return;
@@ -1046,7 +1070,7 @@ function addField() {
   const name = newFieldName.value.trim() || fieldTypeLabel(type);
   const expression = newFieldExpression.value.trim();
   if (type === "formula" && expression.length > 0) {
-    const error = validateFormula(expression, state.fields);
+    const error = validateFormula(expression, state.fields, undefined, state.tableName);
     if (error) {
       newFieldError.value = error;
       return;
@@ -1092,12 +1116,21 @@ function openCellMenu(request: CellMenuRequest): void {
   } else if (request.kind === "person" || request.kind === "form-person") {
     personSelection.value = [...request.value];
     personQuery.value = "";
+    refreshPeopleDirectory();
   } else if (request.kind === "link" || request.kind === "form-link") {
     linkText.value = request.value?.text ?? "";
     linkUrl.value = request.value?.url ?? "";
   } else {
     dateValue.value = request.value ?? "";
   }
+}
+
+function refreshPeopleDirectory(): void {
+  const live = props.session.directory();
+  const database = editor?.peopleDirectory() ?? [];
+  const stored = loadPeopleDirectory();
+  peopleDirectory.value = mergePeople(live, database, stored, personSelection.value);
+  rememberPeople([...live, ...database]);
 }
 
 function openFieldMenu(request: FieldMenuRequest): void {
@@ -1358,21 +1391,39 @@ function removeAttachmentFile(rowId: string, fieldId: string, attachmentId: stri
   editor?.removeAttachment(rowId, fieldId, attachmentId);
 }
 
+function addPerson(person: DirectoryPerson): void {
+  const field = cellField.value;
+  if (!field || field.type !== "person") return;
+  if (
+    personSelection.value.some(
+      (selected) =>
+        selected.id === person.id ||
+        selected.name.toLowerCase() === person.name.toLowerCase(),
+    )
+  ) {
+    personQuery.value = "";
+    return;
+  }
+  personSelection.value = field.config.multiple
+    ? [...personSelection.value, person].slice(0, 50)
+    : [person];
+  personQuery.value = "";
+  if (!peopleDirectory.value.some((candidate) => candidate.id === person.id)) {
+    peopleDirectory.value = mergePeople(peopleDirectory.value, [person]);
+  }
+}
+
 function addPersonFromQuery(): void {
   const request = cellMenu.value;
   const field = cellField.value;
   if (request?.kind !== "person" || field?.type !== "person") return;
   const name = personQuery.value.trim();
   if (!name) return;
-  if (personSelection.value.some((person) => person.name.toLowerCase() === name.toLowerCase())) {
-    personQuery.value = "";
-    return;
-  }
-  const person = { id: crypto.randomUUID(), name };
-  personSelection.value = field.config.multiple
-    ? [...personSelection.value, person].slice(0, 50)
-    : [person];
-  personQuery.value = "";
+  const existing = peopleDirectory.value.find(
+    (person) => person.name.toLowerCase() === name.toLowerCase(),
+  );
+  const person = existing ?? rememberPerson(name);
+  if (person) addPerson(person);
 }
 
 function removePerson(personId: string): void {
@@ -1393,6 +1444,7 @@ function applyPeople(): void {
   const value = field.config.multiple
     ? personSelection.value
     : (personSelection.value[0] ?? null);
+  rememberPeople(personSelection.value);
   if (request.kind === "person") {
     editor?.setCellValue(request.rowId, request.fieldId, value);
   } else {
@@ -2133,7 +2185,7 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
             v-model="newFieldExpression"
             class="formula-input"
             rows="2"
-            placeholder="SUM({Amount})"
+            placeholder="SUMIF([Amount], CurrentValue > 50)"
             aria-label="Formula expression"
             spellcheck="false"
           />
@@ -2385,7 +2437,11 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           </label>
         </div>
         <div v-else-if="fieldConfigField.type === 'formula'" class="field-config-section">
-          <p class="config-note">Reference fields as <code>{Field name}</code>. Formula fields are calculated and never stored.</p>
+          <p class="config-note">
+            Use <code>[Field]</code> for this row, <code>[Start]:[End]</code> for a field range,
+            and <code>[数据表].[Field]</code> for a whole column. <code>SUMIF</code> /
+            <code>COUNTIF</code> read each range item through <code>CurrentValue</code>.
+          </p>
           <textarea
             class="formula-input"
             rows="4"
@@ -2502,12 +2558,27 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <input
             v-model="personQuery"
             type="text"
-            placeholder="Name"
+            placeholder="Search directory or add a name"
             aria-label="Person name"
             @keydown.enter.prevent="addPersonFromQuery"
           />
           <button type="button" class="primary" :disabled="!personQuery.trim()" @click="addPersonFromQuery">
             <Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add
+          </button>
+        </div>
+        <div v-if="personOptions.length" class="person-suggestions">
+          <button
+            v-for="person in personOptions"
+            :key="person.id"
+            type="button"
+            class="option-row person-option"
+            @click="addPerson(person)"
+          >
+            <span
+              class="person-avatar"
+              :style="person.color ? { background: person.color, color: '#fff' } : undefined"
+            >{{ person.name.slice(0, 1).toUpperCase() }}</span>
+            <span>{{ person.name }}</span>
           </button>
         </div>
         <div class="popover-actions">
@@ -3946,6 +4017,20 @@ button:disabled {
  .person-list .icon {
    margin-left: auto;
  }
+.person-suggestions {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0;
+}
+.person-suggestions .person-option {
+  width: 100%;
+  text-align: left;
+}
+.person-suggestions .person-avatar {
+  width: 18px;
+  height: 18px;
+  font-size: 8px;
+}
  .record-formula {
    display: block;
    padding: 5px 0;
