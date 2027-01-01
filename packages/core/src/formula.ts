@@ -861,15 +861,6 @@ function roundTo(value: number, precision: number, mode: "round" | "up" | "down"
   return rounded / factor;
 }
 
-function numberArgs(values: FormulaValue[]): number[] {
-  const result: number[] = [];
-  for (const value of values) {
-    const number = toNumber(value);
-    if (number !== null) result.push(number);
-  }
-  return result;
-}
-
 interface FormulaScope {
   calls: Map<FormulaAst, FormulaValue>;
   lists: Map<string, FormulaValue[]>;
@@ -889,6 +880,15 @@ function scopeFor(cache: Map<string, FormulaValue>): FormulaScope {
     scopeByCache.set(cache, scope);
   }
   return scope;
+}
+
+function isColumnRef(ast: FormulaAst): boolean {
+  return (
+    ast.kind === "field" ||
+    ast.kind === "tableField" ||
+    ast.kind === "tableFieldRange" ||
+    ast.kind === "table"
+  );
 }
 
 function dependsOnCurrentRow(ast: FormulaAst, scope: FormulaScope): boolean {
@@ -921,10 +921,14 @@ function dependsOnCurrentRow(ast: FormulaAst, scope: FormulaScope): boolean {
         result = true;
         break;
       }
-      const start = ast.name === "SUMIF" || ast.name === "COUNTIF" ? 1 : 0;
-      result = ast.args
-        .slice(start)
-        .some((arg) => dependsOnCurrentRow(arg, scope));
+      const columnTarget =
+        (ast.name === "SUMIF" || ast.name === "COUNTIF") &&
+        ast.args.length > 0 &&
+        isColumnRef(ast.args[0]);
+      result = ast.args.some(
+        (arg, index) =>
+          !(columnTarget && index === 0) && dependsOnCurrentRow(arg, scope),
+      );
       break;
     }
   }
@@ -961,6 +965,23 @@ function resolveTableField(
   return database.fields.find((field) => field.id === fieldId) ?? null;
 }
 
+function fieldColumnValues(
+  database: DatabaseData,
+  field: Field,
+  context: EvalContext,
+): FormulaValue[] {
+  const key = `field\u0000${field.id}`;
+  const scope = scopeFor(context.cache);
+  const cached = scope.lists.get(key);
+  if (cached) return cached;
+  const values: FormulaValue[] = [];
+  for (const row of database.rows) {
+    values.push(readFieldValue(database, row, field, context));
+  }
+  scope.lists.set(key, values);
+  return values;
+}
+
 function tableFieldValues(
   database: DatabaseData,
   tableName: string,
@@ -994,13 +1015,8 @@ function aggregateRange(
   if (ast.kind === "field") {
     const field = database.fields.find((candidate) => candidate.id === ast.fieldId);
     if (!field) return null;
-    const values: FormulaValue[] = [];
-    const rows: Row[] = [];
-    for (const target of database.rows) {
-      values.push(readFieldValue(database, target, field, context));
-      rows.push(target);
-    }
-    return { values, rows, fields: values.map(() => field) };
+    const values = fieldColumnValues(database, field, context);
+    return { values, rows: database.rows, fields: values.map(() => field) };
   }
   if (ast.kind === "fieldRange") {
     const fields = ast.fieldIds
@@ -1018,7 +1034,7 @@ function aggregateRange(
     const values = tableFieldValues(database, ast.tableName, field, context);
     return {
       values,
-      rows: database.rows.slice(0, values.length),
+      rows: database.rows,
       fields: values.map(() => field),
     };
   }
@@ -1516,7 +1532,8 @@ function evaluateAst(
     }
     case "call": {
       const scope = scopeFor(context.cache);
-      const cacheable = !dependsOnCurrentRow(ast, scope);
+      const cacheable =
+        context.cursorRow === undefined && !dependsOnCurrentRow(ast, scope);
       if (cacheable && scope.calls.has(ast)) {
         return scope.calls.get(ast) ?? null;
       }

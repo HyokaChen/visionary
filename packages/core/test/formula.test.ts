@@ -104,6 +104,24 @@ const fields: Field[] = [
     type: "formula",
     config: { expression: "SUM([Missing].[Amount])" },
   },
+  {
+    id: "countif-len",
+    name: "Count if length",
+    type: "formula",
+    config: { expression: "COUNTIF([Name], LEN(CurrentValue) = 4)" },
+  },
+  {
+    id: "countif-upper",
+    name: "Count if upper",
+    type: "formula",
+    config: { expression: 'COUNTIF([Name], UPPER(CurrentValue) = "BETA")' },
+  },
+  {
+    id: "sumif-range",
+    name: "Sum if range",
+    type: "formula",
+    config: { expression: "SUMIF([Amount]:[Qty], CurrentValue > 0)" },
+  },
 ];
 
 const rows: Row[] = [
@@ -243,6 +261,21 @@ describe("formula engine", () => {
     expect(formulaValueOf(data, rows[0], "countif-method")).toBe(2);
     expect(formulaValueOf(data, rows[0], "column-sum-method")).toBe(140);
     expect(formulaValueOf(data, rows[0], "missing-table")).toBe("#REF!");
+  });
+
+  it("does not share cursor-dependent call results across range items", () => {
+    const data = database();
+    const cache = new Map<string, string | number | boolean | null>();
+    expect(formulaValueOf(data, rows[0], "countif-len", cache)).toBe(1);
+    expect(formulaValueOf(data, rows[0], "countif-upper", cache)).toBe(1);
+  });
+
+  it("keeps row-range SUMIF results distinct with a shared cache", () => {
+    const data = database();
+    const cache = new Map<string, string | number | boolean | null>();
+    expect(formulaValueOf(data, rows[0], "sumif-range", cache)).toBe(102);
+    expect(formulaValueOf(data, rows[1], "sumif-range", cache)).toBe(46);
+    expect(formulaValueOf(data, rows[2], "sumif-range", cache)).toBe(0);
   });
 
   it("rejects references to a different table", () => {

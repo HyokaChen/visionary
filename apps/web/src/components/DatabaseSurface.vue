@@ -1404,9 +1404,10 @@ function addPerson(person: DirectoryPerson): void {
     personQuery.value = "";
     return;
   }
+  const value: PersonValue = { id: person.id, name: person.name };
   personSelection.value = field.config.multiple
-    ? [...personSelection.value, person].slice(0, 50)
-    : [person];
+    ? [...personSelection.value, value].slice(0, 50)
+    : [value];
   personQuery.value = "";
   if (!peopleDirectory.value.some((candidate) => candidate.id === person.id)) {
     peopleDirectory.value = mergePeople(peopleDirectory.value, [person]);
