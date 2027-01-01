@@ -31,6 +31,51 @@ test("desktop panel state survives a compact breakpoint", async ({ page, request
   await expect(surface).toHaveClass(/rail-collapsed/);
 });
 
+test.describe("touch layout", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test("database cell editor becomes a reachable bottom sheet", async ({ page, request }) => {
+    const id = await createDocument(request, "database", "Touch database");
+    await page.goto(`/d/${id}`);
+    await expect(page.locator(".database-status")).toContainText("2 fields");
+    await page.getByRole("button", { name: "New record" }).click();
+    await expect(page.locator(".database-status")).toContainText("1 record");
+    await page.waitForTimeout(200);
+    const canvas = page.locator("canvas");
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("database canvas has no box");
+    await page.touchscreen.tap(box.x + 300, box.y + 220);
+    const popover = page.locator(".cell-popover");
+    await expect(popover).toBeVisible();
+    const popoverBox = await popover.boundingBox();
+    expect(popoverBox?.x ?? -1).toBeGreaterThanOrEqual(0);
+    expect((popoverBox?.x ?? 0) + (popoverBox?.width ?? 0)).toBeLessThanOrEqual(390);
+    expect((popoverBox?.y ?? 0) + (popoverBox?.height ?? 0)).toBeLessThanOrEqual(844);
+    expect(popoverBox?.width ?? 0).toBeGreaterThan(330);
+  });
+
+  test("double tap opens in-cell text editing", async ({ page, request }) => {
+    const id = await createDocument(request, "database", "Touch edit database");
+    await page.goto(`/d/${id}`);
+    await expect(page.locator(".database-status")).toContainText("2 fields");
+    await page.getByRole("button", { name: "New record" }).click();
+    await expect(page.locator(".database-status")).toContainText("1 record");
+    await page.waitForTimeout(200);
+    const canvas = page.locator("canvas");
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("database canvas has no box");
+    const point = { x: box.x + 140, y: box.y + 220 };
+    await page.touchscreen.tap(point.x, point.y);
+    await page.waitForTimeout(80);
+    await page.touchscreen.tap(point.x, point.y);
+    await page.keyboard.type("Touch row");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("button", { name: "Open record details" })).toBeVisible();
+    await page.getByRole("button", { name: "Open record details" }).click();
+    await expect(page.locator('.record-fields input[aria-label="Name"]')).toHaveValue("Touch row");
+  });
+});
+
 test.describe("compact layout", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 

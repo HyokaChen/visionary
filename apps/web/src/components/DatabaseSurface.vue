@@ -60,9 +60,9 @@ import type {
   ViewType,
 } from "@visionary/core";
 import { validateFormula } from "@visionary/core";
- import type { CollabSession } from "@/collab/session";
- import { searchEnterpriseDirectory, syncEnterpriseDirectory } from "@/api/directory";
- import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
+import type { CollabSession, PeerPresence } from "@/collab/session";
+import { searchEnterpriseDirectory, syncEnterpriseDirectory } from "@/api/directory";
+import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
   DatabaseEditor,
   type CellMenuRequest,
@@ -84,6 +84,7 @@ const props = defineProps<{
   doc: LoroDoc;
   documentId: string;
   session: CollabSession;
+  peers: PeerPresence[];
 }>();
 
 type MenuName =
@@ -406,6 +407,7 @@ onMounted(async () => {
       });
     },
   );
+  editor.setPeers(props.peers);
   editor.setRowMenuHandler((request) => openRowMenu(request));
   editor.setSearchFocusHandler(() => focusQuickQuery());
   filterFieldId.value = state.fields[0]?.id ?? "";
@@ -416,7 +418,12 @@ onMounted(async () => {
   window.addEventListener("resize", syncViewport);
 });
 
- onBeforeUnmount(() => {
+watch(
+  () => props.peers,
+  (peers) => editor?.setPeers(peers),
+);
+
+onBeforeUnmount(() => {
    if (toastTimer) window.clearTimeout(toastTimer);
    if (directoryTimer !== null) window.clearTimeout(directoryTimer);
    window.removeEventListener("keydown", onGlobalKeydown);
@@ -551,9 +558,19 @@ function selectView(id: string): void {
   closeMenus();
   editor?.setActiveView(id);
   const view = state.views.find((item) => item.id === id);
+  const table = state.tables.find((item) => item.key === state.activeDatabaseKey);
   if (view) {
-    props.session.updatePresence({ kind: "view", databaseId: state.databaseName, viewId: id });
+    props.session.updatePresence({
+      kind: "view",
+      databaseId: table?.id ?? state.activeDatabaseKey,
+      viewId: id,
+    });
   }
+  requestAnimationFrame(() => {
+    surface.value
+      ?.querySelector<HTMLElement>(".view-tab.active")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+  });
 }
 
 function addView(type: ViewType): void {
@@ -4307,6 +4324,65 @@ button:disabled {
     gap: 8px;
     padding: 0 10px;
     font-size: 8px;
+  }
+}
+@media (max-width: 640px) {
+  .cell-popover,
+  .field-popover,
+  .row-menu {
+    position: fixed !important;
+    left: 8px !important;
+    right: 8px !important;
+    top: auto !important;
+    bottom: calc(8px + env(safe-area-inset-bottom)) !important;
+    width: auto !important;
+    max-height: min(70dvh, 560px);
+    border-radius: 16px;
+  }
+  .popover:not(.cell-popover):not(.field-popover):not(.row-menu) {
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 120px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .cell-backdrop {
+    background: rgb(10 29 8 / 10%);
+  }
+  .view-tabs {
+    scroll-snap-type: x proximity;
+  }
+  .view-tab {
+    scroll-snap-align: start;
+  }
+}
+@media (pointer: coarse) {
+  .view-tab,
+  .toolbar-actions button,
+  .table-add,
+  .table-switch {
+    min-height: 36px;
+  }
+  .table-add {
+    width: 36px;
+  }
+  .popover button,
+  .popover-actions button,
+  .person-list .icon {
+    min-height: 40px;
+  }
+  .popover input,
+  .popover select,
+  .popover textarea,
+  .quick-search input {
+    font-size: 16px;
+  }
+  .select-search,
+  .attachment-add input {
+    min-height: 40px;
+    font-size: 16px;
+  }
+  .popover {
+    overscroll-behavior: contain;
   }
 }
 </style>

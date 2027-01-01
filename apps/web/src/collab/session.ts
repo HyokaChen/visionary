@@ -83,6 +83,9 @@ export class CollabSession {
   private writes: Promise<void> = Promise.resolve();
   private presenceTarget: PresenceTarget | null = null;
   private presencePublished = false;
+  private presenceKey = "";
+  private presenceWriteQueued = false;
+  private peersKey = "";
   private presenceHeartbeat: number | null = null;
   private destroyed = false;
 
@@ -189,6 +192,7 @@ export class CollabSession {
         this.ephemeralRoom.waitForReachingServerVersion().catch(() => undefined),
       ]);
       if (this.destroyed) return;
+      this.presenceKey = "";
       this.setPresence(this.presenceTarget);
       this.options.onConnection("connected");
       await this.checkpoint(this.sequence - 1);
@@ -220,7 +224,15 @@ export class CollabSession {
     if (this.destroyed) return;
     this.presenceTarget = target;
     this.presencePublished = true;
-    this.writePresence();
+    const key = JSON.stringify(target);
+    if (key === this.presenceKey) return;
+    this.presenceKey = key;
+    if (this.presenceWriteQueued) return;
+    this.presenceWriteQueued = true;
+    queueMicrotask(() => {
+      this.presenceWriteQueued = false;
+      if (!this.destroyed) this.writePresence();
+    });
   }
 
   private writePresence(): void {
@@ -270,6 +282,15 @@ export class CollabSession {
         target: record.target ?? null,
       });
     }
+    const key = peers
+      .map(
+        (peer) =>
+          `${peer.peerId}\u0000${peer.userId}\u0000${peer.name}\u0000${peer.color}\u0000${JSON.stringify(peer.target)}`,
+      )
+      .sort()
+      .join("\u0001");
+    if (key === this.peersKey) return;
+    this.peersKey = key;
     this.options.onPeers(peers);
   }
 

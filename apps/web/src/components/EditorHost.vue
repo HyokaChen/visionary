@@ -55,7 +55,13 @@ watch(
         :peers="peers"
         @document-state="emit('document-state', $event)"
       />
-      <DatabaseSurface v-else-if="kind === 'database'" :doc="doc" :document-id="documentId" :session="session" />
+      <DatabaseSurface
+        v-else-if="kind === 'database'"
+        :doc="doc"
+        :document-id="documentId"
+        :session="session"
+        :peers="peers"
+      />
       <PresentationSurface
         v-else
         :doc="doc"

@@ -67,6 +67,7 @@ import {
   type BlockTextStyle,
   type TextInputHost,
 } from "@visionary/pixi-editor";
+import type { PeerPresence } from "@/collab/session";
 import { isEditableTarget } from "@/interaction/keyboard";
 import type { PixiStage } from "./pixi.js";
 import { screenToLocal } from "./pixi.js";
@@ -397,6 +398,9 @@ export class DatabaseEditor implements TextInputHost {
   private panelTitle: Container | null = null;
   private panelTitleKey = "";
   private readonly overlay = new Graphics();
+  private readonly peerLayer = new Container();
+  private readonly peerLabels = new Map<string, Text>();
+  private peers: PeerPresence[] = [];
   private snapshot: DatabaseBlock | null = null;
   /** True when the editor snapshot matches the current Loro state. */
   private snapshotSynced = false;
@@ -540,6 +544,13 @@ export class DatabaseEditor implements TextInputHost {
   private formulaCache = new Map<string, FormulaValue>();
   private fillDrag: FillDrag | null = null;
   private fillHandleRect: { x: number; y: number; width: number; height: number } | null = null;
+  private lastCellTap: {
+    rowId: string;
+    fieldId: string;
+    time: number;
+    x: number;
+    y: number;
+  } | null = null;
   private renderFrame: number | null = null;
   private scrollEndTimer: number | null = null;
   private scrolling = false;
@@ -579,6 +590,7 @@ export class DatabaseEditor implements TextInputHost {
       this.gridLines,
       this.textLayer,
       this.overlay,
+      this.peerLayer,
     );
     this.ganttStatic.visible = false;
     this.ganttBody.visible = false;
@@ -612,6 +624,7 @@ export class DatabaseEditor implements TextInputHost {
     this.projectionWorker = null;
     this.cellTextByKey.clear();
     this.cellTextFree.length = 0;
+    this.peerLabels.clear();
     this.gridHeader = null;
     this.gridHeaderScroll = null;
     this.stage.app.stage.removeChild(this.root);
@@ -627,6 +640,15 @@ export class DatabaseEditor implements TextInputHost {
 
   formulaTables(): ReadonlyMap<string, DatabaseData> {
     return this.formulaTableMap;
+  }
+
+  setPeers(peers: PeerPresence[]): void {
+    this.peers = peers;
+    if (this.renderedCellsCount === 0) this.render();
+    else {
+      this.renderOverlay();
+      this.stage.render();
+    }
   }
 
   databaseTables(): { key: string; id: string; name: string }[] {
@@ -646,6 +668,7 @@ export class DatabaseEditor implements TextInputHost {
     this.selectedRowId = null;
     this.recordOpen = false;
     this.recordReturnFocus = null;
+    this.lastCellTap = null;
     this.drafts.clear();
     this.quickQueries.clear();
     this.collapsedGroupsByView.clear();
@@ -3998,7 +4021,10 @@ export class DatabaseEditor implements TextInputHost {
       this.drawEmpty("Set start and end date fields", this.layout.panelX + 24, this.layout.panelY + 90);
       return;
     }
-    const leftWidth = 300;
+    const compact = this.layout.panelWidth < 620;
+    const leftWidth = compact
+      ? Math.min(140, Math.max(92, Math.round(this.layout.panelWidth * 0.4)))
+      : 300;
     const top = this.layout.panelY + 76;
     const bodyTop = top + 30;
     const bodyHeight = Math.max(80, this.layout.panelHeight - (bodyTop - this.layout.panelY) - 18);
@@ -4318,41 +4344,62 @@ export class DatabaseEditor implements TextInputHost {
       number.x = x + 6;
       number.y = y + 6;
       this.content.addChild(number);
-      day.rows.slice(0, 3).forEach((projected, eventIndex) => {
-        const eventY = y + 24 + eventIndex * 20;
-        const titleField = this.snapshot?.props.fields.find((field) => field.type === "text");
-       const label = titleField ? this.displayText(projected.row, titleField) : "Row";
-        const statusField = this.snapshot?.props.fields.find((field) => field.type === "singleSelect");
+      const compactDay = cellWidth < 92;
+      const statusField = this.snapshot?.props.fields.find((field) => field.type === "singleSelect");
+      const titleField = this.snapshot?.props.fields.find((field) => field.type === "text");
+      const statusColor = (projected: (typeof day.rows)[number]): number => {
         const statusValue = statusField ? projected.row.cells[statusField.id] ?? null : null;
-        const statusOption =
+        const option =
           statusField && statusField.type === "singleSelect"
-            ? statusField.config.options.find((option) => option.id === statusValue)
+            ? statusField.config.options.find((item) => item.id === statusValue)
             : undefined;
-        this.content.addChild(
-          new Graphics()
-            .roundRect(x + 5, eventY, cellWidth - 10, 17, 4)
-            .fill({
-              color: statusOption ? parseInt(statusOption.color.slice(1), 16) : 0xc9d5c5,
-              alpha: 0.28,
-            }),
-        );
-        const text = createText({
-          text: this.truncate(label || "Untitled", `${CELL_FONT}|500|10`, cellWidth - 18),
-          style: { fontFamily: CELL_FONT, fontSize: 10, fill: 0x2b390a },
+        return option ? Number.parseInt(option.color.slice(1), 16) : 0xc9d5c5;
+      };
+      if (compactDay) {
+        day.rows.slice(0, 4).forEach((projected, eventIndex) => {
+          const dotX = x + 8 + eventIndex * 9;
+          const dotY = y + 25;
+          this.content.addChild(
+            new Graphics().circle(dotX, dotY, 2.4).fill({ color: statusColor(projected) }),
+          );
+          this.pushRenderedCell(projected.row.id, dateField.id, dotX - 4, dotY - 4, 9, 12);
         });
-        text.x = x + 9;
-        text.y = eventY + 3;
-        this.content.addChild(text);
-        this.pushRenderedCell(projected.row.id, dateField.id, x + 5, eventY, cellWidth - 10, 17);
-      });
-      if (day.rows.length > 3) {
-        const more = createText({
-          text: `+${day.rows.length - 3} more`,
-          style: { fontFamily: CELL_FONT, fontSize: 9, fill: 0x2b6b5e },
+        if (day.rows.length > 4) {
+          const more = createText({
+            text: `+${day.rows.length - 4}`,
+            style: { fontFamily: MONO_FONT, fontSize: 8, fill: 0x2b6b5e },
+          });
+          more.x = x + 8 + 4 * 9;
+          more.y = y + 20;
+          this.content.addChild(more);
+        }
+      } else {
+        day.rows.slice(0, 3).forEach((projected, eventIndex) => {
+          const eventY = y + 24 + eventIndex * 20;
+          const label = titleField ? this.displayText(projected.row, titleField) : "Row";
+          this.content.addChild(
+            new Graphics()
+              .roundRect(x + 5, eventY, cellWidth - 10, 17, 4)
+              .fill({ color: statusColor(projected), alpha: 0.28 }),
+          );
+          const text = createText({
+            text: this.truncate(label || "Untitled", `${CELL_FONT}|500|10`, cellWidth - 18),
+            style: { fontFamily: CELL_FONT, fontSize: 10, fill: 0x2b390a },
+          });
+          text.x = x + 9;
+          text.y = eventY + 3;
+          this.content.addChild(text);
+          this.pushRenderedCell(projected.row.id, dateField.id, x + 5, eventY, cellWidth - 10, 17);
         });
-        more.x = x + 9;
-        more.y = y + 24 + 3 * 20;
-        this.content.addChild(more);
+        if (day.rows.length > 3) {
+          const more = createText({
+            text: `+${day.rows.length - 3} more`,
+            style: { fontFamily: CELL_FONT, fontSize: 9, fill: 0x2b6b5e },
+          });
+          more.x = x + 9;
+          more.y = y + 24 + 3 * 20;
+          this.content.addChild(more);
+        }
       }
       this.pushRenderedCell("", `date:${day.date}`, x, y, cellWidth, cellHeight);
     });
@@ -4601,6 +4648,77 @@ export class DatabaseEditor implements TextInputHost {
           .stroke({ color: 0x2b6b5e, width: 1.4 });
       }
     }
+    this.renderPeerOverlay();
+  }
+
+  private renderPeerOverlay(): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid" || !this.snapshot || this.peers.length === 0) {
+      this.peerLayer.visible = false;
+      if (this.peerLabels.size > 0) {
+        for (const label of this.peerLabels.values()) {
+          label.removeFromParent();
+          label.destroy();
+        }
+        this.peerLabels.clear();
+      }
+      return;
+    }
+    const alive = new Set<string>();
+    for (const peer of this.peers) {
+      const target = peer.target;
+      if (
+        !target ||
+        target.kind !== "grid" ||
+        target.databaseId !== this.snapshot.props.id ||
+        target.viewId !== view.id ||
+        !target.rowId
+      ) {
+        continue;
+      }
+      let cell = target.fieldId
+        ? this.renderedCells.find(
+            (item) => item.rowId === target.rowId && item.fieldId === target.fieldId,
+          )
+        : undefined;
+      if (!cell) cell = this.renderedCells.find((item) => item.rowId === target.rowId);
+      if (!cell) continue;
+      alive.add(peer.peerId);
+      const color = /^#[0-9A-Fa-f]{6}$/.test(peer.color)
+        ? Number.parseInt(peer.color.slice(1), 16)
+        : 0x64748b;
+      this.overlay
+        .rect(cell.x + 1, cell.y + 1, Math.max(1, cell.width - 2), Math.max(1, cell.height - 2))
+        .stroke({ color, width: 1.6 });
+      let label = this.peerLabels.get(peer.peerId);
+      if (!label) {
+        label = createText({
+          text: "",
+          style: { fontFamily: CELL_FONT, fontSize: 9, fontWeight: 600, fill: 0xffffff },
+        });
+        this.peerLabels.set(peer.peerId, label);
+        this.peerLayer.addChild(label);
+      }
+      const name = peer.name.slice(0, 24);
+      if (label.text !== name) label.text = name;
+      const labelWidth = Math.min(140, Math.max(30, label.width + 8));
+      const labelX = Math.min(
+        Math.max(this.layout.panelX + 4, cell.x),
+        this.layout.panelX + this.layout.panelWidth - labelWidth - 4,
+      );
+      const bodyTop = this.layout.panelY + 58 + HEADER_HEIGHT;
+      const labelY = Math.max(bodyTop + 2, cell.y - 14);
+      this.overlay.roundRect(labelX, labelY, labelWidth, 14, 3).fill({ color, alpha: 0.92 });
+      label.x = labelX + 4;
+      label.y = labelY + 2;
+    }
+    for (const [peerId, label] of this.peerLabels) {
+      if (alive.has(peerId)) continue;
+      this.peerLabels.delete(peerId);
+      label.removeFromParent();
+      label.destroy();
+    }
+    this.peerLayer.visible = alive.size > 0;
   }
 
   private selectedRowCells(): Record<string, CellValue> {
@@ -5385,7 +5503,32 @@ export class DatabaseEditor implements TextInputHost {
       this.focusGridInput();
       return;
     }
-    if (event.detail >= 2) {
+    const coarse =
+      event.pointerType === "touch" ||
+      (typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches);
+    if (coarse) {
+      const now = performance.now();
+      const previous = this.lastCellTap;
+      const repeated =
+        previous !== null &&
+        previous.rowId === cell.rowId &&
+        previous.fieldId === cell.fieldId &&
+        now - previous.time < 360 &&
+        Math.abs(point.x - previous.x) < 20 &&
+        Math.abs(point.y - previous.y) < 20;
+      this.lastCellTap = {
+        rowId: cell.rowId,
+        fieldId: cell.fieldId,
+        time: now,
+        x: point.x,
+        y: point.y,
+      };
+      if (repeated) {
+        this.lastCellTap = null;
+        this.beginCellEdit(cell.rowId, cell.fieldId, true);
+        return;
+      }
+    } else if (event.detail >= 2) {
       this.beginCellEdit(cell.rowId, cell.fieldId, true);
     } else {
       this.activeCell = null;
