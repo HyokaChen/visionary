@@ -5,6 +5,7 @@ export * from "./defaults.js";
 export * from "./validate.js";
 export * from "./loro.js";
 export * from "./commands.js";
+export * from "./formula.js";
 export * from "./views/project.js";
 export * from "./jsonl.js";
 export * from "./clipboard.js";

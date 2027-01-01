@@ -19,8 +19,11 @@ import type {
   DatabaseData,
   Field,
   FilterGroup,
+  FormulaValue,
   GridGroup,
   GridView,
+  LinkValue,
+  PersonValue,
   ProjectedRow,
   Row,
   RowMatch,
@@ -34,7 +37,7 @@ import {
   buildGantt,
   buildGridGroups,
   buildKanbanGroups,
-  cellText,
+  cellText as formatCellText,
   cellToTsv,
   dateFieldOf,
   decodeTsv,
@@ -44,6 +47,8 @@ import {
   parseTsvCell,
   executeCommand,
   formatDate,
+  formulaValueOf,
+  formulaReferences,
   materializeSnapshot,
   newBlockId,
   readDatabaseMap,
@@ -89,6 +94,7 @@ export type DatabaseUiState = {
   groupByFieldIds: string[];
   conditionalColors: ConditionalColorRule[];
   columnColors: Record<string, string>;
+  frozenFieldId: string | null;
   visibleFieldIds: string[];
   formFieldIds: string[];
   requiredFieldIds: string[];
@@ -156,6 +162,36 @@ export type CellMenuRequest =
       value: Attachment[];
       x: number;
       y: number;
+    }
+  | {
+      kind: "person";
+      rowId: string;
+      fieldId: string;
+      value: PersonValue[];
+      x: number;
+      y: number;
+    }
+  | {
+      kind: "link";
+      rowId: string;
+      fieldId: string;
+      value: LinkValue | null;
+      x: number;
+      y: number;
+    }
+  | {
+      kind: "form-person";
+      fieldId: string;
+      value: PersonValue[];
+      x: number;
+      y: number;
+    }
+  | {
+      kind: "form-link";
+      fieldId: string;
+      value: LinkValue | null;
+      x: number;
+      y: number;
     };
 
 export interface FieldMenuRequest {
@@ -174,6 +210,20 @@ interface RecordFocusSnapshot {
   selectedRowId: string | null;
   selectedCell: { rowId: string; fieldId: string } | null;
   selectionAnchor: { rowId: string; fieldId: string } | null;
+}
+
+interface FillDrag {
+  rows: Row[];
+  fields: Field[];
+  sourceRowStart: number;
+  sourceRowEnd: number;
+  sourceFieldStart: number;
+  sourceFieldEnd: number;
+  targetRowStart: number;
+  targetRowEnd: number;
+  targetFieldStart: number;
+  targetFieldEnd: number;
+  axis: "vertical" | "horizontal";
 }
 
 interface ActiveCell {
@@ -479,6 +529,9 @@ export class DatabaseEditor implements TextInputHost {
   private columnPreview = new Map<string, number>();
   private columnDrag: { fieldId: string; startX: number; startWidth: number; maxWidth: number } | null = null;
   private rowHeight = DEFAULT_GRID_ROW;
+  private readonly formulaCache = new Map<string, FormulaValue>();
+  private fillDrag: FillDrag | null = null;
+  private fillHandleRect: { x: number; y: number; width: number; height: number } | null = null;
   private renderFrame: number | null = null;
   private scrollEndTimer: number | null = null;
   private scrolling = false;
@@ -668,9 +721,28 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
-  addFieldOfType(type: Field["type"], name: string): void {
+  addFieldOfType(type: Field["type"], name: string, expression = ""): void {
     const field = createField(type, name || defaultFieldName(type));
+    if (field.type === "formula") field.config.expression = expression.trim();
     this.addField(field);
+  }
+
+  setFormulaExpression(fieldId: string, expression: string): boolean {
+    const field = this.fieldsById.get(fieldId);
+    if (!field || field.type !== "formula") return false;
+    this.saveField({ ...field, config: { expression: expression.trim() } });
+    return true;
+  }
+
+  setFrozenField(fieldId: string | null): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    const next = fieldId !== null && view.config.frozenFieldId === fieldId ? null : fieldId;
+    if (this.drafts.has(view.id)) {
+      this.setDraft({ frozenFieldId: next });
+    } else {
+      this.patchViewConfig({ frozenFieldId: next });
+    }
   }
 
   deleteField(fieldId: string): void {
@@ -718,11 +790,15 @@ export class DatabaseEditor implements TextInputHost {
     const view = this.activeView();
     if (!view || !view.config.visibleFieldIds.includes(fieldId)) return;
     const visibleFieldIds = view.config.visibleFieldIds.filter((id) => id !== fieldId);
+    const clearFrozen =
+      view.type === "grid" && view.config.frozenFieldId === fieldId
+        ? { frozenFieldId: null }
+        : {};
     if (this.drafts.has(view.id)) {
-      this.setDraft({ visibleFieldIds });
+      this.setDraft({ visibleFieldIds, ...clearFrozen });
       return;
     }
-    this.patchViewConfig({ visibleFieldIds });
+    this.patchViewConfig({ visibleFieldIds, ...clearFrozen });
   }
 
   saveSearchQuery(): boolean {
@@ -1424,6 +1500,11 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
+  setFormValue(fieldId: string, value: CellValue): void {
+    this.formCells[fieldId] = value;
+    this.refresh();
+  }
+
   setCellValue(rowId: string, fieldId: string, value: CellValue): void {
     if (!this.snapshot) return;
     executeCommand(this.doc, {
@@ -1682,7 +1763,7 @@ export class DatabaseEditor implements TextInputHost {
     return Promise.resolve(
       encodeTsv(
         range.rows.map((row) =>
-          range.fields.map((field) => cellToTsv(field, row.cells[field.id] ?? null)),
+         range.fields.map((field) => cellToTsv(field, this.cellValue(row, field))),
         ),
       ),
     );
@@ -1935,6 +2016,7 @@ export class DatabaseEditor implements TextInputHost {
       const snapshot = this.snapshot;
       if (!snapshot) return;
       this.snapshotSynced = true;
+      this.formulaCache.clear();
       this.adoptDatabase(snapshot.props);
       this.render();
       this.emitState();
@@ -1945,6 +2027,7 @@ export class DatabaseEditor implements TextInputHost {
     if (cellOnly) {
       // Cell edits mutate rows in place, so the snapshot remains current.
       this.snapshotSynced = true;
+      this.formulaCache.clear();
       // Any cell edit changes what the non-grid views paint, even when the
       // field is not part of the current grid projection.
       this.dataRevision += 1;
@@ -2152,6 +2235,28 @@ export class DatabaseEditor implements TextInputHost {
     } else if (view.type === "calendar" && view.config.dateFieldId) {
       structure.add(view.config.dateFieldId);
     }
+    this.expandFormulaDependencies(projection, structure);
+  }
+
+  private expandFormulaDependencies(
+    projection: Set<string>,
+    structure: Set<string>,
+  ): void {
+    const fields = this.snapshot?.props.fields ?? [];
+    const fieldById = new Map(fields.map((field) => [field.id, field]));
+    const seen = new Set<string>();
+    const roots = new Set([...projection, ...structure]);
+    const visit = (fieldId: string): void => {
+      if (seen.has(fieldId)) return;
+      seen.add(fieldId);
+      const field = fieldById.get(fieldId);
+      if (!field || field.type !== "formula") return;
+      for (const reference of formulaReferences(field.config.expression, fields)) {
+        projection.add(reference);
+        visit(reference);
+      }
+    };
+    for (const fieldId of roots) visit(fieldId);
   }
 
   private syncDatabase(): void {
@@ -2163,6 +2268,7 @@ export class DatabaseEditor implements TextInputHost {
     this.snapshot = { ...block, props };
     this.adoptDatabase(props);
     this.snapshotSynced = true;
+    this.formulaCache.clear();
   }
 
   private syncCollections(): void {
@@ -2177,6 +2283,7 @@ export class DatabaseEditor implements TextInputHost {
     this.snapshot = { ...block, props };
     this.adoptDatabase(props);
     this.snapshotSynced = true;
+    this.formulaCache.clear();
   }
 
   private adoptDatabase(props: DatabaseData): void {
@@ -2764,23 +2871,35 @@ export class DatabaseEditor implements TextInputHost {
       const available = bodyRight - bodyLeft;
       if (total < available) widths[widths.length - 1] += available - total;
     }
-    const frozenWidth = widths[0] ?? 0;
+    const frozenId = view.config.frozenFieldId;
+    const frozenIndex = frozenId ? fields.findIndex((field) => field.id === frozenId) : -1;
+    let frozenCount = Math.min(
+      Math.max(1, frozenIndex + 1),
+      Math.max(1, fields.length - 1),
+    );
+    let frozenWidth = widths.slice(0, frozenCount).reduce((sum, width) => sum + width, 0);
+    while (frozenCount > 1 && frozenWidth > bodyRight - bodyLeft - 64) {
+      frozenCount -= 1;
+      frozenWidth -= widths[frozenCount];
+    }
     const frozenEnd = bodyLeft + frozenWidth;
-    const scrollWidth = widths.slice(1).reduce((sum, width) => sum + width, 0);
+    const scrollWidth = widths.slice(frozenCount).reduce((sum, width) => sum + width, 0);
     const scrollViewport = Math.max(40, bodyRight - frozenEnd);
     this.gridScrollWidth = frozenWidth + scrollWidth;
     this.gridMaxScrollX = Math.max(0, scrollWidth - scrollViewport);
     this.gridScrollX = Math.min(this.gridScrollX, this.gridMaxScrollX);
     let scrollX = frozenEnd - this.gridScrollX;
+    let frozenX = bodyLeft;
     return fields.map((field, index) => {
-      const frozen = index === 0;
+      const frozen = index < frozenCount;
       const column = {
         field,
-        x: frozen ? bodyLeft : scrollX,
+        x: frozen ? frozenX : scrollX,
         width: widths[index],
         frozen,
       };
-      if (!frozen) scrollX += widths[index];
+      if (frozen) frozenX += widths[index];
+      else scrollX += widths[index];
       return column;
     });
   }
@@ -2813,10 +2932,13 @@ export class DatabaseEditor implements TextInputHost {
 
     const bodyLeft = tableX + ROW_NUMBER_WIDTH;
     const bodyRight = tableX + width - 24;
-    const frozenWidth = Math.min(columns[0]?.width ?? 0, bodyRight - bodyLeft);
+    const frozenWidth = Math.min(
+      columns.filter((column) => column.frozen).reduce((sum, column) => sum + column.width, 0),
+      bodyRight - bodyLeft,
+    );
     const frozenEnd = bodyLeft + frozenWidth;
-    const headerKey = `${tableX}\u0000${headerY}\u0000${width}\u0000${bodyLeft}\u0000${bodyRight}\u0000${columns
-      .map((column) => `${column.field.id}\u0000${column.width}`)
+    const headerKey = `${tableX}\u0000${headerY}\u0000${width}\u0000${bodyLeft}\u0000${bodyRight}\u0000${view.config.frozenFieldId ?? ""}\u0000${columns
+      .map((column) => `${column.field.id}\u0000${column.width}\u0000${column.frozen ? 1 : 0}`)
       .join("|")}`;
     if (!this.gridHeader || this.gridHeaderKey !== headerKey) {
       if (this.gridHeader) {
@@ -2841,7 +2963,11 @@ export class DatabaseEditor implements TextInputHost {
       const mask = new Graphics()
         .rect(frozenEnd, headerY, Math.max(0, bodyRight - frozenEnd), HEADER_HEIGHT)
         .fill({ color: 0xffffff });
+      const frozenMask = new Graphics()
+        .rect(bodyLeft, headerY, frozenWidth, HEADER_HEIGHT)
+        .fill({ color: 0xffffff });
       scrollHeader.mask = mask;
+      frozenHeader.mask = frozenMask;
       scrollHeader.x = -this.gridScrollX;
       const paintHeaderCell = (container: Container, field: Field, x: number, columnWidth: number) => {
         container.addChild(
@@ -2881,9 +3007,9 @@ export class DatabaseEditor implements TextInputHost {
       }
       for (const column of columns) {
         if (!column.frozen) continue;
-        paintHeaderCell(frozenHeader, column.field, bodyLeft, frozenWidth);
+        paintHeaderCell(frozenHeader, column.field, column.x, column.width);
       }
-      header.addChild(scrollHeader, frozenHeader, mask);
+      header.addChild(scrollHeader, frozenHeader, mask, frozenMask);
       this.gridHeader = header;
       this.gridHeaderScroll = scrollHeader;
       this.gridHeaderKey = headerKey;
@@ -2921,7 +3047,7 @@ export class DatabaseEditor implements TextInputHost {
       columnWidth: number,
     ) => {
       const { field } = column;
-      const value = row.row.cells[field.id] ?? null;
+      const value = this.cellValue(row.row, field);
       this.pushRenderedCell(row.row.id, field.id, x, y, columnWidth, this.rowHeight);
       const columnColor = columnColors[field.id];
       if (columnColor) {
@@ -2931,7 +3057,13 @@ export class DatabaseEditor implements TextInputHost {
       }
       const cellRules = cellRulesByField.get(field.id);
       const cellRule = cellRules
-        ? matchingConditionalColor(row.row, cellRules, this.fieldsById)
+        ? matchingConditionalColor(
+            row.row,
+            cellRules,
+            this.fieldsById,
+            this.snapshot?.props,
+            this.formulaCache,
+          )
         : undefined;
       if (cellRule) {
         this.takeCellRule()
@@ -2958,7 +3090,13 @@ export class DatabaseEditor implements TextInputHost {
     };
     const drawRow = (row: ProjectedRow, rowIndex: number, y: number) => {
       this.renderedRows.push({ row: row.row, y, height: this.rowHeight });
-      const rowRule = matchingConditionalColor(row.row, rowRules, this.fieldsById);
+      const rowRule = matchingConditionalColor(
+        row.row,
+        rowRules,
+        this.fieldsById,
+        this.snapshot?.props,
+        this.formulaCache,
+      );
       const rowColor = rowRule ? parseInt(rowRule.color.slice(1), 16) : null;
       if (rowColor !== null) {
         this.takeCellRule()
@@ -3007,8 +3145,8 @@ export class DatabaseEditor implements TextInputHost {
         paintCell(row, y, column, drawX, drawWidth);
       }
       for (const column of frozenColumns) {
-        const drawWidth = Math.min(column.width, bodyRight - bodyLeft);
-        if (drawWidth > 0) paintCell(row, y, column, bodyLeft, drawWidth);
+        const drawWidth = Math.min(column.width, bodyRight - column.x);
+        if (drawWidth > 0) paintCell(row, y, column, column.x, drawWidth);
       }
       this.takeCellRule()
         .rect(tableX, y + this.rowHeight, width - 24, 1)
@@ -3061,13 +3199,17 @@ export class DatabaseEditor implements TextInputHost {
       drawRow(item.row, item.rowIndex, y);
     }
 
+    const fillBounds = selection ? this.cellBounds(selection.rows, selection.fields) : null;
+    this.fillHandleRect = fillBounds
+      ? { x: fillBounds.right - 4, y: fillBounds.bottom - 4, width: 8, height: 8 }
+      : null;
     this.gridLines.visible = true;
     this.gridLines.clear();
     this.gridLines
       .rect(bodyLeft, headerY + HEADER_HEIGHT, 1, bodyHeight)
       .fill({ color: 0xe1e6df });
     for (const column of columns) {
-      const x = column.frozen ? frozenEnd : column.x + column.width;
+      const x = column.x + column.width;
       if (x < bodyLeft || x > bodyRight) continue;
       if (!column.frozen && x <= frozenEnd) continue;
       this.gridLines
@@ -3195,6 +3337,91 @@ export class DatabaseEditor implements TextInputHost {
       }
       return;
     }
+    if (field.type === "person") {
+      const people = Array.isArray(value)
+        ? (value as PersonValue[])
+        : value && typeof value === "object"
+          ? [value as PersonValue]
+          : [];
+      if (people.length === 0) {
+        const placeholder = this.takeCellText(textKey, { fontFamily: CELL_FONT, fontSize: 13, fill: 0xa5ac9f });
+        placeholder.text = "—";
+        placeholder.x = x;
+        placeholder.y = y;
+        return;
+      }
+      const first = people[0];
+      const chipWidth = Math.min(width, 20 + this.measure(`@${first.name}`, {
+        fontFamily: "sans",
+        fontSize: 12,
+        fontWeight: 500,
+        italic: false,
+        lineHeight: 1.2,
+        textColor: "#000000",
+        codeFill: "#eff2e8",
+        linkColor: "#2b6b5e",
+        align: "left",
+        maxWidth: width,
+      }));
+      this.takeCellRule()
+        .roundRect(x, y + 2, Math.max(24, chipWidth), 20, 10)
+        .fill({ color: 0xeff2e8 });
+      const label = this.takeCellText(`${textKey}:person`, {
+        fontFamily: CELL_FONT,
+        fontSize: 12,
+        fontWeight: 500,
+        fill: 0x2b6b5e,
+      });
+      label.text = this.truncate(
+        people.length > 1 ? `@${first.name} +${people.length - 1}` : `@${first.name}`,
+        `${CELL_FONT}|500|12`,
+        width - 12,
+      );
+      label.x = x + 8;
+      label.y = y + 5;
+      return;
+    }
+    if (field.type === "link") {
+      const link = value && typeof value === "object" ? (value as LinkValue) : null;
+      const label = this.takeCellText(textKey, {
+        fontFamily: CELL_FONT,
+        fontSize: 13,
+        fill: link ? 0x2b6b5e : 0xa5ac9f,
+      });
+      label.text = this.truncate(link ? (link.text || link.url) : "—", `${CELL_FONT}|400|13`, width);
+      label.x = x;
+      label.y = y;
+      if (link) {
+        this.takeCellRule()
+          .moveTo(x, y + 17)
+          .lineTo(x + Math.min(width, Math.max(18, this.measure(label.text, {
+            fontFamily: "sans",
+            fontSize: 13,
+            fontWeight: 400,
+            italic: false,
+            lineHeight: 1.2,
+            textColor: "#000000",
+            codeFill: "#eff2e8",
+            linkColor: "#2b6b5e",
+            align: "left",
+            maxWidth: width,
+          }))), y + 17)
+          .stroke({ color: 0x2b6b5e, width: 0.7, alpha: 0.5 });
+      }
+      return;
+    }
+    if (field.type === "formula") {
+      const isError = typeof value === "string" && value.startsWith("#");
+      const cell = this.takeCellText(textKey, {
+        fontFamily: MONO_FONT,
+        fontSize: 12,
+        fill: isError ? 0xb4544b : value === null || value === "" ? 0xa5ac9f : 0x2b390a,
+      });
+      cell.text = this.truncate(value === null ? "—" : String(value), `${MONO_FONT}|400|12`, width);
+      cell.x = x;
+      cell.y = y + 1;
+      return;
+    }
     if (field.type === "singleSelect") {
       const option = field.config.options.find((item) => item.id === value);
       if (option) {
@@ -3216,7 +3443,7 @@ export class DatabaseEditor implements TextInputHost {
     const textValue =
       field.type === "number" && typeof value === "number"
         ? value.toFixed(field.config.precision)
-        : cellText(field, value ?? null);
+        : formatCellText(field, value ?? null);
     const cell = this.takeCellText(textKey, {
       fontFamily: field.type === "number" ? MONO_FONT : CELL_FONT,
       fontSize: 13,
@@ -3293,7 +3520,7 @@ export class DatabaseEditor implements TextInputHost {
       const titleField = visibleFields[0] ?? allFields[0];
       const title = createText({
         text: this.truncate(
-          titleField ? cellText(titleField, projected.row.cells[titleField.id] ?? null) : "Untitled",
+         titleField ? this.displayText(projected.row, titleField) : "Untitled",
           `${CELL_FONT}|600|16`,
           cardWidth - 32,
         ) || "Untitled",
@@ -3330,7 +3557,7 @@ export class DatabaseEditor implements TextInputHost {
       const rest = visibleFields
         .filter((field) => field.id !== titleField?.id && field.id !== statusField?.id)
         .slice(0, 2)
-        .map((field) => cellText(field, projected.row.cells[field.id] ?? null))
+        .map((field) => this.displayText(projected.row, field))
         .filter(Boolean)
         .join("  ·  ");
       if (rest) {
@@ -3430,7 +3657,7 @@ export class DatabaseEditor implements TextInputHost {
         .stroke({ color: active ? 0x2b6b5e : 0xe1e6df, width: active ? 1.5 : 1 });
       this.content.addChild(box);
       const value = this.formCells[field.id];
-      const rendered = value === null || value === undefined ? "" : cellText(field, value);
+      const rendered = value === null || value === undefined ? "" : formatCellText(field, value);
       const valueText = createText({
         text: rendered || "Type a value...",
         style: {
@@ -3525,7 +3752,7 @@ export class DatabaseEditor implements TextInputHost {
           .stroke({ color: this.selectedRowId === projected.row.id ? 0x2b6b5e : 0xe1e6df, width: 1 });
         this.content.addChild(card);
         const titleField = this.snapshot?.props.fields.find((field) => field.type === "text");
-        const titleValue = titleField ? cellText(titleField, projected.row.cells[titleField.id] ?? null) : "Row";
+       const titleValue = titleField ? this.displayText(projected.row, titleField) : "Row";
         const text = createText({
           text: this.truncate(titleValue || "Untitled", `${CELL_FONT}|500|15`, columnWidth - 40),
           style: { fontFamily: CELL_FONT, fontSize: 15, fontWeight: 500, fill: 0x0a1d08 },
@@ -3535,13 +3762,13 @@ export class DatabaseEditor implements TextInputHost {
         this.content.addChild(text);
         const dateField = this.snapshot?.props.fields.find((field) => field.type === "date");
         const dateValue = dateField
-          ? cellText(dateField, projected.row.cells[dateField.id] ?? null)
+         ? this.displayText(projected.row, dateField)
           : "";
         const ownerField = this.snapshot?.props.fields.find(
           (field) => field.type === "text" && field.id !== titleField?.id,
         );
         const owner = ownerField
-          ? cellText(ownerField, projected.row.cells[ownerField.id] ?? null)
+         ? this.displayText(projected.row, ownerField)
           : "";
         if (dateValue || owner) {
           const sub = createText({
@@ -3556,7 +3783,7 @@ export class DatabaseEditor implements TextInputHost {
           (field) => field.type === "text" && field.id !== titleField?.id && field.id !== ownerField?.id,
         );
         const note = noteField
-          ? cellText(noteField, projected.row.cells[noteField.id] ?? null)
+         ? this.displayText(projected.row, noteField)
           : "";
         if (note) {
           const noteText = createText({
@@ -3723,12 +3950,12 @@ export class DatabaseEditor implements TextInputHost {
       rowView.root.y = index * rowHeight;
       const titleText = bar
         ? this.truncate(
-            titleField ? cellText(titleField, bar.row.cells[titleField.id] ?? null) : bar.row.id,
+            titleField ? this.displayText(bar.row, titleField) : bar.row.id,
             `${CELL_FONT}|500|13`,
             leftWidth - 40,
           )
         : "Unscheduled";
-      const metaValue = bar && dateField ? cellText(dateField, bar.row.cells[dateField.id] ?? null) : "";
+     const metaValue = bar && dateField ? this.displayText(bar.row, dateField) : "";
       let barX = 0;
       let barWidth = 0;
       if (bar) {
@@ -3831,7 +4058,7 @@ export class DatabaseEditor implements TextInputHost {
       );
       const title = createText({
         text: this.truncate(
-          titleField ? cellText(titleField, projected.row.cells[titleField.id] ?? null) : "Row",
+         titleField ? this.displayText(projected.row, titleField) : "Row",
           `${CELL_FONT}|500|18`,
           420,
         ),
@@ -3961,7 +4188,7 @@ export class DatabaseEditor implements TextInputHost {
       day.rows.slice(0, 3).forEach((projected, eventIndex) => {
         const eventY = y + 24 + eventIndex * 20;
         const titleField = this.snapshot?.props.fields.find((field) => field.type === "text");
-        const label = titleField ? cellText(titleField, projected.row.cells[titleField.id] ?? null) : "Row";
+       const label = titleField ? this.displayText(projected.row, titleField) : "Row";
         const statusField = this.snapshot?.props.fields.find((field) => field.type === "singleSelect");
         const statusValue = statusField ? projected.row.cells[statusField.id] ?? null : null;
         const statusOption =
@@ -4022,6 +4249,177 @@ export class DatabaseEditor implements TextInputHost {
     );
   }
 
+  private gridSelectionIndices(): {
+    rows: Row[];
+    fields: Field[];
+    rowStart: number;
+    rowEnd: number;
+    fieldStart: number;
+    fieldEnd: number;
+  } | null {
+    const range = this.gridSelectionRange();
+    const view = this.activeView();
+    if (!range || !view || view.type !== "grid") return null;
+    const rows = this.projectionRows().map((item) => item.row);
+    const fields = view.config.visibleFieldIds
+      .map((id) => this.fieldsById.get(id))
+      .filter((field): field is Field => Boolean(field));
+    const rowStart = rows.findIndex((row) => row.id === range.rows[0]?.id);
+    const rowEnd = rows.findIndex((row) => row.id === range.rows[range.rows.length - 1]?.id);
+    const fieldStart = fields.findIndex((field) => field.id === range.fields[0]?.id);
+    const fieldEnd = fields.findIndex(
+      (field) => field.id === range.fields[range.fields.length - 1]?.id,
+    );
+    if (rowStart < 0 || rowEnd < 0 || fieldStart < 0 || fieldEnd < 0) return null;
+    return { rows, fields, rowStart, rowEnd, fieldStart, fieldEnd };
+  }
+
+  private cellBounds(rows: Row[], fields: Field[]): { x: number; y: number; right: number; bottom: number } | null {
+    const rowIds = new Set(rows.map((row) => row.id));
+    const fieldIds = new Set(fields.map((field) => field.id));
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const cell of this.renderedCells) {
+      if (!rowIds.has(cell.rowId) || !fieldIds.has(cell.fieldId)) continue;
+      minX = Math.min(minX, cell.x);
+      minY = Math.min(minY, cell.y);
+      maxX = Math.max(maxX, cell.x + cell.width);
+      maxY = Math.max(maxY, cell.y + cell.height);
+    }
+    return Number.isFinite(minX) ? { x: minX, y: minY, right: maxX, bottom: maxY } : null;
+  }
+
+  private fillHandleBounds(): { x: number; y: number; width: number; height: number } | null {
+    if (this.activeCell?.editing || this.activeView()?.type !== "grid") return null;
+    return this.fillHandleRect;
+  }
+
+  private fillTargetRange(drag: FillDrag): {
+    rows: Row[];
+    fields: Field[];
+  } {
+    return {
+      rows: drag.rows.slice(drag.targetRowStart, drag.targetRowEnd + 1),
+      fields: drag.fields.slice(drag.targetFieldStart, drag.targetFieldEnd + 1),
+    };
+  }
+
+  private cloneCellValue(value: CellValue): CellValue {
+    if (value === null || typeof value !== "object") return value;
+    return JSON.parse(JSON.stringify(value)) as CellValue;
+  }
+
+  private autoFillDown(): void {
+    const indices = this.gridSelectionIndices();
+    if (!indices || !this.snapshot) return;
+    const neighborIndices = [indices.fieldStart - 1, indices.fieldEnd + 1].filter(
+      (index) => index >= 0 && index < indices.fields.length,
+    );
+    if (neighborIndices.length === 0) return;
+    let last = indices.rowEnd;
+    for (let rowIndex = indices.rowEnd + 1; rowIndex < indices.rows.length; rowIndex += 1) {
+      const row = indices.rows[rowIndex];
+      const populated = neighborIndices.some((fieldIndex) => {
+        const field = indices.fields[fieldIndex];
+        if (!field) return false;
+        const value = this.cellValue(row, field);
+        return !(
+          value === null ||
+          value === undefined ||
+          value === "" ||
+          (Array.isArray(value) && value.length === 0)
+        );
+      });
+      if (!populated) break;
+      last = rowIndex;
+    }
+    if (last === indices.rowEnd) return;
+    this.fillDrag = {
+      rows: indices.rows,
+      fields: indices.fields,
+      sourceRowStart: indices.rowStart,
+      sourceRowEnd: indices.rowEnd,
+      sourceFieldStart: indices.fieldStart,
+      sourceFieldEnd: indices.fieldEnd,
+      targetRowStart: indices.rowStart,
+      targetRowEnd: last,
+      targetFieldStart: indices.fieldStart,
+      targetFieldEnd: indices.fieldEnd,
+      axis: "vertical",
+    };
+    this.applyFillRange();
+  }
+
+  private applyFillRange(): void {
+    const drag = this.fillDrag;
+    if (!drag || !this.snapshot) return;
+    const updates: { rowId: string; fieldId: string; value: unknown }[] = [];
+    if (drag.axis === "vertical") {
+      const pattern = drag.sourceRowEnd - drag.sourceRowStart + 1;
+      for (let rowIndex = drag.targetRowStart; rowIndex <= drag.targetRowEnd; rowIndex += 1) {
+        if (rowIndex >= drag.sourceRowStart && rowIndex <= drag.sourceRowEnd) continue;
+        const targetRow = drag.rows[rowIndex];
+        if (!targetRow) continue;
+        for (let fieldIndex = drag.sourceFieldStart; fieldIndex <= drag.sourceFieldEnd; fieldIndex += 1) {
+          const field = drag.fields[fieldIndex];
+          if (!field || field.type === "formula") continue;
+          const offset = ((rowIndex - drag.sourceRowStart) % pattern + pattern) % pattern;
+          const sourceRow = drag.rows[drag.sourceRowStart + offset];
+          if (!sourceRow) continue;
+          updates.push({
+            rowId: targetRow.id,
+            fieldId: field.id,
+            value: this.cloneCellValue(sourceRow.cells[field.id] ?? null),
+          });
+        }
+      }
+    } else {
+      const pattern = drag.sourceFieldEnd - drag.sourceFieldStart + 1;
+      for (let fieldIndex = drag.targetFieldStart; fieldIndex <= drag.targetFieldEnd; fieldIndex += 1) {
+        if (fieldIndex >= drag.sourceFieldStart && fieldIndex <= drag.sourceFieldEnd) continue;
+        const targetField = drag.fields[fieldIndex];
+        if (!targetField || targetField.type === "formula") continue;
+        for (let rowIndex = drag.sourceRowStart; rowIndex <= drag.sourceRowEnd; rowIndex += 1) {
+          const row = drag.rows[rowIndex];
+          if (!row) continue;
+          const offset = ((fieldIndex - drag.sourceFieldStart) % pattern + pattern) % pattern;
+          const sourceField = drag.fields[drag.sourceFieldStart + offset];
+          if (!sourceField || sourceField.type === "formula") continue;
+          const sourceValue = row.cells[sourceField.id] ?? null;
+          let value: CellValue = null;
+          if (sourceField.type === targetField.type) {
+            value = this.cloneCellValue(sourceValue);
+            if (targetField.type === "person") {
+              const people = Array.isArray(sourceValue)
+                ? (sourceValue as PersonValue[])
+                : sourceValue && typeof sourceValue === "object"
+                  ? [sourceValue as PersonValue]
+                  : [];
+              value = targetField.config.multiple ? people : (people[0] ?? null);
+            }
+          } else {
+            const parsed = parseTsvCell(targetField, cellToTsv(sourceField, sourceValue));
+            if (parsed.error) continue;
+            value = parsed.value;
+          }
+          updates.push({ rowId: row.id, fieldId: targetField.id, value });
+        }
+      }
+    }
+    if (updates.length > 0) {
+      executeCommand(this.doc, {
+        kind: "updateCells",
+        databaseId: this.snapshot.props.id,
+        updates,
+      });
+      this.notice = `Filled ${updates.length} cell${updates.length === 1 ? "" : "s"}`;
+    }
+    this.fillDrag = null;
+    this.refresh();
+  }
+
   private renderOverlay(): void {
     this.overlay.clear();
     if (this.hoveredCell && this.activeView()?.type === "grid") {
@@ -4052,6 +4450,34 @@ export class DatabaseEditor implements TextInputHost {
           .stroke({ color: 0x2b6b5e, width: 1.5 });
       }
     }
+    if (this.fillDrag) {
+      const target = this.fillTargetRange(this.fillDrag);
+      const bounds = this.cellBounds(target.rows, target.fields);
+      if (bounds) {
+        this.overlay
+          .rect(bounds.x, bounds.y, bounds.right - bounds.x, bounds.bottom - bounds.y)
+          .fill({ color: 0x2b6b5e, alpha: 0.08 })
+          .stroke({ color: 0x2b6b5e, width: 1.2 });
+      }
+    } else {
+      const handle = this.fillHandleBounds();
+      if (handle) {
+        this.overlay
+          .rect(handle.x, handle.y, handle.width, handle.height)
+          .fill({ color: 0xfdfefb })
+          .stroke({ color: 0x2b6b5e, width: 1.4 });
+      }
+    }
+  }
+
+  private selectedRowCells(): Record<string, CellValue> {
+    const row = this.snapshot?.props.rows.find((item) => item.id === this.selectedRowId);
+    if (!row) return {};
+    const cells: Record<string, CellValue> = { ...row.cells };
+    for (const field of this.snapshot?.props.fields ?? []) {
+      if (field.type === "formula") cells[field.id] = this.cellValue(row, field);
+    }
+    return cells;
   }
 
   private emitState(): void {
@@ -4090,6 +4516,7 @@ export class DatabaseEditor implements TextInputHost {
         view?.type === "grid" ? (view.config.conditionalColors ?? []) : [],
       columnColors:
         view?.type === "grid" ? (view.config.columnColors ?? {}) : {},
+      frozenFieldId: view?.type === "grid" ? (view.config.frozenFieldId ?? null) : null,
       visibleFieldIds: view?.config.visibleFieldIds ?? [],
       formFieldIds: view?.type === "form" ? view.config.formFieldIds : [],
       requiredFieldIds: view?.type === "form" ? view.config.requiredFieldIds : [],
@@ -4101,9 +4528,7 @@ export class DatabaseEditor implements TextInputHost {
       calendarDateFieldId: view?.type === "calendar" ? view.config.dateFieldId : null,
       month: this.month,
       selectedRowId: this.selectedRowId,
-      selectedRowCells: {
-        ...(this.snapshot.props.rows.find((row) => row.id === this.selectedRowId)?.cells ?? {}),
-      },
+      selectedRowCells: this.selectedRowCells(),
       selectedFieldId: this.selectedCell?.fieldId ?? null,
       selectedCellCount,
       selectedRowCount,
@@ -4166,6 +4591,54 @@ export class DatabaseEditor implements TextInputHost {
       }
     };
     const onMove = (event: PointerEvent) => {
+      if (this.fillDrag) {
+        const point = screenToLocal(canvas, event);
+        if (event.buttons === 0) {
+          this.fillDrag = null;
+          this.renderOverlay();
+          this.stage.render();
+          return;
+        }
+        const cell = this.renderedCells.find(
+          (item) =>
+            point.x >= item.x &&
+            point.x <= item.x + item.width &&
+            point.y >= item.y &&
+            point.y <= item.y + item.height,
+        );
+        if (!cell) return;
+        const drag = this.fillDrag;
+        const rowIndex = drag.rows.findIndex((row) => row.id === cell.rowId);
+        const fieldIndex = drag.fields.findIndex((field) => field.id === cell.fieldId);
+        if (rowIndex < 0 || fieldIndex < 0) return;
+        const rowDistance =
+          rowIndex < drag.sourceRowStart
+            ? drag.sourceRowStart - rowIndex
+            : rowIndex > drag.sourceRowEnd
+              ? rowIndex - drag.sourceRowEnd
+              : 0;
+        const fieldDistance =
+          fieldIndex < drag.sourceFieldStart
+            ? drag.sourceFieldStart - fieldIndex
+            : fieldIndex > drag.sourceFieldEnd
+              ? fieldIndex - drag.sourceFieldEnd
+              : 0;
+        drag.axis = rowDistance >= fieldDistance ? "vertical" : "horizontal";
+        if (drag.axis === "vertical") {
+          drag.targetRowStart = Math.min(drag.sourceRowStart, rowIndex);
+          drag.targetRowEnd = Math.max(drag.sourceRowEnd, rowIndex);
+          drag.targetFieldStart = drag.sourceFieldStart;
+          drag.targetFieldEnd = drag.sourceFieldEnd;
+        } else {
+          drag.targetRowStart = drag.sourceRowStart;
+          drag.targetRowEnd = drag.sourceRowEnd;
+          drag.targetFieldStart = Math.min(drag.sourceFieldStart, fieldIndex);
+          drag.targetFieldEnd = Math.max(drag.sourceFieldEnd, fieldIndex);
+        }
+        this.renderOverlay();
+        this.stage.render();
+        return;
+      }
       if (this.columnDrag) {
         const point = screenToLocal(canvas, event);
         const width = Math.max(80, Math.min(this.columnDrag.maxWidth, this.columnDrag.startWidth + point.x - this.columnDrag.startX));
@@ -4233,13 +4706,67 @@ export class DatabaseEditor implements TextInputHost {
       ) {
         cursor = "context-menu";
       }
+      const fillHandle = this.fillHandleBounds();
+      if (
+        fillHandle &&
+        point.x >= fillHandle.x - 3 &&
+        point.x <= fillHandle.x + fillHandle.width + 3 &&
+        point.y >= fillHandle.y - 3 &&
+        point.y <= fillHandle.y + fillHandle.height + 3
+      ) {
+        cursor = "crosshair";
+      }
       canvas.style.cursor = cursor;
       if (changed) {
         this.renderOverlay();
         this.stage.render();
       }
     };
+    const onCancel = () => {
+      if (!this.fillDrag) return;
+      this.fillDrag = null;
+      this.renderOverlay();
+      this.stage.render();
+    };
+    const onDblClick = (event: MouseEvent) => {
+      const view = this.activeView();
+      if (!view || view.type !== "grid") return;
+      const point = screenToLocal(canvas, event);
+      const handle = this.fillHandleBounds();
+      if (
+        handle &&
+        point.x >= handle.x - 3 &&
+        point.x <= handle.x + handle.width + 3 &&
+        point.y >= handle.y - 3 &&
+        point.y <= handle.y + handle.height + 3
+      ) {
+        event.preventDefault();
+        this.autoFillDown();
+        return;
+      }
+      const cell = this.renderedCells.find(
+        (item) =>
+          point.x >= item.x &&
+          point.x <= item.x + item.width &&
+          point.y >= item.y &&
+          point.y <= item.y + item.height,
+      );
+      if (!cell) return;
+      const field = this.fieldsById.get(cell.fieldId);
+      if (
+        !field ||
+        (field.type !== "text" && field.type !== "url" && field.type !== "number")
+      ) {
+        return;
+      }
+      event.preventDefault();
+      this.beginCellEdit(cell.rowId, cell.fieldId, true);
+    };
     const onUp = (event: PointerEvent) => {
+      if (this.fillDrag) {
+        this.applyFillRange();
+        return;
+      }
       if (this.columnDrag) {
         const drag = this.columnDrag;
         this.columnDrag = null;
@@ -4273,13 +4800,19 @@ export class DatabaseEditor implements TextInputHost {
       this.stage.render();
     });
     canvas.addEventListener("wheel", onWheel, { passive: false });
+    canvas.addEventListener("dblclick", onDblClick);
+    canvas.addEventListener("pointercancel", onCancel);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("blur", onCancel);
     this.cleanups.push(() => {
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("wheel", onWheel);
+      canvas.removeEventListener("dblclick", onDblClick);
+      canvas.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("blur", onCancel);
     });
   }
 
@@ -4318,11 +4851,13 @@ export class DatabaseEditor implements TextInputHost {
   private clearGridSelection(): void {
     const range = this.gridSelectionRange();
     if (!range || !this.snapshot) return;
+    const fields = range.fields.filter((field) => field.type !== "formula");
+    if (fields.length === 0) return;
     executeCommand(this.doc, {
       kind: "updateCells",
       databaseId: this.snapshot.props.id,
       updates: range.rows.flatMap((row) =>
-        range.fields.map((field) => ({ rowId: row.id, fieldId: field.id, value: null })),
+        fields.map((field) => ({ rowId: row.id, fieldId: field.id, value: null })),
       ),
     });
     this.refresh();
@@ -4373,6 +4908,28 @@ export class DatabaseEditor implements TextInputHost {
             kind: "form-date",
             fieldId: field.id,
             value: typeof current === "string" ? current : null,
+            x: event.clientX,
+            y: event.clientY,
+          });
+        } else if (field.type === "person") {
+          const current = this.formCells[field.id];
+          this.onCellMenu({
+            kind: "form-person",
+            fieldId: field.id,
+            value: Array.isArray(current)
+              ? (current as PersonValue[])
+              : current && typeof current === "object"
+                ? [current as PersonValue]
+                : [],
+            x: event.clientX,
+            y: event.clientY,
+          });
+        } else if (field.type === "link") {
+          const current = this.formCells[field.id];
+          this.onCellMenu({
+            kind: "form-link",
+            fieldId: field.id,
+            value: current && typeof current === "object" ? (current as LinkValue) : null,
             x: event.clientX,
             y: event.clientY,
           });
@@ -4530,6 +5087,39 @@ export class DatabaseEditor implements TextInputHost {
       });
       return;
     }
+    const handle = this.fillHandleBounds();
+    if (
+      handle &&
+      point.x >= handle.x - 3 &&
+      point.x <= handle.x + handle.width + 3 &&
+      point.y >= handle.y - 3 &&
+      point.y <= handle.y + handle.height + 3
+    ) {
+      if (event.detail >= 2) {
+        this.autoFillDown();
+        return;
+      }
+      const indices = this.gridSelectionIndices();
+      if (indices) {
+        this.fillDrag = {
+          rows: indices.rows,
+          fields: indices.fields,
+          sourceRowStart: indices.rowStart,
+          sourceRowEnd: indices.rowEnd,
+          sourceFieldStart: indices.fieldStart,
+          sourceFieldEnd: indices.fieldEnd,
+          targetRowStart: indices.rowStart,
+          targetRowEnd: indices.rowEnd,
+          targetFieldStart: indices.fieldStart,
+          targetFieldEnd: indices.fieldEnd,
+          axis: "vertical",
+        };
+        this.input.blur();
+        this.renderOverlay();
+        this.stage.render();
+        return;
+      }
+    }
     const cell = this.renderedCells.find(
       (item) =>
         point.x >= item.x &&
@@ -4617,6 +5207,46 @@ export class DatabaseEditor implements TextInputHost {
         y: event.clientY,
       });
       this.refresh();
+      return;
+    }
+    if (field.type === "person") {
+      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
+      const raw = row?.cells[field.id];
+      const value = Array.isArray(raw)
+        ? (raw as PersonValue[])
+        : raw && typeof raw === "object"
+          ? [raw as PersonValue]
+          : [];
+      this.onCellMenu({
+        kind: "person",
+        rowId: cell.rowId,
+        fieldId: cell.fieldId,
+        value,
+        x: event.clientX,
+        y: event.clientY,
+      });
+      this.refresh();
+      return;
+    }
+    if (field.type === "link") {
+      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
+      const raw = row?.cells[field.id];
+      this.onCellMenu({
+        kind: "link",
+        rowId: cell.rowId,
+        fieldId: cell.fieldId,
+        value: raw && typeof raw === "object" ? (raw as LinkValue) : null,
+        x: event.clientX,
+        y: event.clientY,
+      });
+      this.refresh();
+      return;
+    }
+    if (field.type === "formula") {
+      this.activeCell = null;
+      this.render();
+      this.emitState();
+      this.focusGridInput();
       return;
     }
     if (event.detail >= 2) {
@@ -4758,12 +5388,23 @@ export class DatabaseEditor implements TextInputHost {
     );
   }
 
+  private displayText(row: Row, field: Field): string {
+    return formatCellText(field, this.cellValue(row, field));
+  }
+
+  private cellValue(row: Row, field: Field): CellValue {
+    if (!this.snapshot) return null;
+    return field.type === "formula"
+      ? formulaValueOf(this.snapshot.props, row, field.id, this.formulaCache)
+      : (row.cells[field.id] ?? null);
+  }
+
   private cellText(rowId: string, fieldId: string): string {
     if (!this.snapshot) return "";
     const row = this.snapshot.props.rows.find((item) => item.id === rowId);
     const field = this.fieldsById.get(fieldId);
     if (!row || !field) return "";
-    const value = row.cells[fieldId] ?? null;
+    const value = this.cellValue(row, field);
     if (value === null) return "";
     if (field.type === "singleSelect") {
       return field.config.options.find((option) => option.id === value)?.label ?? "";
@@ -4773,6 +5414,9 @@ export class DatabaseEditor implements TextInputHost {
       return (value as string[]).map((id) => field.config.options.find((option) => option.id === id)?.label ?? id).join(", ");
     }
     if (field.type === "attachment") return "";
+    if (field.type === "person" || field.type === "link" || field.type === "formula") {
+      return formatCellText(field, value);
+    }
     return String(value);
   }
 
@@ -4830,6 +5474,9 @@ function defaultFieldName(type: Field["type"]): string {
     case "date": return "Date";
     case "url": return "URL";
     case "attachment": return "Files";
+    case "person": return "People";
+    case "link": return "Link";
+    case "formula": return "Formula";
     default: return "Text";
   }
 }
@@ -4844,6 +5491,12 @@ function createField(type: Field["type"], name: string): Field {
     case "url":
     case "attachment":
       return { id, name, type, config: {} };
+    case "person":
+      return { id, name, type, config: { multiple: false } };
+    case "link":
+      return { id, name, type, config: {} };
+    case "formula":
+      return { id, name, type, config: { expression: "" } };
     case "singleSelect":
     case "multiSelect":
       return {

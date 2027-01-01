@@ -36,6 +36,8 @@ import {
   Tags,
   Trash2,
   Type,
+  Users,
+  Sigma,
   Check,
   X,
 } from "@lucide/vue";
@@ -49,10 +51,13 @@ import type {
   FilterGroup,
   FilterOperator,
   FilterRule,
+  LinkValue,
+  PersonValue,
   SortSpec,
   ViewConfigPatch,
   ViewType,
 } from "@visionary/core";
+import { validateFormula } from "@visionary/core";
 import type { CollabSession } from "@/collab/session";
 import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
@@ -102,6 +107,7 @@ const state = shallowReactive<DatabaseUiState>({
   groupByFieldIds: [],
   conditionalColors: [],
   columnColors: {},
+  frozenFieldId: null,
   visibleFieldIds: [],
   formFieldIds: [],
   requiredFieldIds: [],
@@ -137,6 +143,11 @@ const recordMenuOpen = ref(false);
 const addFieldOpen = ref(false);
 const cellMenu = ref<CellMenuRequest | null>(null);
 const selectQuery = ref("");
+const personQuery = ref("");
+const personSelection = ref<PersonValue[]>([]);
+const linkText = ref("");
+const linkUrl = ref("");
+const cellError = ref("");
 const fieldMenu = ref<FieldMenuRequest | null>(null);
 const rowMenu = ref<RowMenuRequest | null>(null);
 const multiSelection = ref<string[]>([]);
@@ -153,6 +164,8 @@ const sortFieldId = ref("");
 const sortDirection = ref<"asc" | "desc">("asc");
 const newFieldType = ref<Field["type"]>("text");
 const newFieldName = ref("");
+const newFieldExpression = ref("");
+const newFieldError = ref("");
 const colorFieldId = ref("");
 const colorOperator = ref<FilterOperator>("eq");
 const colorValue = ref("");
@@ -161,6 +174,7 @@ const colorHex = ref("#991e4b");
 const columnColorFieldId = ref("");
 const columnColorHex = ref("#729D92");
 const fieldConfigId = ref<string | null>(null);
+const fieldConfigError = ref("");
 const viewportWidth = ref(window.innerWidth);
 const viewportHeight = ref(window.innerHeight);
 function syncViewport(): void {
@@ -256,8 +270,22 @@ const filterField = computed(() =>
 );
 function operatorsFor(field: Field | null): FilterOperator[] {
   if (!field) return ["contains"];
-  if (field.type === "text" || field.type === "url") {
+  if (field.type === "text" || field.type === "url" || field.type === "person" || field.type === "link") {
     return ["contains", "notContains", "eq", "neq", "isEmpty", "isNotEmpty"];
+  }
+  if (field.type === "formula") {
+    return [
+      "eq",
+      "neq",
+      "gt",
+      "gte",
+      "lt",
+      "lte",
+      "contains",
+      "notContains",
+      "isEmpty",
+      "isNotEmpty",
+    ];
   }
   if (field.type === "number") return ["eq", "neq", "gt", "gte", "lt", "lte", "isEmpty", "isNotEmpty"];
   if (field.type === "checkbox") return ["eq"];
@@ -718,6 +746,9 @@ function fieldIcon(type: Field["type"]) {
     date: CalendarDays,
     url: Link2,
     attachment: Paperclip,
+    person: Users,
+    link: Link2,
+    formula: Sigma,
   };
   return icons[type];
 }
@@ -763,9 +794,12 @@ function clearSummaryGrouping(): void {
 function showAllFields(): void {
   const fieldIds = state.fields.map((field) => field.id);
   if (state.viewType === "form") {
+    const formFieldIds = state.fields
+      .filter((field) => field.type !== "formula")
+      .map((field) => field.id);
     editor?.setDraft({
-      formFieldIds: fieldIds,
-      requiredFieldIds: state.requiredFieldIds.filter((id) => fieldIds.includes(id)),
+      formFieldIds,
+      requiredFieldIds: state.requiredFieldIds.filter((id) => formFieldIds.includes(id)),
     });
   } else {
     editor?.setDraft({ visibleFieldIds: fieldIds });
@@ -816,6 +850,7 @@ function removeColorRule(ruleId: string) {
 
 function openFieldConfig(fieldId: string) {
   closeMenus();
+  fieldConfigError.value = "";
   fieldConfigId.value = fieldId;
 }
 
@@ -883,6 +918,36 @@ function setPrecision(field: Field, event: Event) {
   saveField({ ...field, config: { precision } });
 }
 
+function setPersonMultiple(field: Field, event: Event): void {
+  if (field.type !== "person") return;
+  saveField({ ...field, config: { multiple: (event.target as HTMLInputElement).checked } });
+}
+
+function saveFormulaExpression(field: Field, event: Event): void {
+  if (field.type !== "formula") return;
+  const expression = (event.target as HTMLTextAreaElement).value.trim();
+  if (expression.length > 0) {
+    const error = validateFormula(expression, state.fields, field.id);
+    if (error) {
+      fieldConfigError.value = error;
+      return;
+    }
+  }
+  fieldConfigError.value = "";
+  saveField({ ...field, config: { expression } });
+}
+
+function freezeField(fieldId: string): void {
+  if (
+    state.frozenFieldId !== fieldId &&
+    state.visibleFieldIds[state.visibleFieldIds.length - 1] === fieldId
+  ) {
+    return;
+  }
+  editor?.setFrozenField(fieldId);
+  closeMenus();
+}
+
 function addFilter() {
   const field = filterField.value;
   if (!field) return;
@@ -928,6 +993,14 @@ function fieldName(id: string) {
 
 function displayValue(field: Field, value: CellValue | undefined): string {
   if (value === null || value === undefined || value === "") return "—";
+  if (field.type === "person") {
+    const people = Array.isArray(value) ? (value as PersonValue[]) : [value as PersonValue];
+    return people.map((person) => person.name).filter(Boolean).join(", ") || "—";
+  }
+  if (field.type === "link") {
+    const link = value as LinkValue;
+    return link.text || link.url || "—";
+  }
   if (Array.isArray(value)) {
     if (field.type === "attachment") {
       return value.map((item) => (item as { name?: string }).name ?? "File").join(", ") || "—";
@@ -951,8 +1024,12 @@ function displayValue(field: Field, value: CellValue | undefined): string {
 }
 
 function toggleField(fieldId: string): void {
-  if (state.viewType === "form") editor?.toggleFormField(fieldId);
-  else editor?.toggleFieldVisibility(fieldId);
+  if (state.viewType === "form") {
+    const field = state.fields.find((item) => item.id === fieldId);
+    if (field?.type !== "formula") editor?.toggleFormField(fieldId);
+    return;
+  }
+  editor?.toggleFieldVisibility(fieldId);
 }
 
 function toggleRequired(fieldId: string, required: boolean) {
@@ -967,8 +1044,18 @@ function deleteField(fieldId: string) {
 function addField() {
   const type = newFieldType.value;
   const name = newFieldName.value.trim() || fieldTypeLabel(type);
-  editor?.addFieldOfType(type, name);
+  const expression = newFieldExpression.value.trim();
+  if (type === "formula" && expression.length > 0) {
+    const error = validateFormula(expression, state.fields);
+    if (error) {
+      newFieldError.value = error;
+      return;
+    }
+  }
+  editor?.addFieldOfType(type, name, expression);
   newFieldName.value = "";
+  newFieldExpression.value = "";
+  newFieldError.value = "";
   addFieldOpen.value = false;
 }
 
@@ -982,6 +1069,9 @@ function fieldTypeLabel(type: Field["type"]) {
     date: "Date",
     url: "URL",
     attachment: "Files",
+    person: "People",
+    link: "Link",
+    formula: "Formula",
   };
   return labels[type];
 }
@@ -991,6 +1081,7 @@ function openCellMenu(request: CellMenuRequest): void {
   menuTrigger.value = document.activeElement instanceof Element ? document.activeElement : null;
   cellMenu.value = request;
   selectQuery.value = "";
+  cellError.value = "";
   if (request.kind === "select" || request.kind === "form-select") {
     multiSelection.value = Array.isArray(request.value) ? [...request.value] : [];
     if (!window.matchMedia("(pointer: coarse)").matches) {
@@ -998,6 +1089,12 @@ function openCellMenu(request: CellMenuRequest): void {
     }
   } else if (request.kind === "attachment") {
     attachmentUrl.value = "";
+  } else if (request.kind === "person" || request.kind === "form-person") {
+    personSelection.value = [...request.value];
+    personQuery.value = "";
+  } else if (request.kind === "link" || request.kind === "form-link") {
+    linkText.value = request.value?.text ?? "";
+    linkUrl.value = request.value?.url ?? "";
   } else {
     dateValue.value = request.value ?? "";
   }
@@ -1208,6 +1305,32 @@ function openRecordFieldMenu(field: Field, event: MouseEvent): void {
       x: event.clientX,
       y: event.clientY,
     });
+    return;
+  }
+  if (field.type === "person") {
+    openCellMenu({
+      kind: "person",
+      rowId,
+      fieldId: field.id,
+      value: Array.isArray(value)
+        ? (value as PersonValue[])
+        : value && typeof value === "object"
+          ? [value as PersonValue]
+          : [],
+      x: event.clientX,
+      y: event.clientY,
+    });
+    return;
+  }
+  if (field.type === "link") {
+    openCellMenu({
+      kind: "link",
+      rowId,
+      fieldId: field.id,
+      value: value && typeof value === "object" ? (value as LinkValue) : null,
+      x: event.clientX,
+      y: event.clientY,
+    });
   }
 }
 
@@ -1233,6 +1356,80 @@ function removeAttachmentFile(rowId: string, fieldId: string, attachmentId: stri
     request.value = request.value.filter((file) => file.id !== attachmentId);
   }
   editor?.removeAttachment(rowId, fieldId, attachmentId);
+}
+
+function addPersonFromQuery(): void {
+  const request = cellMenu.value;
+  const field = cellField.value;
+  if (request?.kind !== "person" || field?.type !== "person") return;
+  const name = personQuery.value.trim();
+  if (!name) return;
+  if (personSelection.value.some((person) => person.name.toLowerCase() === name.toLowerCase())) {
+    personQuery.value = "";
+    return;
+  }
+  const person = { id: crypto.randomUUID(), name };
+  personSelection.value = field.config.multiple
+    ? [...personSelection.value, person].slice(0, 50)
+    : [person];
+  personQuery.value = "";
+}
+
+function removePerson(personId: string): void {
+  personSelection.value = personSelection.value.filter((person) => person.id !== personId);
+}
+
+function clearPeople(): void {
+  personSelection.value = [];
+  applyPeople();
+}
+
+function applyPeople(): void {
+  const request = cellMenu.value;
+  const field = cellField.value;
+  if ((request?.kind !== "person" && request?.kind !== "form-person") || field?.type !== "person") {
+    return;
+  }
+  const value = field.config.multiple
+    ? personSelection.value
+    : (personSelection.value[0] ?? null);
+  if (request.kind === "person") {
+    editor?.setCellValue(request.rowId, request.fieldId, value);
+  } else {
+    editor?.setFormValue(request.fieldId, value);
+  }
+  closeMenus();
+}
+
+function clearLink(): void {
+  const request = cellMenu.value;
+  if (request?.kind !== "link" && request?.kind !== "form-link") return;
+  if (request.kind === "link") editor?.setCellValue(request.rowId, request.fieldId, null);
+  else editor?.setFormValue(request.fieldId, null);
+  linkText.value = "";
+  linkUrl.value = "";
+  cellError.value = "";
+  closeMenus();
+}
+
+function applyLink(): void {
+  const request = cellMenu.value;
+  if (request?.kind !== "link" && request?.kind !== "form-link") return;
+  const text = linkText.value.trim();
+  const url = linkUrl.value.trim();
+  if (!url) {
+    cellError.value = "Link URL is required";
+    return;
+  }
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    cellError.value = "Enter a valid http(s) URL";
+    return;
+  }
+  const value = { text: text || url, url };
+  if (request.kind === "link") editor?.setCellValue(request.rowId, request.fieldId, value);
+  else editor?.setFormValue(request.fieldId, value);
+  cellError.value = "";
+  closeMenus();
 }
 
 function openRecord(rowId: string | null = state.selectedRowId): void {
@@ -1305,7 +1502,7 @@ const viewTypeLabel: Record<ViewType, string> = {
   search: "Search",
   calendar: "Calendar",
 };
-const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect", "multiSelect", "date", "url", "attachment"];
+const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect", "multiSelect", "date", "url", "attachment", "person", "link", "formula"];
 </script>
 
 <template>
@@ -1927,10 +2124,20 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           Add field
         </button>
         <div v-if="addFieldOpen" class="add-field">
-          <select v-model="newFieldType">
+          <select v-model="newFieldType" @change="newFieldError = ''">
             <option v-for="type in fieldTypes" :key="type" :value="type">{{ fieldTypeLabel(type) }}</option>
           </select>
           <input v-model="newFieldName" placeholder="Field name" />
+          <textarea
+            v-if="newFieldType === 'formula'"
+            v-model="newFieldExpression"
+            class="formula-input"
+            rows="2"
+            placeholder="SUM({Amount})"
+            aria-label="Formula expression"
+            spellcheck="false"
+          />
+          <p v-if="newFieldError" class="control-error" role="alert">{{ newFieldError }}</p>
           <button type="button" class="primary" @click="addField"><Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add</button>
         </div>
         <div v-if="state.draftConflictCount" class="draft-conflict" role="alert">
@@ -2093,7 +2300,17 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <ArrowDown :size="14" :stroke-width="1.8" aria-hidden="true" />
           Sort descending
         </button>
-        <button type="button" class="menu-line" @click="hideField(fieldMenuField.id)">
+        <button
+          type="button"
+          class="menu-line"
+          :disabled="state.frozenFieldId !== fieldMenuField.id && state.visibleFieldIds[state.visibleFieldIds.length - 1] === fieldMenuField.id"
+          :title="state.frozenFieldId !== fieldMenuField.id && state.visibleFieldIds[state.visibleFieldIds.length - 1] === fieldMenuField.id ? 'Keep the last column scrollable' : undefined"
+          @click="freezeField(fieldMenuField.id)"
+        >
+          <Columns3 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          {{ state.frozenFieldId === fieldMenuField.id ? "Unfreeze columns" : "Freeze up to this column" }}
+        </button>
+         <button type="button" class="menu-line" @click="hideField(fieldMenuField.id)">
           <EyeOff :size="14" :stroke-width="1.8" aria-hidden="true" />
           Hide field
         </button>
@@ -2156,6 +2373,28 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
             <Plus :size="13" :stroke-width="1.8" aria-hidden="true" />
             Add option
           </button>
+        </div>
+        <div v-else-if="fieldConfigField.type === 'person'" class="field-config-section">
+          <label class="config-row">
+            <span>Allow multiple people</span>
+            <input
+              type="checkbox"
+              :checked="fieldConfigField.config.multiple"
+              @change="setPersonMultiple(fieldConfigField, $event)"
+            />
+          </label>
+        </div>
+        <div v-else-if="fieldConfigField.type === 'formula'" class="field-config-section">
+          <p class="config-note">Reference fields as <code>{Field name}</code>. Formula fields are calculated and never stored.</p>
+          <textarea
+            class="formula-input"
+            rows="4"
+            spellcheck="false"
+            :value="fieldConfigField.config.expression"
+            aria-label="Formula expression"
+            @change="saveFormulaExpression(fieldConfigField, $event)"
+          />
+          <p v-if="fieldConfigError" class="control-error" role="alert">{{ fieldConfigError }}</p>
         </div>
         <div v-else class="field-config-section">
           <p class="config-note">This field has no additional configuration.</p>
@@ -2241,11 +2480,54 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           </li>
         </ul>
         <p v-else class="empty-note">No files attached.</p>
-        <div class="attachment-add">
+       <div class="attachment-add">
           <input v-model="attachmentUrl" type="url" placeholder="https://…" aria-label="Attachment URL" @keydown.enter.prevent="addAttachmentUrl(cellMenu.rowId, cellMenu.fieldId)" />
           <button type="button" class="primary" @click="addAttachmentUrl(cellMenu.rowId, cellMenu.fieldId)">
             <Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add
           </button>
+        </div>
+      </template>
+      <template v-else-if="(cellMenu.kind === 'person' || cellMenu.kind === 'form-person') && cellField.type === 'person'">
+        <ul v-if="personSelection.length" class="person-list">
+          <li v-for="person in personSelection" :key="person.id">
+            <span class="person-avatar">{{ person.name.slice(0, 1).toUpperCase() }}</span>
+            <span>{{ person.name }}</span>
+            <button type="button" class="icon" aria-label="Remove person" @click="removePerson(person.id)">
+              <X :size="13" :stroke-width="1.8" />
+            </button>
+          </li>
+        </ul>
+        <p v-else class="empty-note">No people assigned.</p>
+        <div class="attachment-add">
+          <input
+            v-model="personQuery"
+            type="text"
+            placeholder="Name"
+            aria-label="Person name"
+            @keydown.enter.prevent="addPersonFromQuery"
+          />
+          <button type="button" class="primary" :disabled="!personQuery.trim()" @click="addPersonFromQuery">
+            <Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add
+          </button>
+        </div>
+        <div class="popover-actions">
+          <button type="button" @click="clearPeople"><X :size="13" :stroke-width="1.8" aria-hidden="true" /> Clear</button>
+          <button type="button" class="primary" @click="applyPeople"><Check :size="13" :stroke-width="2.2" aria-hidden="true" /> Apply</button>
+        </div>
+      </template>
+      <template v-else-if="(cellMenu.kind === 'link' || cellMenu.kind === 'form-link') && cellField.type === 'link'">
+        <label class="config-row">
+          <span>Label</span>
+          <input v-model="linkText" type="text" placeholder="Open specification" aria-label="Link label" />
+        </label>
+        <label class="config-row">
+          <span>URL</span>
+          <input v-model="linkUrl" type="url" placeholder="https://…" aria-label="Link URL" @keydown.enter.prevent="applyLink" />
+        </label>
+        <p v-if="cellError" class="control-error" role="alert">{{ cellError }}</p>
+        <div class="popover-actions">
+          <button type="button" @click="clearLink"><X :size="13" :stroke-width="1.8" aria-hidden="true" /> Clear</button>
+          <button type="button" class="primary" @click="applyLink"><Check :size="13" :stroke-width="2.2" aria-hidden="true" /> Apply</button>
         </div>
       </template>
     </motion.div>
@@ -2347,6 +2629,9 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
               />
               <span>{{ state.selectedRowCells[field.id] === true ? "Checked" : "Unchecked" }}</span>
             </label>
+            <span v-else-if="field.type === 'formula'" class="record-formula">
+              {{ displayValue(field, state.selectedRowCells[field.id]) }}
+            </span>
             <button
               v-else
               type="button"
@@ -2979,7 +3264,8 @@ button:disabled {
   font-size: 10px;
   text-transform: uppercase;
 }
-.config-row select {
+ .config-row input:not([type="checkbox"]),
+ .config-row select {
   width: 90px;
   height: 30px;
   padding: 0 7px;
@@ -3597,11 +3883,77 @@ button:disabled {
   font: inherit;
   font-size: 11px;
 }
-.attachment-add button {
-  width: auto;
-  flex: none;
-  padding: 0 10px;
-}
+ .attachment-add button {
+   width: auto;
+   flex: none;
+   padding: 0 10px;
+ }
+ .formula-input {
+   width: 100%;
+   min-height: 56px;
+   padding: 8px 9px;
+   border: 1px solid var(--color-mist);
+   border-radius: var(--radius-md);
+   background: var(--color-linen);
+   color: var(--color-forest-ink);
+   font-family: var(--font-mono);
+   font-size: 11px;
+   line-height: 1.45;
+   resize: vertical;
+ }
+ .add-field .formula-input {
+   flex-basis: 100%;
+ }
+ .control-error {
+   margin: 2px 0 0;
+   color: var(--color-danger);
+   font-size: 11px;
+   line-height: 1.4;
+ }
+ .person-list {
+   list-style: none;
+   display: grid;
+   gap: 4px;
+   margin: 4px 0 8px;
+   padding: 0;
+ }
+ .person-list li {
+   display: flex;
+   align-items: center;
+   gap: 7px;
+   min-width: 0;
+   font-size: 12px;
+   color: var(--color-olive-press);
+ }
+ .person-avatar {
+   display: grid;
+   place-items: center;
+   width: 20px;
+   height: 20px;
+   flex: none;
+   border-radius: 50%;
+   background: #c9d5c5;
+   color: #2b6b5e;
+   font-family: var(--font-mono);
+   font-size: 9px;
+ }
+ .person-list li > span:nth-child(2) {
+   min-width: 0;
+   overflow: hidden;
+   text-overflow: ellipsis;
+   white-space: nowrap;
+ }
+ .person-list .icon {
+   margin-left: auto;
+ }
+ .record-formula {
+   display: block;
+   padding: 5px 0;
+   color: var(--color-olive-press);
+   font-family: var(--font-mono);
+   font-size: 12px;
+   overflow-wrap: anywhere;
+ }
 .context-bar {
   position: absolute;
   left: 50%;

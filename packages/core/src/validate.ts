@@ -249,6 +249,26 @@ function checkAttachment(value: unknown, path: string): Attachment {
   };
 }
 
+function checkPersonValue(value: unknown, path: string) {
+  const person = checkObject(value, path);
+  forbidUnknownKeys(person, ["id", "name"], path);
+  return {
+    id: checkId(person.id, `${path}.id`),
+    name: checkString(person.name, `${path}.name`),
+  };
+}
+
+function checkLinkValue(value: unknown, path: string) {
+  const link = checkObject(value, path);
+  forbidUnknownKeys(link, ["text", "url"], path);
+  const url = checkString(link.url, `${path}.url`);
+  if (!URL_PATTERN.test(url)) fail(`${path}.url must be an http(s) URL`);
+  return {
+    text: checkString(link.text, `${path}.text`),
+    url,
+  };
+}
+
 function checkSelectOptions(value: unknown, path: string): NonNullable<Field["config"]> {
   const config = checkObject(value, path);
   forbidUnknownKeys(config, ["options"], path);
@@ -282,6 +302,18 @@ function checkFieldConfig(fieldType: FieldType, value: unknown, path: string): F
   if (fieldType === "singleSelect" || fieldType === "multiSelect") {
     return checkSelectOptions(value, path) as NonNullable<Field["config"]>;
   }
+  if (fieldType === "person") {
+    const config = checkObject(value, path);
+    forbidUnknownKeys(config, ["multiple"], path);
+    return { multiple: checkBool(config.multiple, `${path}.multiple`) };
+  }
+  if (fieldType === "formula") {
+    const config = checkObject(value, path);
+    forbidUnknownKeys(config, ["expression"], path);
+    const expression = checkString(config.expression, `${path}.expression`, false);
+    if (expression.length > 4000) fail(`${path}.expression must be at most 4000 characters`);
+    return { expression };
+  }
   const config = checkObject(value, path);
   if (Object.keys(config).length !== 0) fail(`${path} must be empty`);
   return {};
@@ -299,7 +331,10 @@ export function checkField(value: unknown, path: string): Field {
     type !== "multiSelect" &&
     type !== "date" &&
     type !== "url" &&
-    type !== "attachment"
+    type !== "attachment" &&
+    type !== "person" &&
+    type !== "link" &&
+    type !== "formula"
   ) {
     fail(`${path}.type is invalid`);
   }
@@ -357,6 +392,17 @@ function checkCellValue(value: unknown, field: Field, path: string): CellValue {
       const attachments = checkArray(value, path);
       return attachments.map((item, index) => checkAttachment(item, `${path}[${index}]`));
     }
+    case "person": {
+      if (field.config.multiple) {
+        const values = checkArray(value, path);
+        return values.map((item, index) => checkPersonValue(item, `${path}[${index}]`));
+      }
+      return checkPersonValue(value, path);
+    }
+    case "link":
+      return checkLinkValue(value, path);
+    case "formula":
+      fail(`${path} is calculated and cannot be persisted`);
     default:
       fail(`${path} has invalid field type`);
   }
@@ -438,7 +484,13 @@ function checkFilterRule(
   }
 
   if (operator === "contains" || operator === "notContains") {
-    if (field.type !== "text" && field.type !== "url") {
+    if (
+      field.type !== "text" &&
+      field.type !== "url" &&
+      field.type !== "person" &&
+      field.type !== "link" &&
+      field.type !== "formula"
+    ) {
       fail(`${path} operator is not applicable to ${field.type}`);
     }
     if (typeof rule.value !== "string") fail(`${valuePath} must be a string`);
@@ -461,6 +513,16 @@ function checkFilterRule(
       if (typeof rule.value !== "string" || !DATE_PATTERN.test(rule.value)) {
         fail(`${valuePath} must be YYYY-MM-DD`);
       }
+    } else if (field.type === "person" || field.type === "link") {
+      if (typeof rule.value !== "string") fail(`${valuePath} must be a string`);
+    } else if (field.type === "formula") {
+      if (
+        typeof rule.value !== "string" &&
+        typeof rule.value !== "number" &&
+        typeof rule.value !== "boolean"
+      ) {
+        fail(`${valuePath} must be a string, number or boolean`);
+      }
     } else {
       fail(`${path} operator is not applicable to ${field.type}`);
     }
@@ -468,8 +530,14 @@ function checkFilterRule(
   }
 
   if (operator === "gt" || operator === "gte" || operator === "lt" || operator === "lte") {
-    if (field.type !== "number") fail(`${path} operator is only applicable to number`);
-    checkNumber(rule.value, valuePath);
+    if (field.type !== "number" && field.type !== "formula") {
+      fail(`${path} operator is only applicable to number`);
+    }
+    if (field.type === "number") {
+      checkNumber(rule.value, valuePath);
+    } else if (typeof rule.value !== "string" && typeof rule.value !== "number") {
+      fail(`${valuePath} must be a string or number`);
+    }
     return { fieldId, operator, value: rule.value };
   }
 
@@ -594,6 +662,7 @@ function checkViewConfig(
           "collapsedGroupIds",
           "conditionalColors",
           "columnColors",
+          "frozenFieldId",
         ],
         `${path}.config`,
       );
@@ -627,6 +696,12 @@ function checkViewConfig(
             if (fieldById.get(id)?.type !== "singleSelect") {
               fail(`${path} group field must be singleSelect`);
             }
+          }
+        }
+        if (config.frozenFieldId !== undefined && config.frozenFieldId !== null) {
+          const frozenFieldId = checkId(config.frozenFieldId, `${path}.config.frozenFieldId`);
+          if (!fieldById.has(frozenFieldId)) {
+            fail(`${path}.config.frozenFieldId references unknown field ${frozenFieldId}`);
           }
         }
         if (config.columnColors !== undefined) {
@@ -779,6 +854,7 @@ function checkViewConfig(
     if (config.groupByFieldId !== undefined) result.groupByFieldId = config.groupByFieldId;
     if (config.groupByFieldIds !== undefined) result.groupByFieldIds = config.groupByFieldIds;
     if (config.columnColors !== undefined) result.columnColors = config.columnColors;
+    if (config.frozenFieldId !== undefined) result.frozenFieldId = config.frozenFieldId;
     if (config.collapsedGroupIds !== undefined) {
       result.collapsedGroupIds = config.collapsedGroupIds;
     }

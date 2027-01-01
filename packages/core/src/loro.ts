@@ -425,6 +425,10 @@ export function writeFieldMap(map: LoroMap, field: Field): void {
     map.set("precision", field.config.precision);
   } else if (field.type === "singleSelect" || field.type === "multiSelect") {
     map.set("options", field.config.options);
+  } else if (field.type === "person") {
+    map.set("multiple", field.config.multiple);
+  } else if (field.type === "formula") {
+    map.set("expression", field.config.expression);
   }
 }
 
@@ -435,6 +439,7 @@ export function writeRowMap(map: LoroMap, row: Row, fields: Field[]): void {
   for (const field of fields) {
     const value = row.cells[field.id];
     if (value === null || value === undefined) continue;
+    if (field.type === "formula") continue;
     if (field.type === "text" || field.type === "url") {
       const text = cells.ensureMergeableText(field.id);
       if (text.length > 0) text.delete(0, text.length);
@@ -475,6 +480,11 @@ export function writeViewMap(map: LoroMap, view: View): void {
     } else {
       map.delete("columnColors");
     }
+    if (view.config.frozenFieldId !== undefined) {
+      map.set("frozenFieldId", view.config.frozenFieldId);
+    } else {
+      map.delete("frozenFieldId");
+    }
     if (view.config.collapsedGroupIds !== undefined) {
       map.set("collapsedGroupIds", view.config.collapsedGroupIds);
     } else {
@@ -501,7 +511,7 @@ export function writeViewMap(map: LoroMap, view: View): void {
   }
 }
 
-function readFieldMap(map: LoroMap): Field {
+export function readFieldMap(map: LoroMap): Field {
   const id = String(map.get("id"));
   const name = String(map.get("name"));
   const type = String(map.get("type"));
@@ -521,12 +531,19 @@ function readFieldMap(map: LoroMap): Field {
       config: { options: map.get("options") as SelectOption[] },
     };
   }
+  if (type === "person") {
+    return { id, name, type, config: { multiple: map.get("multiple") === true } };
+  }
+  if (type === "formula") {
+    return { id, name, type, config: { expression: String(map.get("expression") ?? "") } };
+  }
   if (
     type === "text" ||
     type === "checkbox" ||
     type === "date" ||
     type === "url" ||
-    type === "attachment"
+    type === "attachment" ||
+    type === "link"
   ) {
     return { id, name, type, config: {} };
   }
@@ -592,6 +609,7 @@ export function readViewMap(map: LoroMap): View {
     const groupByFieldId = map.get("groupByFieldId");
     const groupByFieldIds = map.get("groupByFieldIds");
     const columnColors = map.get("columnColors");
+    const frozenFieldId = map.get("frozenFieldId");
     const collapsedGroupIds = map.get("collapsedGroupIds");
     const conditionalColors = map.get("conditionalColors");
     return {
@@ -611,6 +629,9 @@ export function readViewMap(map: LoroMap): View {
         ...(columnColors && typeof columnColors === "object" && !Array.isArray(columnColors)
           ? { columnColors: columnColors as Record<string, string> }
           : {}),
+        ...(frozenFieldId === undefined || frozenFieldId === null
+          ? {}
+          : { frozenFieldId: frozenFieldId as string }),
         ...(Array.isArray(collapsedGroupIds)
           ? { collapsedGroupIds: collapsedGroupIds as string[] }
           : {}),

@@ -7,7 +7,7 @@ Every visible character, cell, table, shape and slide is drawn on a Pixi canvas.
 ## What is implemented
 
 - **Word-like document**: Notion-style flow blocks (paragraph, headings, lists, todo, quote, code, divider, container, embedded database), slash commands, hover add/drag handles with reordering, selection toolbar, Markdown shortcuts, rich-text marks, IME-safe input, undo/redo, block split/merge/indent, embedded table blocks.
-- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search, view-local configuration, Notion-style click-select/double-click-edit, keyboard navigation, and rectangular TSV copy/paste.
+- **Multidimensional database**: typed fields (text, number, checkbox, single/multi select, date, URL, attachment, person, link, formula), rows, **seven views** — grid, gallery, form, gantt, kanban, search and calendar — with shared filters, sorts, search, view-local configuration, Notion-style click-select/double-click-edit, fill handle, frozen columns, keyboard navigation, and rectangular TSV copy/paste.
 - **Presentation**: 1280×720 free canvas, slide rail, text/shape/image blocks, group/ungroup, resize/rotate, z-order, duplicated slides, animated inspector, empty-stage guidance and fullscreen-style presentation mode.
 - **Collaboration**: official Loro protocol over WebSockets, server-side `LoroCs` room, presence via an ephemeral store, IndexedDB local updates/checkpoints, reconnect and offline editing.
 - **Export**: canonical JSONL (one outermost block/page per line) and PagePack `.vspk` (MessagePack records + offset index + CRC32).

@@ -15,7 +15,8 @@ export type ColumnarColumn =
       present: Uint8Array;
     }
   | { kind: "multiSelect"; fieldId: string; values: (string[] | null)[] }
-  | { kind: "attachment"; fieldId: string; values: (Attachment[] | null)[] };
+  | { kind: "attachment"; fieldId: string; values: (Attachment[] | null)[] }
+  | { kind: "json"; fieldId: string; values: (CellValue | null)[] };
 
 export interface ColumnarDatabase {
   id: string;
@@ -131,6 +132,13 @@ function encodeColumn(field: Field, rows: Row[], shared: boolean, transfer: Set<
       }),
     };
   }
+  if (field.type === "person" || field.type === "link") {
+    return {
+      kind: "json",
+      fieldId,
+      values: rows.map((row) => row.cells[fieldId] ?? null),
+    };
+  }
   return encodeTextColumn(fieldId, rows, shared, transfer);
 }
 
@@ -186,6 +194,7 @@ export function decodeDatabaseColumns(payload: ColumnarDatabase): DatabaseData {
           break;
         case "multiSelect":
         case "attachment":
+        case "json":
           value = column.values[index];
           break;
       }

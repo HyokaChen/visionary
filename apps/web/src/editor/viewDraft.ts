@@ -36,6 +36,7 @@ const GRID_KEYS = [
   "collapsedGroupIds",
   "conditionalColors",
   "columnColors",
+  "frozenFieldId",
 ] as const;
 
 export function viewDraftKeys(type: View["type"]): string[] {
@@ -167,7 +168,8 @@ function removesOnNull(type: View["type"], key: string): boolean {
     key === "groupByFieldIds" ||
     key === "collapsedGroupIds" ||
     key === "conditionalColors" ||
-    key === "columnColors"
+    key === "columnColors" ||
+    key === "frozenFieldId"
   );
 }
 
@@ -278,6 +280,7 @@ function pruneConfig(config: DraftConfig, known: Set<string>): void {
     "endFieldId",
     "progressFieldId",
     "dateFieldId",
+    "frozenFieldId",
   ]) {
     const value = config[key];
     if (typeof value === "string" && !known.has(value)) config[key] = null;

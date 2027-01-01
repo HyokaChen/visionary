@@ -76,6 +76,56 @@ describe("database columnar codec", () => {
     expect(decoded.rows[9_999]?.createdAt).toBe(9_999);
   });
 
+  it("preserves person and link objects through the worker payload", () => {
+    const source: DatabaseData = {
+      id: "main",
+      name: "Objects",
+      fields: [
+        { id: "owner", name: "Owner", type: "person", config: { multiple: true } },
+        { id: "site", name: "Site", type: "link", config: {} },
+        { id: "total", name: "Total", type: "formula", config: { expression: "1" } },
+      ],
+      rows: [
+        {
+          id: "row-1",
+          createdAt: 1,
+          cells: {
+            owner: [
+              { id: "person-1", name: "Ada" },
+              { id: "person-2", name: "Grace" },
+            ],
+            site: { text: "Spec", url: "https://example.com/spec" },
+          },
+        },
+      ],
+      views: [
+        {
+          id: "grid",
+          name: "Grid",
+          type: "grid",
+          config: {
+            visibleFieldIds: ["owner", "site", "total"],
+            filters: { op: "and", rules: [] },
+            sorts: [],
+            searchText: "",
+            fieldWidths: {},
+          },
+        },
+      ],
+    };
+    const { payload } = encodeDatabaseColumns(source, false);
+    const decoded = decodeDatabaseColumns(payload);
+    expect(decoded.rows[0].cells.owner).toEqual([
+      { id: "person-1", name: "Ada" },
+      { id: "person-2", name: "Grace" },
+    ]);
+    expect(decoded.rows[0].cells.site).toEqual({
+      text: "Spec",
+      url: "https://example.com/spec",
+    });
+    expect(decoded.rows[0].cells.total).toBeUndefined();
+  });
+
   it("uses SharedArrayBuffer when requested", () => {
     if (typeof SharedArrayBuffer === "undefined") return;
     const { payload, transfer } = encodeDatabaseColumns(database(2), true);

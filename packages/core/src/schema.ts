@@ -74,6 +74,16 @@ export interface Attachment {
   size: number;
 }
 
+export interface PersonValue {
+  id: string;
+  name: string;
+}
+
+export interface LinkValue {
+  text: string;
+  url: string;
+}
+
 export interface SelectOption {
   id: string;
   label: string;
@@ -95,6 +105,9 @@ export type MultiField = FieldBase<"multiSelect", { options: SelectOption[] }>;
 export type DateField = FieldBase<"date", Record<string, never>>;
 export type UrlField = FieldBase<"url", Record<string, never>>;
 export type AttachmentField = FieldBase<"attachment", Record<string, never>>;
+export type PersonField = FieldBase<"person", { multiple: boolean }>;
+export type LinkField = FieldBase<"link", Record<string, never>>;
+export type FormulaField = FieldBase<"formula", { expression: string }>;
 
 export type Field =
   | TextField
@@ -104,11 +117,23 @@ export type Field =
   | MultiField
   | DateField
   | UrlField
-  | AttachmentField;
+  | AttachmentField
+  | PersonField
+  | LinkField
+  | FormulaField;
 
 export type FieldType = Field["type"];
 
-export type CellValue = string | number | boolean | string[] | Attachment[] | null;
+export type CellValue =
+  | string
+  | number
+  | boolean
+  | string[]
+  | Attachment[]
+  | PersonValue
+  | PersonValue[]
+  | LinkValue
+  | null;
 
 export interface Row {
   id: string;
@@ -179,6 +204,7 @@ export type GridView = ViewBase<
     collapsedGroupIds?: string[];
     conditionalColors?: ConditionalColorRule[];
     columnColors?: Record<string, string>;
+    frozenFieldId?: string | null;
   }
 >;
 export type GalleryView = ViewBase<"gallery", ViewBaseConfig & { coverFieldId: string | null }>;
@@ -409,6 +435,9 @@ export const FIELD_TYPES: readonly Field["type"][] = [
   "date",
   "url",
   "attachment",
+  "person",
+  "link",
+  "formula",
 ];
 
 export function isTextFlowBlock(block: FlowBlock): block is TextFlowBlock {

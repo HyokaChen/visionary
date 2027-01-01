@@ -38,6 +38,7 @@ import {
   insertCanvasBlock,
   readCanvasMap,
   readDatabaseMap,
+  readFieldMap,
   readSlideMap,
   readViewMap,
   writeCanvasBlockMap,
@@ -222,6 +223,7 @@ export interface ViewConfigPatch {
   collapsedGroupIds?: string[] | null;
   conditionalColors?: ConditionalColorRule[] | null;
   columnColors?: Record<string, string> | null;
+  frozenFieldId?: string | null;
   coverFieldId?: string | null;
   formFieldIds?: string[];
   requiredFieldIds?: string[];
@@ -1234,7 +1236,9 @@ function insertField(
     }
     if (String(view.get("type")) === "form") {
       const form = (view.get("formFieldIds") as string[] | undefined) ?? [];
-      if (!form.includes(command.field.id)) view.set("formFieldIds", [...form, command.field.id]);
+      if (command.field.type !== "formula" && !form.includes(command.field.id)) {
+        view.set("formFieldIds", [...form, command.field.id]);
+      }
     }
   }
   return {};
@@ -1243,11 +1247,34 @@ function insertField(
 function updateField(doc: LoroDoc, kind: DocumentKind, command: UpdateFieldCommand): void {
   const database = requireDatabaseMap(doc, kind, command.databaseId);
   const map = requireField(database, command.field.id);
+  const previous = readFieldMap(map);
   if (String(map.get("type")) !== command.field.type) {
     invalidCommand("Field type cannot change; create a new field instead");
   }
   map.set("name", command.field.name);
   writeFieldMap(map, command.field);
+  if (
+    previous.type === "person" &&
+    command.field.type === "person" &&
+    previous.config.multiple !== command.field.config.multiple
+  ) {
+    migratePersonField(database, command.field);
+  }
+}
+
+function migratePersonField(database: LoroMap, field: Extract<Field, { type: "person" }>): void {
+  const rows = databaseList(database, "rows");
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows.get(index) as LoroMap;
+    const cells = row.get("cells") as LoroMap | undefined;
+    if (!cells) continue;
+    const value = cells.get(field.id);
+    if (value === undefined || value === null) continue;
+    const people = Array.isArray(value) ? value : [value];
+    const next = field.config.multiple ? people : (people[0] ?? null);
+    if (next === null) cells.delete(field.id);
+    else cells.set(field.id, next);
+  }
 }
 
 function deleteField(doc: LoroDoc, kind: DocumentKind, command: DeleteFieldCommand): void {
@@ -1299,6 +1326,7 @@ function deleteField(doc: LoroDoc, kind: DocumentKind, command: DeleteFieldComma
       "progressFieldId",
       "groupByFieldId",
       "dateFieldId",
+      "frozenFieldId",
     ]) {
       if (view.get(key) === command.fieldId) view.set(key, null);
     }
@@ -1351,6 +1379,9 @@ function updateCell(doc: LoroDoc, kind: DocumentKind, command: UpdateCellCommand
   const row = requireRow(database, command.rowId);
   const fieldType = readFieldType(database, command.fieldId);
   const cells = row.ensureMergeableMap("cells");
+  if (fieldType === "formula") {
+    invalidCommand("Formula fields are calculated and cannot be edited");
+  }
   if (fieldType === "text" || fieldType === "url") {
     const text = cells.ensureMergeableText(command.fieldId);
     if (command.value === null || command.value === "") {
@@ -1408,6 +1439,7 @@ function viewConfigKeys(type: View["type"]): string[] {
         "collapsedGroupIds",
         "conditionalColors",
         "columnColors",
+        "frozenFieldId",
       ];
     case "gallery":
       return [...BASE_VIEW_CONFIG_KEYS, "coverFieldId"];
@@ -1431,7 +1463,8 @@ function viewConfigKeyRemovesValue(type: View["type"], key: string): boolean {
     key === "groupByFieldIds" ||
     key === "collapsedGroupIds" ||
     key === "conditionalColors" ||
-    key === "columnColors"
+    key === "columnColors" ||
+    key === "frozenFieldId"
   );
 }
 

@@ -13,9 +13,12 @@ import type {
   KanbanView,
   Row,
   SelectOption,
+  PersonValue,
+  LinkValue,
   SortSpec,
   View,
 } from "../schema.js";
+import { formulaValueOf, type FormulaValue } from "../formula.js";
 
 export interface RowMatch {
   fieldId: string;
@@ -94,8 +97,9 @@ export function projectRows(
   options: ProjectRowsOptions = {},
 ): RowProjection {
   const fieldById = new Map(database.fields.map((field) => [field.id, field]));
+  const formulaCache = new Map<string, FormulaValue>();
   const filtered = database.rows.filter((row) =>
-    matchesFilterGroup(row, view.config.filters, fieldById),
+    matchesFilterGroup(row, view.config.filters, fieldById, database, formulaCache),
   );
   const query =
     options.query !== undefined
@@ -109,18 +113,18 @@ export function projectRows(
     projected =
       query.length === 0
         ? filtered.map((row) => ({ row, score: 0, matches: [] }))
-        : searchRows(filtered, database.fields, query);
+        : searchRows(filtered, database, query, formulaCache);
   } else if (query.length === 0) {
     projected = filtered.map((row) => ({ row, score: 0, matches: [] }));
   } else {
     projected = filtered
-      .filter((row) => matchesQuickQuery(row, database.fields, query))
+      .filter((row) => matchesQuickQuery(row, database.fields, query, database, formulaCache))
       .map((row) => ({ row, score: 0, matches: [] }));
   }
 
   const sorts = view.config.sorts;
   if (sorts.length > 0) {
-    sortProjectedRows(projected, sorts, fieldById);
+    sortProjectedRows(projected, sorts, fieldById, database, formulaCache);
   } else if (view.type === "search" && query.length > 0) {
     projected.sort((left, right) => right.score - left.score);
   }
@@ -134,10 +138,31 @@ export function projectRows(
 }
 
 /** Matches a pre-normalized quick query against every field of a row. */
-export function matchesQuickQuery(row: Row, fields: Field[], query: string): boolean {
+export function effectiveCellValue(
+  database: DatabaseData,
+  row: Row,
+  field: Field,
+  formulaCache?: Map<string, FormulaValue>,
+): CellValue {
+  if (field.type === "formula") {
+    return formulaValueOf(database, row, field.id, formulaCache);
+  }
+  return row.cells[field.id] ?? null;
+}
+
+export function matchesQuickQuery(
+  row: Row,
+  fields: Field[],
+  query: string,
+  database?: DatabaseData,
+  formulaCache?: Map<string, FormulaValue>,
+): boolean {
   if (query.length === 0) return true;
   for (const field of fields) {
-    const value = row.cells[field.id];
+    const value =
+      field.type === "formula" && database
+        ? effectiveCellValue(database, row, field, formulaCache)
+        : row.cells[field.id];
     if (value === null || value === undefined) continue;
     const text = cellText(field, value);
     if (text && normalizeText(text).includes(query)) return true;
@@ -149,11 +174,13 @@ export function matchesFilterGroup(
   row: Row,
   group: FilterGroup,
   fieldById: Map<string, Field>,
+  database?: DatabaseData,
+  formulaCache?: Map<string, FormulaValue>,
 ): boolean {
   if (group.rules.length === 0) return true;
   const values = group.rules.map((rule) => {
-    if ("fieldId" in rule) return matchesFilterRule(row, rule, fieldById);
-    return matchesFilterGroup(row, rule, fieldById);
+    if ("fieldId" in rule) return matchesFilterRule(row, rule, fieldById, database, formulaCache);
+    return matchesFilterGroup(row, rule, fieldById, database, formulaCache);
   });
   return group.op === "and" ? values.every(Boolean) : values.some(Boolean);
 }
@@ -162,10 +189,15 @@ export function matchesFilterRule(
   row: Row,
   rule: FilterRule,
   fieldById: Map<string, Field>,
+  database?: DatabaseData,
+  formulaCache?: Map<string, FormulaValue>,
 ): boolean {
   const field = fieldById.get(rule.fieldId);
   if (!field) return true;
-  const value = row.cells[field.id] ?? null;
+  const value =
+    field.type === "formula" && database
+      ? effectiveCellValue(database, row, field, formulaCache)
+      : (row.cells[field.id] ?? null);
   const operator = rule.operator;
 
   if (operator === "isEmpty") return isCellEmpty(value);
@@ -173,6 +205,41 @@ export function matchesFilterRule(
 
   if (field.type === "text" || field.type === "url") {
     const text = normalizeText(typeof value === "string" ? value : "");
+    const expected = normalizeText(String(rule.value ?? ""));
+    if (operator === "contains") return text.includes(expected);
+    if (operator === "notContains") return !text.includes(expected);
+    if (operator === "eq") return text === expected;
+    if (operator === "neq") return text !== expected;
+    return false;
+  }
+
+  if (field.type === "formula") {
+    if (typeof value === "number") {
+      const expected = typeof rule.value === "number" ? rule.value : Number(rule.value);
+      if (!Number.isFinite(expected)) return false;
+      if (operator === "eq") return value === expected;
+      if (operator === "neq") return value !== expected;
+      if (operator === "gt") return value > expected;
+      if (operator === "gte") return value >= expected;
+      if (operator === "lt") return value < expected;
+      if (operator === "lte") return value <= expected;
+      return false;
+    }
+    if (typeof value === "boolean") {
+      const expected = rule.value === true || String(rule.value).toLowerCase() === "true";
+      return operator === "eq" ? value === expected : operator === "neq" ? value !== expected : false;
+    }
+    const text = normalizeText(cellText(field, value));
+    const expected = normalizeText(String(rule.value ?? ""));
+    if (operator === "contains") return text.includes(expected);
+    if (operator === "notContains") return !text.includes(expected);
+    if (operator === "eq") return text === expected;
+    if (operator === "neq") return text !== expected;
+    return false;
+  }
+
+  if (field.type === "person" || field.type === "link") {
+    const text = normalizeText(cellText(field, value));
     const expected = normalizeText(String(rule.value ?? ""));
     if (operator === "contains") return text.includes(expected);
     if (operator === "notContains") return !text.includes(expected);
@@ -238,7 +305,12 @@ function normalizeText(value: string): string {
   return value.normalize("NFKC").toLowerCase();
 }
 
-function searchRows(rows: Row[], fields: Field[], query: string): ProjectedRow[] {
+function searchRows(
+  rows: Row[],
+  database: DatabaseData,
+  query: string,
+  formulaCache: Map<string, FormulaValue>,
+): ProjectedRow[] {
   if (query.length === 0) {
     return rows.map((row) => ({ row, score: 0, matches: [] }));
   }
@@ -246,8 +318,8 @@ function searchRows(rows: Row[], fields: Field[], query: string): ProjectedRow[]
   for (const row of rows) {
     const matches: RowMatch[] = [];
     let score = 0;
-    for (const field of fields) {
-      const value = row.cells[field.id];
+    for (const field of database.fields) {
+      const value = effectiveCellValue(database, row, field, formulaCache);
       if (value === null || value === undefined) continue;
       const text = cellText(field, value);
       if (!text) continue;
@@ -289,6 +361,19 @@ export function cellText(field: Field, value: CellValue): string {
     if (!Array.isArray(value)) return "";
     return (value as Attachment[]).map((attachment) => attachment.name).join(", ");
   }
+  if (field.type === "person") {
+    if (Array.isArray(value)) return (value as PersonValue[]).map((person) => person.name).join(", ");
+    if (value && typeof value === "object") return (value as PersonValue).name ?? "";
+    return String(value);
+  }
+  if (field.type === "link") {
+    if (value && typeof value === "object") {
+      const link = value as LinkValue;
+      return link.text || link.url;
+    }
+    return String(value);
+  }
+  if (field.type === "formula") return value === null ? "" : String(value);
   return "";
 }
 
@@ -296,13 +381,15 @@ function sortProjectedRows(
   rows: ProjectedRow[],
   sorts: SortSpec[],
   fieldById: Map<string, Field>,
+  database: DatabaseData,
+  formulaCache: Map<string, FormulaValue>,
 ): void {
   rows.sort((left, right) => {
     for (const sort of sorts) {
       const field = fieldById.get(sort.fieldId);
       if (!field) continue;
-      const leftValue = left.row.cells[field.id];
-      const rightValue = right.row.cells[field.id];
+      const leftValue = effectiveCellValue(database, left.row, field, formulaCache);
+      const rightValue = effectiveCellValue(database, right.row, field, formulaCache);
       const leftEmpty = isCellEmpty(leftValue);
       const rightEmpty = isCellEmpty(rightValue);
       if (leftEmpty && rightEmpty) continue;
@@ -330,6 +417,16 @@ function compareCells(field: Field, left: CellValue | undefined, right: CellValu
   }
   if (field.type === "date" || field.type === "text" || field.type === "url") {
     return compareCodeUnits(String(left), String(right));
+  }
+  if (field.type === "formula") {
+    if (typeof left === "number" && typeof right === "number") return left - right;
+    if (typeof left === "boolean" && typeof right === "boolean") {
+      return Number(left) - Number(right);
+    }
+    return compareCodeUnits(cellText(field, left ?? null), cellText(field, right ?? null));
+  }
+  if (field.type === "person" || field.type === "link") {
+    return compareCodeUnits(cellText(field, left ?? null), cellText(field, right ?? null));
   }
   if (field.type === "singleSelect") {
     return optionIndex(field, left) - optionIndex(field, right);
@@ -461,9 +558,11 @@ export function matchingConditionalColor(
   row: Row,
   rules: ConditionalColorRule[],
   fieldById: Map<string, Field>,
+  database?: DatabaseData,
+  formulaCache?: Map<string, FormulaValue>,
 ): ConditionalColorRule | null {
   for (const rule of rules) {
-    if (matchesFilterRule(row, rule, fieldById)) return rule;
+    if (matchesFilterRule(row, rule, fieldById, database, formulaCache)) return rule;
   }
   return null;
 }

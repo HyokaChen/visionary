@@ -51,6 +51,30 @@ describe("view config drafts", () => {
     expect(draft.dirtyKeys.size).toBe(0);
   });
 
+  it("prunes a frozen field that disappears remotely", () => {
+    const draft = createViewDraft(gridView());
+    setDraftValue(draft, "frozenFieldId", "status");
+    const latest = gridView();
+    if (latest.type !== "grid") throw new Error("expected grid");
+    latest.config.frozenFieldId = "status";
+    reconcileViewDraft(
+      draft,
+      latest.config,
+      fields.filter((field) => field.id === "name"),
+    );
+    expect(draft.draft.frozenFieldId).toBeNull();
+  });
+
+  it("drafts and removes a frozen column boundary", () => {
+    const draft = createViewDraft(gridView());
+    setDraftValue(draft, "frozenFieldId", "status");
+    expect(diffViewDraft(draft)).toEqual({ frozenFieldId: "status" });
+    setDraftValue(draft, "frozenFieldId", null);
+    expect(diffViewDraft(draft)).toEqual({ frozenFieldId: null });
+    setDraftValue(draft, "frozenFieldId", undefined);
+    expect(diffViewDraft(draft)).toEqual({});
+  });
+
   it("merges column widths per field", () => {
     const draft = createViewDraft(gridView());
     setDraftFieldWidth(draft, "name", 200);
