@@ -807,6 +807,21 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
+  duplicateField(fieldId: string): void {
+    const source = this.fieldsById.get(fieldId);
+    if (!source || !this.snapshot) return;
+    const copy = structuredClone(source);
+    copy.id = newBlockId();
+    copy.name = `${source.name} copy`;
+    executeCommand(this.doc, {
+      kind: "insertField",
+      databaseId: this.snapshot.props.id,
+      field: copy,
+      afterId: fieldId,
+    });
+    this.refresh();
+  }
+
   addFieldOfType(type: Field["type"], name: string, expression = ""): void {
     const field = createField(type, name || defaultFieldName(type));
     if (field.type === "formula") field.config.expression = expression.trim();

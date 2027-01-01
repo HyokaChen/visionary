@@ -1244,6 +1244,12 @@ function hideField(fieldId: string): void {
   showToast("Field hidden");
 }
 
+function duplicateField(fieldId: string): void {
+  editor?.duplicateField(fieldId);
+  closeMenus();
+  showToast("Field duplicated");
+}
+
 function deleteFieldFromMenu(fieldId: string): void {
   if (!state.canDeleteField) return;
   editor?.deleteField(fieldId);
@@ -2465,6 +2471,10 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
         <button type="button" class="menu-line" @click="renameField(fieldMenuField.id)">
           <Pencil :size="14" :stroke-width="1.8" aria-hidden="true" />
           Rename field
+        </button>
+        <button type="button" class="menu-line" @click="duplicateField(fieldMenuField.id)">
+          <Copy :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Duplicate field
         </button>
         <button type="button" class="menu-line" @click="startFieldFilter(fieldMenuField.id)">
           <ListFilter :size="14" :stroke-width="1.8" aria-hidden="true" />

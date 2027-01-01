@@ -1,5 +1,21 @@
 import { expect, test } from "@playwright/test";
 
+test("duplicates a field next to its source", async ({ page, request }) => {
+  const created = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "database", title: "Duplicate field smoke" },
+  });
+  expect(created.status()).toBe(201);
+  const id = ((await created.json()) as { id: string }).id;
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+  const canvas = page.locator("canvas");
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("Database canvas has no box");
+  await page.mouse.click(box.x + 168, box.y + 180);
+  await page.getByRole("button", { name: "Duplicate field" }).click();
+  await expect(page.locator(".database-status")).toContainText("3 fields");
+});
+
 test("creates a select option from a cell", async ({ page, request }) => {
   const created = await request.post("http://127.0.0.1:5100/api/documents", {
     data: { kind: "database", title: "Select option smoke" },

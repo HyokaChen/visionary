@@ -471,6 +471,40 @@ describe("database commands", () => {
     ).toThrow(BlockCommandError);
   });
 
+  it("inserts fields at the requested position", () => {
+    const doc = new LoroDoc();
+    doc.setPeerId("203");
+    initializeDocument(doc, "database", { createdAt: 1 });
+    const middleId = newBlockId();
+    executeCommand(doc, {
+      kind: "insertField",
+      databaseId: "main",
+      field: { id: middleId, name: "Middle", type: "text", config: {} },
+      afterId: "name",
+    });
+    const firstId = newBlockId();
+    executeCommand(doc, {
+      kind: "insertField",
+      databaseId: "main",
+      field: { id: firstId, name: "First", type: "text", config: {} },
+      afterId: null,
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "database");
+    const database = snapshot.blocks[0];
+    if (database.type !== "database") return;
+    expect(database.props.fields.map((field) => field.id)).toEqual([
+      firstId,
+      "name",
+      middleId,
+      "status",
+    ]);
+    expect(database.props.views[0].config.visibleFieldIds.slice(0, 3)).toEqual([
+      firstId,
+      "name",
+      middleId,
+    ]);
+  });
+
   it("splices a text cell range without rewriting the whole cell", () => {
     const doc = new LoroDoc();
     doc.setPeerId("208");

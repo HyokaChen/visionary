@@ -151,6 +151,8 @@ export interface InsertFieldCommand {
   kind: "insertField";
   databaseId: string;
   field: Field;
+  /** Insert after this field id; `null` inserts at the start, omitted appends. */
+  afterId?: string | null;
 }
 
 export interface UpdateFieldCommand {
@@ -1229,20 +1231,46 @@ function insertField(
   const database = requireDatabaseMap(doc, kind, command.databaseId);
   const fields = databaseList(database, "fields");
   if (findEntryIndex(fields, command.field.id) >= 0) invalidCommand("Field id already exists");
-  fields.insertContainer(fields.length, new LoroMap());
-  writeFieldMap(fields.get(fields.length - 1) as LoroMap, command.field);
+  const afterIndex =
+    command.afterId === undefined
+      ? fields.length - 1
+      : command.afterId === null
+        ? -1
+        : findEntryIndex(fields, command.afterId);
+  if (command.afterId && afterIndex < 0) missingCommand(`Field ${command.afterId} was not found`);
+  const insertIndex = afterIndex + 1;
+  fields.insertContainer(insertIndex, new LoroMap());
+  writeFieldMap(fields.get(insertIndex) as LoroMap, command.field);
 
   const views = databaseList(database, "views");
   for (let index = 0; index < views.length; index += 1) {
     const view = views.get(index) as LoroMap;
     const visible = (view.get("visibleFieldIds") as string[] | undefined) ?? [];
     if (!visible.includes(command.field.id)) {
-      view.set("visibleFieldIds", [...visible, command.field.id]);
+      const visibleIndex =
+        command.afterId === undefined
+          ? visible.length
+          : command.afterId === null
+            ? 0
+            : visible.indexOf(command.afterId) + 1 || visible.length;
+      view.set("visibleFieldIds", [
+        ...visible.slice(0, visibleIndex),
+        command.field.id,
+        ...visible.slice(visibleIndex),
+      ]);
     }
     if (String(view.get("type")) === "form") {
       const form = (view.get("formFieldIds") as string[] | undefined) ?? [];
       if (command.field.type !== "formula" && !form.includes(command.field.id)) {
-        view.set("formFieldIds", [...form, command.field.id]);
+        const formIndex =
+          command.afterId === undefined || command.afterId === null
+            ? form.length
+            : form.indexOf(command.afterId) + 1 || form.length;
+        view.set("formFieldIds", [
+          ...form.slice(0, formIndex),
+          command.field.id,
+          ...form.slice(formIndex),
+        ]);
       }
     }
   }
