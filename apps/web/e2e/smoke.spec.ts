@@ -44,6 +44,7 @@ test("creates a document, types on the canvas and exports merged JSONL", async (
   await expect(page.getByRole("button", { name: "Bold", exact: true })).toHaveAttribute("aria-pressed", "false");
   await page.getByRole("button", { name: "Text color", exact: true }).click();
   await expect(page.locator(".color-palette")).toBeVisible();
+  await expect(page.locator(".color-palette")).toBeInViewport();
   await expect(page.locator(".color-palette .swatch")).toHaveCount(7);
   await page.keyboard.press("Escape");
   await expect(page.locator(".color-palette")).toHaveCount(0);

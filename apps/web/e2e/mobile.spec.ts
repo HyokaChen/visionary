@@ -12,6 +12,25 @@ async function createDocument(
   return ((await created.json()) as { id: string }).id;
 }
 
+test("desktop panel state survives a compact breakpoint", async ({ page, request }) => {
+  const id = await createDocument(request, "presentation", "Breakpoint state");
+  await page.goto(`/d/${id}`);
+  const inspector = page.locator(".inspector-panel");
+  await expect(inspector).toBeVisible();
+  await page.getByRole("button", { name: "Collapse inspector" }).click();
+  await expect(inspector).toHaveCount(0);
+  await page.getByRole("button", { name: "Collapse slide rail" }).click();
+  const surface = page.locator(".presentation-surface");
+  await expect(surface).toHaveClass(/rail-collapsed/);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(200);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.waitForTimeout(200);
+  await expect(inspector).toHaveCount(0);
+  await expect(surface).toHaveClass(/rail-collapsed/);
+});
+
 test.describe("compact layout", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 
@@ -21,24 +40,26 @@ test.describe("compact layout", () => {
     await expect(page.locator(".rich-toolbar")).toBeVisible();
     await expect(page.locator(".app-header .crumb .title")).toHaveText("Mobile document");
     await expect(page.locator(".doc-status")).toContainText(/1\s*block/i);
-    const canvas = page.locator("canvas");
-    const box = await canvas.boundingBox();
-    expect(box?.width).toBeLessThanOrEqual(390);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
     await page.getByRole("button", { name: "Export" }).click();
     const menu = page.locator(".export-menu");
     await expect(menu).toBeVisible();
     const menuBox = await menu.boundingBox();
     expect((menuBox?.x ?? 0) + (menuBox?.width ?? 0)).toBeLessThanOrEqual(390);
+    await page.getByRole("button", { name: "More document actions" }).click();
+    await page.getByRole("button", { name: "Command palette" }).click();
+    await expect(page.locator(".command-dialog")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.locator(".command-dialog")).not.toBeVisible();
   });
 
   test("database command bar keeps every action reachable", async ({ page, request }) => {
     const id = await createDocument(request, "database", "Mobile database");
     await page.goto(`/d/${id}`);
-    await expect(page.locator(".view-rail")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Filter records" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Sort records" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "New record" })).toBeVisible();
+    await expect(page.locator(".view-rail")).toBeInViewport();
+    await expect(page.getByRole("button", { name: "Filter records" })).toBeInViewport();
+    await expect(page.getByRole("button", { name: "Sort records" })).toBeInViewport();
+    await expect(page.getByRole("button", { name: "New record" })).toBeInViewport();
     await expect(page.locator(".database-status")).toContainText("2 fields");
     await page.getByRole("button", { name: "New record" }).click();
     await expect(page.locator(".database-status")).toContainText("1 record");
@@ -49,14 +70,27 @@ test.describe("compact layout", () => {
     const id = await createDocument(request, "presentation", "Mobile presentation");
     await page.goto(`/d/${id}`);
     await expect(page.locator(".inspector-panel")).toHaveCount(0);
-    await expect(page.locator(".presentation-bar")).toBeVisible();
+    await expect(page.locator(".presentation-bar")).toBeInViewport();
     await expect(page.locator(".slide-status")).toContainText("1 / 1");
+    await page.getByRole("button", { name: "Shape options" }).click();
+    const shapeMenu = page.locator(".inline-menu");
+    await expect(shapeMenu).toBeVisible();
+    await expect(shapeMenu).toBeInViewport();
+    await page.keyboard.press("Escape");
     const addSlide = page.getByRole("button", { name: "Add slide" });
-    await expect(addSlide).toBeVisible();
+    await expect(addSlide).toBeInViewport();
     await addSlide.click();
     await expect(page.locator(".slide-status")).toContainText("2 / 2");
+    await page.getByRole("button", { name: "Open speaker notes" }).click();
+    const addBox = await addSlide.boundingBox();
+    const notesBox = await page.locator(".notes-dock").boundingBox();
+    expect((addBox?.y ?? 0) + (addBox?.height ?? 0)).toBeLessThanOrEqual(notesBox?.y ?? 0);
+    await page.getByRole("button", { name: "Collapse speaker notes" }).click();
     await page.getByRole("button", { name: "Open inspector" }).click();
-    await expect(page.locator(".inspector-panel")).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(391);
+    const inspector = page.locator(".inspector-panel");
+    await expect(inspector).toBeVisible();
+    const box = await inspector.boundingBox();
+    expect(box?.x).toBeGreaterThanOrEqual(0);
+    expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(390);
   });
 });

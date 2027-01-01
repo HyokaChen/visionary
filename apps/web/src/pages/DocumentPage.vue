@@ -345,6 +345,9 @@ function avatarLabel(name: string) {
           </button>
           <AnimatePresence>
             <motion.div v-if="moreOpen" v-menu class="more-menu" @keydown.tab="moreOpen = false" @keydown.esc.stop.prevent="moreOpen = false; restoreFocus(moreTrigger)">
+              <button type="button" @click="moreOpen = false; openCommandPalette()">
+                <CommandIcon :size="14" :stroke-width="1.8" /> Command palette
+              </button>
               <button type="button" @click="moreOpen = false; void copyDocumentLink()">
                 <Copy :size="14" :stroke-width="1.8" /> Copy document link
               </button>

@@ -69,7 +69,7 @@ export function computeFitViewport(input: FitViewportInput): ViewportRect {
     : Math.max(160, rightEdge - railWidth - 116);
   const availableHeight = Math.max(
     160,
-    height - (compact ? 92 : 140) - Math.max(0, input.bottomHeight ?? 0),
+    height - (compact ? 124 : 140) - Math.max(0, input.bottomHeight ?? 0),
   );
   const scale = clamp(
     Math.min(availableWidth / slideWidth, availableHeight / slideHeight),
@@ -81,7 +81,7 @@ export function computeFitViewport(input: FitViewportInput): ViewportRect {
     x: compact
       ? (width - slideWidth * scale) / 2
       : railWidth + Math.max(20, (rightEdge - railWidth - slideWidth * scale) / 2),
-    y: compact ? 68 : 88,
+    y: compact ? 100 : 88,
   };
 }
 

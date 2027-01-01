@@ -84,8 +84,10 @@ const host = useTemplateRef<HTMLDivElement>("host");
 const typeMenuRef = useTemplateRef<HTMLDivElement>("typeMenuRef");
 const toolbarPopoverRef = useTemplateRef<HTMLDivElement>("toolbarPopoverRef");
 const blockMenuRef = useTemplateRef<HTMLDivElement>("blockMenuRef");
+const colorControl = useTemplateRef<HTMLDivElement>("colorControl");
 const colorPaletteRef = useTemplateRef<HTMLDivElement>("colorPaletteRef");
 const contextMenuRef = useTemplateRef<HTMLDivElement>("contextMenuRef");
+const colorPaletteStyle = ref<Record<string, string>>({});
 
 const state = shallowReactive<DocumentUiState>({
   title: "Untitled",
@@ -590,7 +592,17 @@ function togglePalette(): void {
   typeMenuOpen.value = false;
   toolbarMenu.value = null;
   cancelScheduledFocus();
-  paletteOpen.value = !paletteOpen.value;
+  const next = !paletteOpen.value;
+  if (next) {
+    const rect = colorControl.value?.getBoundingClientRect();
+    const width = 120;
+    const left = rect
+      ? Math.max(8, Math.min(rect.right - width, window.innerWidth - width - 8))
+      : 8;
+    const top = rect ? Math.max(8, Math.min(rect.bottom + 8, window.innerHeight - 128)) : 16;
+    colorPaletteStyle.value = { left: `${left}px`, top: `${top}px` };
+  }
+  paletteOpen.value = next;
 }
 
 function applyTextColor(commandId: string): void {
@@ -810,7 +822,9 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
 function handleGlobalPointerDown(event: PointerEvent): void {
   const target = event.target;
   if (!(target instanceof Element)) return;
-  if (paletteOpen.value && !target.closest(".color-control")) paletteOpen.value = false;
+  if (paletteOpen.value && !target.closest(".color-control, .color-palette")) {
+    paletteOpen.value = false;
+  }
   if (state.blockMenu && !target.closest(".block-menu")) editor?.closeBlockMenu();
 }
 
@@ -912,7 +926,7 @@ const selectionStyle = computed(() => ({
           </button>
         </div>
 
-        <div class="color-control">
+        <div ref="colorControl" class="color-control">
           <button
             type="button"
             class="icon-button"
@@ -926,21 +940,31 @@ const selectionStyle = computed(() => ({
           >
             <Palette :size="15" :stroke-width="1.8" aria-hidden="true" />
           </button>
-          <div v-if="paletteOpen" ref="colorPaletteRef" v-menu class="color-palette" role="menu" aria-label="Text colors">
-            <button
-              v-for="color in TEXT_COLOR_OPTIONS"
-              :key="color.commandId"
-              type="button"
-              class="swatch"
-              :data-command-id="color.commandId"
-              :style="{ background: color.value }"
-              :aria-label="color.label"
-              :title="color.label"
-              @click="applyTextColor(color.commandId)"
+          <Teleport to="body">
+            <div
+              v-if="paletteOpen"
+              ref="colorPaletteRef"
+              v-menu
+              class="color-palette"
+              role="menu"
+              aria-label="Text colors"
+              :style="colorPaletteStyle"
             >
-              <Check v-if="state.marks.color === color.value" :size="11" :stroke-width="2.4" />
-            </button>
-          </div>
+              <button
+                v-for="color in TEXT_COLOR_OPTIONS"
+                :key="color.commandId"
+                type="button"
+                class="swatch"
+                :data-command-id="color.commandId"
+                :style="{ background: color.value }"
+                :aria-label="color.label"
+                :title="color.label"
+                @click="applyTextColor(color.commandId)"
+              >
+                <Check v-if="state.marks.color === color.value" :size="11" :stroke-width="2.4" />
+              </button>
+            </div>
+          </Teleport>
         </div>
         <button
           type="button"
@@ -1818,9 +1842,8 @@ button:disabled {
   position: relative;
 }
 .color-palette {
-  position: absolute;
-  top: 34px;
-  right: 0;
+  position: fixed;
+  z-index: 60;
   display: grid;
   grid-template-columns: repeat(4, 20px);
   gap: 6px;
@@ -1829,7 +1852,6 @@ button:disabled {
   border-radius: var(--radius-lg);
   background: var(--color-surface-glow);
   box-shadow: 0 8px 24px rgb(10 29 8 / 10%);
-  z-index: 16;
 }
 .color-palette .swatch {
   display: grid;

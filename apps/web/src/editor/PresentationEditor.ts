@@ -166,6 +166,7 @@ const RAIL_CARD_HEIGHT = 72;
 const RAIL_CARD_WIDTH = 128;
 const RAIL_CARD_PITCH = RAIL_CARD_HEIGHT + 14;
 const RAIL_CARD_TOP = 46;
+const RAIL_FOOTER = 56;
 const SLIDE_WIDTH = 1280;
 const SLIDE_HEIGHT = 720;
 const TEXT_PADDING_X = 12;
@@ -2414,7 +2415,7 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private railViewportHeight(): number {
-    return Math.max(0, this.stage.height - RAIL_CARD_TOP - 24);
+    return Math.max(0, this.stage.height - RAIL_CARD_TOP - 24 - RAIL_FOOTER);
   }
 
   private ensureRailVisible(index: number): void {

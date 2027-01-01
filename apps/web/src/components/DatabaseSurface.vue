@@ -161,8 +161,12 @@ const colorHex = ref("#991e4b");
 const columnColorFieldId = ref("");
 const columnColorHex = ref("#729D92");
 const fieldConfigId = ref<string | null>(null);
-const viewportWidth = window.innerWidth;
-const viewportHeight = window.innerHeight;
+const viewportWidth = ref(window.innerWidth);
+const viewportHeight = ref(window.innerHeight);
+function syncViewport(): void {
+  viewportWidth.value = window.innerWidth;
+  viewportHeight.value = window.innerHeight;
+}
 
 const promptState = reactive({
   open: false,
@@ -311,7 +315,7 @@ const canCreateSelectOption = computed(() => {
   const field = cellField.value;
   const label = createSelectLabel.value.toLowerCase();
   if (!field || (field.type !== "singleSelect" && field.type !== "multiSelect")) return false;
-  if (!label || field.config.options.length >= 50) return false;
+  if (!label) return false;
   return !field.config.options.some((option) => option.label.toLowerCase() === label);
 });
 const fieldMenuField = computed(() => {
@@ -348,11 +352,13 @@ onMounted(async () => {
   colorFieldId.value = state.fields[0]?.id ?? "";
   columnColorFieldId.value = state.fields[0]?.id ?? "";
   window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("resize", syncViewport);
 });
 
 onBeforeUnmount(() => {
   if (toastTimer) window.clearTimeout(toastTimer);
   window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("resize", syncViewport);
   editor?.destroy();
   stage?.destroy();
   editor = null;
@@ -1041,6 +1047,9 @@ function createSelectOption() {
   if (!request || (request.kind !== "select" && request.kind !== "form-select")) return;
   if (request.multi) {
     multiSelection.value = [...multiSelection.value, option.id];
+    if (!window.matchMedia("(pointer: coarse)").matches) {
+      void nextTick(() => selectSearchInput.value?.focus({ preventScroll: true }));
+    }
     return;
   }
   if (request.kind === "form-select") editor.approveFormSelect(request.fieldId, option.id);
@@ -1384,6 +1393,8 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           v-if="state.viewType === 'search'"
           type="button"
           class="save-query"
+          aria-label="Save query"
+          title="Save query"
           :disabled="!state.canSaveQuery"
           @click="saveQuery"
         >
@@ -2160,7 +2171,7 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
       class="popover cell-popover"
       role="dialog"
       aria-label="Cell value"
-      :style="{ left: `${Math.min(cellMenu.x, viewportWidth - 260)}px`, top: `${Math.min(cellMenu.y, viewportHeight - 300)}px` }"
+      :style="{ left: `${Math.max(8, Math.min(cellMenu.x, viewportWidth - 260))}px`, top: `${Math.max(8, Math.min(cellMenu.y, viewportHeight - 380))}px` }"
       v-bind="popoverMotion"
       @keydown.esc.stop.prevent="closeMenusAndRefocus"
     >

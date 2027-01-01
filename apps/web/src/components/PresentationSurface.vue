@@ -190,17 +190,24 @@ function syncChrome(): void {
   );
 }
 
+const preCompact = { left: false, right: false, notes: true };
+
 function applyCompact(next: boolean, force = false): void {
   if (!force && compact.value === next) return;
+  if (next) {
+    preCompact.left = leftCollapsed.value;
+    preCompact.right = rightCollapsed.value;
+    preCompact.notes = notesDockOpen.value;
+  }
   compact.value = next;
   if (next) {
     leftCollapsed.value = true;
     rightCollapsed.value = true;
     notesDockOpen.value = false;
-  } else if (force) {
-    leftCollapsed.value = false;
-    rightCollapsed.value = false;
-    notesDockOpen.value = true;
+  } else {
+    leftCollapsed.value = preCompact.left;
+    rightCollapsed.value = preCompact.right;
+    notesDockOpen.value = preCompact.notes;
   }
   syncChrome();
 }
@@ -768,6 +775,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
       laser: state.presenting && laser,
       'rail-collapsed': leftCollapsed,
       'inspector-collapsed': rightCollapsed,
+      'notes-open': notesDockOpen,
     }"
     @pointermove="handleSurfacePointerMove"
     @pointerleave="laserPoint.visible = false"
@@ -809,7 +817,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
     </button>
 
     <button
-      v-if="!state.presenting"
+      v-if="!state.presenting && leftCollapsed === compact"
       type="button"
       class="rail-add"
       aria-label="Add slide"
@@ -2508,17 +2516,14 @@ button.present:hover {
   .presentation-bar {
     left: 14px;
     right: 14px;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-  .presentation-bar::-webkit-scrollbar {
-    display: none;
+    flex-wrap: wrap;
+    overflow: visible;
   }
   .presentation-bar > * {
     flex: none;
   }
   .presentation-bar .present {
-    margin-left: 0;
+    margin-left: auto;
   }
   .presentation-surface.rail-collapsed .presentation-bar {
     left: 14px;
@@ -2537,6 +2542,10 @@ button.present:hover {
     top: auto;
     bottom: 72px;
     left: 14px;
+    z-index: 7;
+  }
+  .presentation-surface.notes-open .rail-add {
+    bottom: 148px;
   }
   .inspector-panel {
     top: 60px;
@@ -2570,11 +2579,6 @@ button.present:hover {
   }
   .presentation-surface.rail-collapsed .slide-status {
     left: 16px;
-  }
-  .presentation-bar .present {
-    position: sticky;
-    right: 0;
-    z-index: 1;
   }
   .presenting-controls {
     right: 12px;

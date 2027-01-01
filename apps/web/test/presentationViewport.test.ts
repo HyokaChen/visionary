@@ -31,10 +31,24 @@ describe("presentation viewport helpers", () => {
       bottomHeight: 150,
       compact: true,
     });
-    expect(view.scale).toBeCloseTo(Math.min((390 - 32) / 1280, (780 - 92) / 720), 6);
+    expect(view.scale).toBeCloseTo(Math.min((390 - 32) / 1280, (780 - 124) / 720), 6);
     expect(view.x).toBeCloseTo((390 - 1280 * view.scale) / 2, 6);
-    expect(view.y).toBe(68);
+    expect(view.y).toBe(100);
     expect(view.x + 1280 * view.scale).toBeLessThanOrEqual(390);
+    expect(view.y + 720 * view.scale).toBeLessThanOrEqual(780);
+  });
+
+  it("reserves compact chrome when height dominates the fit", () => {
+    const view = computeFitViewport({
+      width: 1200,
+      height: 400,
+      railWidth: 172,
+      inspectorWidth: 292,
+      compact: true,
+    });
+    expect(view.scale).toBeCloseTo((400 - 124) / 720, 6);
+    expect(view.y).toBe(100);
+    expect(view.y + 720 * view.scale).toBeLessThanOrEqual(400);
   });
 
   it("contain-fits the presentation stage without reserving editor chrome", () => {
