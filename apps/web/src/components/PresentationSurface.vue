@@ -48,7 +48,7 @@ import {
 } from "@lucide/vue";
 import type { LoroDoc } from "loro-crdt";
 import type { CanvasShapeBlock, CanvasTextBlock, SlideTransition, Transform } from "@visionary/core";
-import type { CollabSession } from "@/collab/session";
+import type { CollabSession, PeerPresence } from "@/collab/session";
 import { uploadMedia } from "@/api/media";
 import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
 import {
@@ -62,6 +62,7 @@ const props = defineProps<{
   doc: LoroDoc;
   documentId: string;
   session: CollabSession;
+  peers: PeerPresence[];
 }>();
 const emit = defineEmits<{ "presenting-change": [boolean] }>();
 
@@ -548,10 +549,16 @@ onMounted(async () => {
       }
     },
   );
+  editor.setPeers(props.peers);
   syncChrome();
   document.addEventListener("pointerdown", closeFloatingMenus);
   document.addEventListener("keydown", handleGlobalKeydown);
 });
+
+watch(
+  () => props.peers,
+  (peers) => editor?.setPeers(peers),
+);
 
 onBeforeUnmount(() => {
   if (compactQuery && compactListener) {

@@ -67,6 +67,7 @@ watch(
         :doc="doc"
         :document-id="documentId"
         :session="session"
+        :peers="peers"
         @presenting-change="emit('presenting-change', $event)"
       />
     </template>

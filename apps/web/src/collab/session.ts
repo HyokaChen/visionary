@@ -87,6 +87,9 @@ export class CollabSession {
   private presenceWriteQueued = false;
   private peersKey = "";
   private presenceHeartbeat: number | null = null;
+  private reconnectTimer: number | null = null;
+  private reconnectAttempt = 0;
+  private peersSubscribed = false;
   private destroyed = false;
 
   constructor(options: CollabSessionOptions, doc?: LoroDoc) {
@@ -194,30 +197,53 @@ export class CollabSession {
       if (this.destroyed) return;
       this.presenceKey = "";
       this.setPresence(this.presenceTarget);
+      this.reconnectAttempt = 0;
       this.options.onConnection("connected");
       await this.checkpoint(this.sequence - 1);
     } catch (error) {
       console.error("Collaboration connection failed", error);
-      if (!this.destroyed) this.options.onConnection("disconnected");
+      void this.ephemeralRoom?.destroy().catch(() => undefined);
+      void this.documentRoom?.destroy().catch(() => undefined);
+      this.ephemeralRoom = null;
+      this.documentRoom = null;
+      this.client = null;
+      client.destroy();
+      if (!this.destroyed) {
+        this.options.onConnection("disconnected");
+        this.scheduleReconnect();
+      }
     }
 
-    const offStore = this.store.subscribe((event) => {
-      if (event.by === "local") return;
-      const own = this.doc.peerIdStr;
-      let foreign = false;
-      for (const id of event.added) {
-        if (id !== own) foreign = true;
-      }
-      for (const id of event.updated) {
-        if (id !== own) foreign = true;
-      }
-      for (const id of event.removed) {
-        if (id !== own) foreign = true;
-      }
-      if (foreign) this.emitPeers();
-    });
-    this.unsubscribes.push(offStore);
+    if (!this.peersSubscribed) {
+      const offStore = this.store.subscribe((event) => {
+        if (event.by === "local") return;
+        const own = this.doc.peerIdStr;
+        let foreign = false;
+        for (const id of event.added) {
+          if (id !== own) foreign = true;
+        }
+        for (const id of event.updated) {
+          if (id !== own) foreign = true;
+        }
+        for (const id of event.removed) {
+          if (id !== own) foreign = true;
+        }
+        if (foreign) this.emitPeers();
+      });
+      this.unsubscribes.push(offStore);
+      this.peersSubscribed = true;
+    }
     this.emitPeers();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.destroyed || this.reconnectTimer !== null) return;
+    const delay = Math.min(5_000, 500 * 2 ** this.reconnectAttempt);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.destroyed) void this.connect();
+    }, delay);
   }
 
   setPresence(target: PresenceTarget | null): void {
@@ -304,6 +330,8 @@ export class CollabSession {
     this.localUnsubscribe?.();
     if (this.presenceHeartbeat !== null) window.clearInterval(this.presenceHeartbeat);
     this.presenceHeartbeat = null;
+    if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
     for (const unsubscribe of this.unsubscribes) unsubscribe();
     void this.ephemeralRoom?.destroy().catch(() => undefined);
     void this.documentRoom?.destroy().catch(() => undefined);

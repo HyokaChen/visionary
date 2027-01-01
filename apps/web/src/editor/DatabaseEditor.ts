@@ -401,6 +401,7 @@ export class DatabaseEditor implements TextInputHost {
   private readonly peerLayer = new Container();
   private readonly peerLabels = new Map<string, Text>();
   private peers: PeerPresence[] = [];
+  private presenceKey = "";
   private snapshot: DatabaseBlock | null = null;
   /** True when the editor snapshot matches the current Loro state. */
   private snapshotSynced = false;
@@ -659,6 +660,7 @@ export class DatabaseEditor implements TextInputHost {
     if (!key || key === this.databaseKey) return;
     if (!this.doc.getMap("databases").get(key)) return;
     this.databaseKey = key;
+    this.presenceKey = "";
     this.snapshot = null;
     this.snapshotSynced = false;
     this.activeViewId = null;
@@ -715,6 +717,7 @@ export class DatabaseEditor implements TextInputHost {
     if (!this.snapshot) return;
     const next = this.snapshot.props.views.find((view) => view.id === viewId);
     if (!next) return;
+    this.presenceKey = "";
     this.activeViewId = viewId;
     if (next.type === "form") {
       this.recordOpen = false;
@@ -4731,9 +4734,24 @@ export class DatabaseEditor implements TextInputHost {
     return cells;
   }
 
+  private publishPresence(view: View | null): void {
+    if (!view || view.type !== "grid" || !this.snapshot) return;
+    const cell = this.selectedCell;
+    const key = `${this.snapshot.props.id}\u0000${view.id}\u0000${cell?.rowId ?? ""}\u0000${cell?.fieldId ?? ""}`;
+    if (key === this.presenceKey) return;
+    this.presenceKey = key;
+    this.onPresence({
+      databaseId: this.snapshot.props.id,
+      viewId: view.id,
+      rowId: cell?.rowId,
+      fieldId: cell?.fieldId,
+    });
+  }
+
   private emitState(): void {
     if (!this.snapshot) return;
     const view = this.activeView();
+    this.publishPresence(view);
     const draft = view ? this.drafts.get(view.id) : undefined;
     const selection = this.gridSelectionRange();
     const selectedCellCount = selection

@@ -43,6 +43,7 @@ import {
   type RichTextLayout,
   type TextInputHost,
 } from "@visionary/pixi-editor";
+import type { PeerPresence } from "@/collab/session";
 import { createRichTextDisplay, updateRichTextDisplay } from "./textRender.js";
 import { screenToLocal, type PixiStage } from "./pixi.js";
 import {
@@ -214,6 +215,8 @@ export class PresentationEditor implements TextInputHost {
   private readonly slideLayer = new Container();
   private readonly rail = new Container();
   private readonly overlay = new Graphics();
+  private readonly peerLayer = new Container();
+  private readonly peerLabels = new Map<string, Text>();
   private slideContainer: Container | null = null;
   private slideBackground: Graphics | null = null;
   private slideEmptyHint: Container | null = null;
@@ -284,6 +287,7 @@ export class PresentationEditor implements TextInputHost {
   private selectionBar: PresentationSelectionBar | null = null;
   private previews = new Map<string, Transform>();
   private hoveredId: string | null = null;
+  private peers: PeerPresence[] = [];
   private readonly flatById = new Map<string, FlatCanvas>();
   private readonly sceneIndex = new CanvasSceneIndex();
   private blockLayouts = new Map<string, RichTextLayout>();
@@ -294,6 +298,7 @@ export class PresentationEditor implements TextInputHost {
   private cleanups: (() => void)[] = [];
   private blinkTimer: number | null = null;
   private lastStateKey = "";
+  private presenceKey = "";
   private lastHit: { time: number; x: number; y: number; id: string } | null = null;
   private destroyed = false;
 
@@ -314,7 +319,7 @@ export class PresentationEditor implements TextInputHost {
     this.undoManager = new UndoManager(doc, { mergeInterval: 600, maxUndoSteps: 200 });
     this.input.attach(this);
     this.stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.slideLayer, this.rail, this.overlay);
+    this.root.addChild(this.background, this.slideLayer, this.rail, this.overlay, this.peerLayer);
     this.stage.app.canvas.tabIndex = 0;
     this.stage.app.canvas.setAttribute("aria-label", "Presentation canvas");
     this.computeViewport(true);
@@ -357,7 +362,16 @@ export class PresentationEditor implements TextInputHost {
     this.blockSignatures.clear();
     this.blockViewIds.clear();
     this.activeRenderIds.clear();
+    this.peerLabels.clear();
     this.root.destroy({ children: true });
+  }
+
+  setPeers(peers: PeerPresence[]): void {
+    this.peers = peers;
+    this.overlay.clear();
+    this.renderSelection();
+    this.renderEditingOverlay();
+    this.stage.render();
   }
 
   setActiveSlide(id: string): void {
@@ -2584,6 +2598,68 @@ export class PresentationEditor implements TextInputHost {
     return number;
   }
 
+  private renderPeerOverlay(): void {
+    const slideId = this.activeSlideId ?? "";
+    if (this.peers.length === 0 || !slideId) {
+      this.peerLayer.visible = false;
+      if (this.peerLabels.size > 0) {
+        for (const label of this.peerLabels.values()) {
+          label.removeFromParent();
+          label.destroy();
+        }
+        this.peerLabels.clear();
+      }
+      return;
+    }
+    const alive = new Set<string>();
+    for (const peer of this.peers) {
+      const target = peer.target;
+      if (
+        !target ||
+        target.kind !== "canvas" ||
+        target.slideId !== slideId ||
+        !target.blockId
+      ) {
+        continue;
+      }
+      const entry = this.flatById.get(target.blockId);
+      if (!entry) continue;
+      alive.add(peer.peerId);
+      const color = /^#[0-9A-Fa-f]{6}$/.test(peer.color)
+        ? Number.parseInt(peer.color.slice(1), 16)
+        : 0x64748b;
+      const corners = this.screenCorners(entry);
+      this.overlay
+        .poly(corners.flatMap((point) => [point.x, point.y]))
+        .stroke({ color, width: 1.8 });
+      let label = this.peerLabels.get(peer.peerId);
+      if (!label) {
+        label = createText({
+          text: "",
+          style: { fontFamily: "Inter", fontSize: 10, fontWeight: 600, fill: 0xffffff },
+        });
+        this.peerLabels.set(peer.peerId, label);
+        this.peerLayer.addChild(label);
+      }
+      const name = peer.name.slice(0, 24);
+      if (label.text !== name) label.text = name;
+      const bounds = this.screenBounds(entry);
+      const labelWidth = Math.min(160, Math.max(32, label.width + 10));
+      const labelX = Math.min(Math.max(4, bounds.minX), this.stage.width - labelWidth - 4);
+      const labelY = Math.max(4, bounds.minY - 17);
+      this.overlay.roundRect(labelX, labelY, labelWidth, 15, 3).fill({ color, alpha: 0.92 });
+      label.x = labelX + 5;
+      label.y = labelY + 2;
+    }
+    for (const [peerId, label] of this.peerLabels) {
+      if (alive.has(peerId)) continue;
+      this.peerLabels.delete(peerId);
+      label.removeFromParent();
+      label.destroy();
+    }
+    this.peerLayer.visible = alive.size > 0;
+  }
+
   private renderSelection(): void {
     if (this.hoveredId && !this.selectedIds.includes(this.hoveredId)) {
       const hovered = this.flatById.get(this.hoveredId);
@@ -2594,10 +2670,16 @@ export class PresentationEditor implements TextInputHost {
           .stroke({ color: 0xc5ccb6, width: 1 });
       }
     }
-    if (this.selectedIds.length === 0) return;
+    if (this.selectedIds.length === 0) {
+      this.renderPeerOverlay();
+      return;
+    }
     if (this.selectedIds.length === 1) {
       const selected = this.flatById.get(this.selectedIds[0]);
-      if (!selected) return;
+      if (!selected) {
+        this.renderPeerOverlay();
+        return;
+      }
       this.drawSelectionBox(selected);
       this.drawHandles(selected);
     } else {
@@ -2606,6 +2688,7 @@ export class PresentationEditor implements TextInputHost {
         if (entry) this.drawSelectionBox(entry);
       }
     }
+    this.renderPeerOverlay();
   }
 
   private drawSelectionBox(entry: FlatCanvas): void {
@@ -2749,6 +2832,12 @@ export class PresentationEditor implements TextInputHost {
   private emitState(): void {
     const slide = this.activeSlide();
     const selected = this.selectedBlock();
+    const targetId = selected?.id ?? this.selectedIds[0] ?? null;
+    const selectionKey = `${slide?.id ?? ""}\u0000${targetId ?? ""}`;
+    if (selectionKey !== this.presenceKey) {
+      this.presenceKey = selectionKey;
+      this.onPresence(slide?.id ?? this.requireSlideId(), targetId);
+    }
     this.selectionBar = this.computeSelectionBar();
     const state: PresentationUiState = {
       slides: this.slides.map((item, index) => ({ id: item.id, index })),

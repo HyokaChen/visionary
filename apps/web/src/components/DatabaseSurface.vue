@@ -559,7 +559,7 @@ function selectView(id: string): void {
   editor?.setActiveView(id);
   const view = state.views.find((item) => item.id === id);
   const table = state.tables.find((item) => item.key === state.activeDatabaseKey);
-  if (view) {
+  if (view && view.type !== "grid") {
     props.session.updatePresence({
       kind: "view",
       databaseId: table?.id ?? state.activeDatabaseKey,
