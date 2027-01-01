@@ -76,6 +76,14 @@ test.describe("touch layout", () => {
   });
 });
 
+test("mobile viewport opts into safe-area insets", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator('meta[name="viewport"]')).toHaveAttribute(
+    "content",
+    /viewport-fit=cover/,
+  );
+});
+
 test.describe("compact layout", () => {
   test.use({ viewport: { width: 390, height: 844 } });
 

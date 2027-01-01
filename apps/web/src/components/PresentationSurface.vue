@@ -2547,12 +2547,12 @@ button.present:hover {
   }
   .rail-add {
     top: auto;
-    bottom: 72px;
+    bottom: calc(72px + env(safe-area-inset-bottom));
     left: 14px;
     z-index: 7;
   }
   .presentation-surface.notes-open .rail-add {
-    bottom: 148px;
+    bottom: calc(148px + env(safe-area-inset-bottom));
   }
   .inspector-panel {
     top: 60px;
@@ -2569,7 +2569,7 @@ button.present:hover {
   .notes-shell {
     left: 12px;
     right: 12px;
-    bottom: 36px;
+    bottom: calc(36px + env(safe-area-inset-bottom));
     z-index: 6;
   }
   .notes-dock {
@@ -2577,7 +2577,7 @@ button.present:hover {
   }
   .slide-status {
     left: 16px;
-    bottom: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom));
     max-width: calc(100% - 170px);
     overflow: hidden;
     font-size: 8px;
@@ -2589,7 +2589,7 @@ button.present:hover {
   }
   .presenting-controls {
     right: 12px;
-    bottom: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom));
   }
 }
 </style>

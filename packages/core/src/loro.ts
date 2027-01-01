@@ -13,6 +13,7 @@ import type {
   DocumentKind,
   DocumentSnapshot,
   Field,
+  FieldGroup,
   FilterGroup,
   FlowBlock,
   Manifest,
@@ -480,6 +481,11 @@ export function writeViewMap(map: LoroMap, view: View): void {
     } else {
       map.delete("columnColors");
     }
+    if (view.config.fieldGroups !== undefined) {
+      map.set("fieldGroups", view.config.fieldGroups);
+    } else {
+      map.delete("fieldGroups");
+    }
     if (view.config.frozenFieldId !== undefined) {
       map.set("frozenFieldId", view.config.frozenFieldId);
     } else {
@@ -610,6 +616,7 @@ export function readViewMap(map: LoroMap): View {
     const groupByFieldIds = map.get("groupByFieldIds");
     const columnColors = map.get("columnColors");
     const frozenFieldId = map.get("frozenFieldId");
+    const fieldGroups = map.get("fieldGroups");
     const collapsedGroupIds = map.get("collapsedGroupIds");
     const conditionalColors = map.get("conditionalColors");
     return {
@@ -629,6 +636,7 @@ export function readViewMap(map: LoroMap): View {
         ...(columnColors && typeof columnColors === "object" && !Array.isArray(columnColors)
           ? { columnColors: columnColors as Record<string, string> }
           : {}),
+        ...(Array.isArray(fieldGroups) ? { fieldGroups: fieldGroups as FieldGroup[] } : {}),
         ...(frozenFieldId === undefined || frozenFieldId === null
           ? {}
           : { frozenFieldId: frozenFieldId as string }),

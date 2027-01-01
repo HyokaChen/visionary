@@ -663,6 +663,7 @@ function checkViewConfig(
           "conditionalColors",
           "columnColors",
           "frozenFieldId",
+          "fieldGroups",
         ],
         `${path}.config`,
       );
@@ -711,6 +712,48 @@ function checkViewConfig(
               fail(`${path}.config.columnColors references unknown field ${id}`);
             }
             checkColor(color, `${path}.config.columnColors.${id}`);
+          }
+        }
+        if (config.fieldGroups !== undefined) {
+          const groups = checkArray(config.fieldGroups, `${path}.config.fieldGroups`);
+          const groupIds = new Set<string>();
+          const groupedFields = new Set<string>();
+          for (const [index, value] of groups.entries()) {
+            const group = checkObject(value, `${path}.config.fieldGroups[${index}]`);
+            const id = checkId(group.id, `${path}.config.fieldGroups[${index}].id`);
+            if (groupIds.has(id)) {
+              fail(`${path}.config.fieldGroups contains duplicate group ${id}`);
+            }
+            groupIds.add(id);
+            const name = checkString(group.name, `${path}.config.fieldGroups[${index}].name`);
+            if (name.length === 0 || name.length > 40) {
+              fail(`${path}.config.fieldGroups[${index}].name must be 1-40 characters`);
+            }
+            const fieldIds = checkArray(
+              group.fieldIds,
+              `${path}.config.fieldGroups[${index}].fieldIds`,
+            );
+            if (fieldIds.length === 0) {
+              fail(`${path}.config.fieldGroups[${index}] needs at least one field`);
+            }
+            const seen = new Set<string>();
+            for (const fieldValue of fieldIds) {
+              const fieldId = checkId(
+                fieldValue,
+                `${path}.config.fieldGroups[${index}].fieldIds`,
+              );
+              if (seen.has(fieldId)) {
+                fail(`${path}.config.fieldGroups[${index}] contains duplicate fields`);
+              }
+              seen.add(fieldId);
+              if (!fieldById.has(fieldId)) {
+                fail(`${path}.config.fieldGroups[${index}] references unknown field ${fieldId}`);
+              }
+              if (groupedFields.has(fieldId)) {
+                fail(`${path}.config.fieldGroups contains field ${fieldId} more than once`);
+              }
+              groupedFields.add(fieldId);
+            }
           }
         }
         if (config.collapsedGroupIds !== undefined) {

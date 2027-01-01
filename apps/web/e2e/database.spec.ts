@@ -16,6 +16,47 @@ test("duplicates a field next to its source", async ({ page, request }) => {
   await expect(page.locator(".database-status")).toContainText("3 fields");
 });
 
+test("creates and edits a field group", async ({ page, request }) => {
+  const created = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "database", title: "Field group smoke" },
+  });
+  expect(created.status()).toBe(201);
+  const id = ((await created.json()) as { id: string }).id;
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+  await page.getByRole("button", { name: "Display settings" }).click();
+  await page.getByRole("button", { name: "New field group" }).click();
+  const dialog = page.getByRole("dialog", { name: "Field group" });
+  await dialog.getByLabel("Field group name").fill("Group A");
+  await dialog.getByRole("checkbox", { name: "Name", exact: true }).check();
+  await dialog.getByRole("checkbox", { name: "Status", exact: true }).check();
+  await dialog.getByRole("button", { name: "Save" }).click();
+  await page.getByRole("button", { name: "Display settings" }).click();
+  await expect(page.locator(".field-group-list")).toContainText("Group A");
+  await page.getByRole("button", { name: "Edit field group" }).click();
+  await expect(dialog.getByLabel("Field group name")).toHaveValue("Group A");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("inserts a column left or right of the chosen field", async ({ page, request }) => {
+  const created = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "database", title: "Insert column smoke" },
+  });
+  expect(created.status()).toBe(201);
+  const id = ((await created.json()) as { id: string }).id;
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+  const canvas = page.locator("canvas");
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("Database canvas has no box");
+  await page.mouse.click(box.x + 168, box.y + 180);
+  await page.getByRole("button", { name: "Insert column right" }).click();
+  const dialog = page.getByRole("dialog", { name: "Insert column" });
+  await dialog.getByLabel("Column name").fill("Inserted");
+  await dialog.getByRole("button", { name: "Insert", exact: true }).click();
+  await expect(page.locator(".database-status")).toContainText("3 fields");
+});
+
 test("creates a select option from a cell", async ({ page, request }) => {
   const created = await request.post("http://127.0.0.1:5100/api/documents", {
     data: { kind: "database", title: "Select option smoke" },

@@ -50,6 +50,7 @@ import type {
   CellValue,
   ConditionalColorRule,
   Field,
+  FieldGroup,
   FilterGroup,
   FilterOperator,
   FilterRule,
@@ -122,6 +123,7 @@ const state = shallowReactive<DatabaseUiState>({
   conditionalColors: [],
   columnColors: {},
   frozenFieldId: null,
+  fieldGroups: [],
   visibleFieldIds: [],
   formFieldIds: [],
   requiredFieldIds: [],
@@ -186,6 +188,26 @@ const newFieldType = ref<Field["type"]>("text");
 const newFieldName = ref("");
 const newFieldExpression = ref("");
 const newFieldError = ref("");
+const fieldGroupEditor = ref<{
+  id: string | null;
+  name: string;
+  fieldIds: string[];
+  error: string;
+} | null>(null);
+const insertFieldEditor = ref<{
+  afterId: string | null;
+  side: "left" | "right";
+  name: string;
+  type: Field["type"];
+  expression: string;
+  error: string;
+} | null>(null);
+const fieldGroupFields = computed(() =>
+  state.fields.filter((field) =>
+    state.visibleFieldIds.includes(field.id) ||
+    fieldGroupEditor.value?.fieldIds.includes(field.id),
+  ),
+);
 const colorFieldId = ref("");
 const colorOperator = ref<FilterOperator>("eq");
 const colorValue = ref("");
@@ -1250,6 +1272,117 @@ function duplicateField(fieldId: string): void {
   showToast("Field duplicated");
 }
 
+function openFieldGroupEditor(group?: FieldGroup): void {
+  fieldGroupEditor.value = {
+    id: group?.id ?? null,
+    name: group?.name ?? "Field group",
+    fieldIds: group ? [...group.fieldIds] : [],
+    error: "",
+  };
+}
+
+function toggleFieldGroupField(fieldId: string): void {
+  const draft = fieldGroupEditor.value;
+  if (!draft) return;
+  draft.fieldIds = draft.fieldIds.includes(fieldId)
+    ? draft.fieldIds.filter((id) => id !== fieldId)
+    : [...draft.fieldIds, fieldId];
+  draft.error = "";
+}
+
+function saveFieldGroup(): void {
+  const draft = fieldGroupEditor.value;
+  if (!draft) return;
+  const name = draft.name.trim();
+  if (name.length === 0 || name.length > 40) {
+    draft.error = "Name must be 1-40 characters.";
+    return;
+  }
+  if (draft.fieldIds.length === 0) {
+    draft.error = "Choose at least one field.";
+    return;
+  }
+  const claimed = new Set(
+    state.fieldGroups
+      .filter((group) => group.id !== draft.id)
+      .flatMap((group) => group.fieldIds),
+  );
+  if (draft.fieldIds.some((fieldId) => claimed.has(fieldId))) {
+    draft.error = "A field can belong to only one group.";
+    return;
+  }
+  const next = draft.id
+    ? state.fieldGroups.map((group) =>
+        group.id === draft.id
+          ? { ...group, name, fieldIds: [...draft.fieldIds] }
+          : group,
+      )
+    : [
+        ...state.fieldGroups,
+        { id: crypto.randomUUID(), name, fieldIds: [...draft.fieldIds] },
+      ];
+  editor?.setFieldGroups(next);
+  fieldGroupEditor.value = null;
+  closeMenus();
+}
+
+function removeFieldGroup(groupId: string): void {
+  editor?.setFieldGroups(state.fieldGroups.filter((group) => group.id !== groupId));
+}
+
+function deleteFieldGroupFromEditor(): void {
+  const groupId = fieldGroupEditor.value?.id;
+  if (!groupId) return;
+  removeFieldGroup(groupId);
+  fieldGroupEditor.value = null;
+}
+
+function fieldGroupSummary(group: FieldGroup): string {
+  return group.fieldIds
+    .map((fieldId) => state.fields.find((field) => field.id === fieldId)?.name)
+    .filter((name): name is string => Boolean(name))
+    .join(" · ");
+}
+
+function openInsertFieldEditor(fieldId: string, side: "left" | "right"): void {
+  const fields = state.visibleFieldIds;
+  const index = fields.indexOf(fieldId);
+  const afterId = side === "left"
+    ? (index <= 0 ? null : fields[index - 1])
+    : fieldId;
+  insertFieldEditor.value = {
+    afterId,
+    side,
+    name: "",
+    type: "text",
+    expression: "",
+    error: "",
+  };
+  closeMenus();
+}
+
+function saveInsertField(): void {
+  const draft = insertFieldEditor.value;
+  if (!draft) return;
+  const expression = draft.expression.trim();
+  if (draft.type === "formula" && expression.length > 0) {
+    const error = validateFormula(
+      expression,
+      state.fields,
+      undefined,
+      state.tableName,
+      editor?.formulaTables(),
+    );
+    if (error) {
+      draft.error = error;
+      return;
+    }
+  }
+  const name = draft.name.trim() || fieldTypeLabel(draft.type);
+  editor?.addFieldOfType(draft.type, name, expression, draft.afterId);
+  insertFieldEditor.value = null;
+}
+
 function deleteFieldFromMenu(fieldId: string): void {
   if (!state.canDeleteField) return;
   editor?.deleteField(fieldId);
@@ -2023,6 +2156,28 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
               <X :size="12" :stroke-width="1.8" aria-hidden="true" /> Clear column fills
             </button>
           </section>
+          <hr />
+          <section class="display-section">
+            <p class="section-label">Field groups</p>
+            <ul v-if="state.fieldGroups.length" class="field-group-list">
+              <li v-for="group in state.fieldGroups" :key="group.id">
+                <span class="field-group-copy">
+                  <strong>{{ group.name }}</strong>
+                  <small>{{ fieldGroupSummary(group) }}</small>
+                </span>
+                <button type="button" class="icon" aria-label="Edit field group" title="Edit field group" @click="openFieldGroupEditor(group)">
+                  <Pencil :size="13" :stroke-width="1.8" />
+                </button>
+                <button type="button" class="icon danger" aria-label="Remove field group" title="Remove field group" @click="removeFieldGroup(group.id)">
+                  <X :size="13" :stroke-width="1.8" />
+                </button>
+              </li>
+            </ul>
+            <p v-else class="empty-note">No field groups yet.</p>
+            <button type="button" class="clear-line" @click="openFieldGroupEditor()">
+              <Plus :size="12" :stroke-width="1.8" aria-hidden="true" /> New field group
+            </button>
+          </section>
         </template>
         <template v-else-if="state.viewType === 'gallery'">
           <label class="config-row">
@@ -2472,6 +2627,14 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <Pencil :size="14" :stroke-width="1.8" aria-hidden="true" />
           Rename field
         </button>
+        <button type="button" class="menu-line" @click="openInsertFieldEditor(fieldMenuField.id, 'left')">
+          <Columns3 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Insert column left
+        </button>
+        <button type="button" class="menu-line" @click="openInsertFieldEditor(fieldMenuField.id, 'right')">
+          <Columns3 :size="14" :stroke-width="1.8" aria-hidden="true" />
+          Insert column right
+        </button>
         <button type="button" class="menu-line" @click="duplicateField(fieldMenuField.id)">
           <Copy :size="14" :stroke-width="1.8" aria-hidden="true" />
           Duplicate field
@@ -2507,6 +2670,97 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <Trash2 :size="14" :stroke-width="1.8" aria-hidden="true" />
           Delete field
         </button>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="fieldGroupEditor" class="cell-backdrop" @click="fieldGroupEditor = null" />
+    <AnimatePresence>
+      <motion.div
+        v-if="fieldGroupEditor"
+        key="field-group"
+        class="popover field-group-popover"
+        role="dialog"
+        aria-label="Field group"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="fieldGroupEditor = null"
+      >
+        <p class="popover-title">{{ fieldGroupEditor.id ? "Edit field group" : "New field group" }}</p>
+        <label class="config-row">
+          <span>Name</span>
+          <input
+            v-model="fieldGroupEditor.name"
+            type="text"
+            maxlength="40"
+            aria-label="Field group name"
+            @input="fieldGroupEditor.error = ''"
+          />
+        </label>
+        <div class="field-group-options">
+          <p class="section-label">Columns</p>
+          <label v-for="field in fieldGroupFields" :key="field.id" class="field-group-option">
+            <input
+              type="checkbox"
+              :checked="fieldGroupEditor.fieldIds.includes(field.id)"
+              @change="toggleFieldGroupField(field.id)"
+            />
+            <component :is="fieldIcon(field.type)" :size="13" :stroke-width="1.8" aria-hidden="true" />
+            <span>{{ field.name }}</span>
+          </label>
+          <p v-if="fieldGroupFields.length === 0" class="empty-note">No visible fields.</p>
+        </div>
+        <p v-if="fieldGroupEditor.error" class="control-error" role="alert">{{ fieldGroupEditor.error }}</p>
+        <footer class="field-group-actions">
+          <button v-if="fieldGroupEditor.id" type="button" class="danger" @click="deleteFieldGroupFromEditor">
+            <Trash2 :size="13" :stroke-width="1.8" /> Delete
+          </button>
+          <button type="button" @click="fieldGroupEditor = null">Cancel</button>
+          <button type="button" class="primary" @click="saveFieldGroup">Save</button>
+        </footer>
+      </motion.div>
+    </AnimatePresence>
+
+    <div v-if="insertFieldEditor" class="cell-backdrop" @click="insertFieldEditor = null" />
+    <AnimatePresence>
+      <motion.div
+        v-if="insertFieldEditor"
+        key="insert-field"
+        class="popover field-group-popover"
+        role="dialog"
+        aria-label="Insert column"
+        v-bind="popoverMotion"
+        @keydown.esc.stop.prevent="insertFieldEditor = null"
+      >
+        <p class="popover-title">Insert column {{ insertFieldEditor.side }}</p>
+        <label class="config-row">
+          <span>Type</span>
+          <select v-model="insertFieldEditor.type" @change="insertFieldEditor.error = ''">
+            <option v-for="type in fieldTypes" :key="type" :value="type">{{ fieldTypeLabel(type) }}</option>
+          </select>
+        </label>
+        <label class="config-row">
+          <span>Name</span>
+          <input
+            v-model="insertFieldEditor.name"
+            type="text"
+            maxlength="80"
+            aria-label="Column name"
+            @input="insertFieldEditor.error = ''"
+          />
+        </label>
+        <textarea
+          v-if="insertFieldEditor.type === 'formula'"
+          v-model="insertFieldEditor.expression"
+          class="formula-input"
+          rows="2"
+          placeholder="SUMIF([Amount], CurrentValue > 50)"
+          aria-label="Column formula"
+          spellcheck="false"
+        />
+        <p v-if="insertFieldEditor.error" class="control-error" role="alert">{{ insertFieldEditor.error }}</p>
+        <footer class="field-group-actions">
+          <button type="button" @click="insertFieldEditor = null">Cancel</button>
+          <button type="button" class="primary" @click="saveInsertField">Insert</button>
+        </footer>
       </motion.div>
     </AnimatePresence>
 
@@ -3474,6 +3728,78 @@ button:disabled {
   padding: 16px;
   box-shadow: 0 22px 60px rgb(10 29 8 / 20%);
 }
+.field-group-list {
+  list-style: none;
+  display: grid;
+  gap: 3px;
+  margin: 6px 0;
+  padding: 0;
+}
+.field-group-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--color-mist);
+}
+.field-group-copy {
+  display: grid;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+}
+.field-group-copy strong,
+.field-group-copy small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.field-group-copy strong {
+  color: var(--color-olive-press);
+  font-size: 11px;
+}
+.field-group-copy small {
+  color: var(--color-sage-gray);
+  font-size: 9px;
+}
+.field-group-popover {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 22;
+  display: grid;
+  gap: 10px;
+  width: min(420px, calc(100% - 40px));
+  max-height: min(600px, calc(100vh - 80px));
+  overflow-y: auto;
+  transform: translate(-50%, -50%);
+  padding: 16px;
+  box-shadow: 0 22px 60px rgb(10 29 8 / 20%);
+}
+.field-group-options {
+  display: grid;
+  gap: 3px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.field-group-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 28px;
+  color: var(--color-olive-press);
+  font-size: 11px;
+}
+.field-group-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+}
+.field-group-actions .danger {
+  margin-right: auto;
+}
 .field-config-head {
   display: flex;
   align-items: flex-start;
@@ -4332,7 +4658,8 @@ button:disabled {
   }
   .database-status {
     gap: 8px;
-    padding: 0 10px;
+    height: calc(28px + env(safe-area-inset-bottom));
+    padding: 0 10px env(safe-area-inset-bottom);
     font-size: 8px;
   }
 }

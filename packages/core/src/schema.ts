@@ -179,6 +179,12 @@ export interface ConditionalColorRule extends FilterRule {
   target: ConditionalColorTarget;
 }
 
+export interface FieldGroup {
+  id: string;
+  name: string;
+  fieldIds: string[];
+}
+
 export interface ViewBaseConfig {
   visibleFieldIds: string[];
   filters: FilterGroup;
@@ -205,6 +211,7 @@ export type GridView = ViewBase<
     conditionalColors?: ConditionalColorRule[];
     columnColors?: Record<string, string>;
     frozenFieldId?: string | null;
+    fieldGroups?: FieldGroup[];
   }
 >;
 export type GalleryView = ViewBase<"gallery", ViewBaseConfig & { coverFieldId: string | null }>;

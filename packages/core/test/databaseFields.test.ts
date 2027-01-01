@@ -143,6 +143,39 @@ describe("person, link and formula fields", () => {
     expect(() => checkSnapshot(materializeSnapshot(doc, documentId, "database"))).not.toThrow();
   });
 
+  it("persists field groups and prunes deleted fields", () => {
+    const doc = databaseDoc();
+    const view = snapshot(doc).props.views[0];
+    executeCommand(doc, {
+      kind: "updateViewConfig",
+      databaseId: "main",
+      viewId: view.id,
+      patch: {
+        fieldGroups: [
+          { id: "grp-1", name: "Status and name", fieldIds: ["status", "name"] },
+        ],
+      },
+    });
+    let grid = snapshot(doc).props.views[0];
+    if (grid.type === "grid") {
+      expect(grid.config.fieldGroups?.[0].fieldIds).toEqual(["status", "name"]);
+    }
+    executeCommand(doc, { kind: "deleteField", databaseId: "main", fieldId: "status" });
+    grid = snapshot(doc).props.views[0];
+    if (grid.type === "grid") {
+      expect(grid.config.fieldGroups?.[0].fieldIds).toEqual(["name"]);
+    }
+    executeCommand(doc, {
+      kind: "updateViewConfig",
+      databaseId: "main",
+      viewId: view.id,
+      patch: { fieldGroups: null },
+    });
+    grid = snapshot(doc).props.views[0];
+    if (grid.type === "grid") expect(grid.config.fieldGroups ?? null).toBeNull();
+    expect(() => checkSnapshot(materializeSnapshot(doc, documentId, "database"))).not.toThrow();
+  });
+
   it("persists filters over person and formula fields", () => {
     const doc = databaseDoc();
     for (const field of [personField, formulaField]) {

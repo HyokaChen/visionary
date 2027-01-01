@@ -18,6 +18,7 @@ import type {
   DatabaseBlock,
   DatabaseData,
   Field,
+  FieldGroup,
   FilterGroup,
   FormulaValue,
   GridGroup,
@@ -102,6 +103,7 @@ export type DatabaseUiState = {
   conditionalColors: ConditionalColorRule[];
   columnColors: Record<string, string>;
   frozenFieldId: string | null;
+  fieldGroups: FieldGroup[];
   visibleFieldIds: string[];
   formFieldIds: string[];
   requiredFieldIds: string[];
@@ -289,6 +291,7 @@ const MONO_FONT = '"JetBrains Mono", "SFMono-Regular", monospace';
 const DEFAULT_GRID_ROW = 36;
 const GROUP_HEADER_HEIGHT = 36;
 const HEADER_HEIGHT = 40;
+const GROUP_BAND_HEIGHT = 22;
 const ROW_NUMBER_WIDTH = 48;
 const TABLE_TOP = 104;
 const TRUNCATE_CACHE_LIMIT = 4_000;
@@ -797,12 +800,13 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
-  addField(field: Field): void {
+  addField(field: Field, afterId?: string | null): void {
     if (!this.snapshot) return;
     executeCommand(this.doc, {
       kind: "insertField",
       databaseId: this.snapshot.props.id,
       field,
+      ...(afterId === undefined ? {} : { afterId }),
     });
     this.refresh();
   }
@@ -822,10 +826,15 @@ export class DatabaseEditor implements TextInputHost {
     this.refresh();
   }
 
-  addFieldOfType(type: Field["type"], name: string, expression = ""): void {
+  addFieldOfType(
+    type: Field["type"],
+    name: string,
+    expression = "",
+    afterId?: string | null,
+  ): void {
     const field = createField(type, name || defaultFieldName(type));
     if (field.type === "formula") field.config.expression = expression.trim();
-    this.addField(field);
+    this.addField(field, afterId);
   }
 
   setFormulaExpression(fieldId: string, expression: string): boolean {
@@ -1009,6 +1018,12 @@ export class DatabaseEditor implements TextInputHost {
     const view = this.activeView();
     if (!view || view.type !== "grid") return;
     this.setDraft({ columnColors: {} });
+  }
+
+  setFieldGroups(groups: FieldGroup[]): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    this.setDraft({ fieldGroups: groups.length > 0 ? groups : null });
   }
 
   private savedView(): View | null {
@@ -3034,6 +3049,35 @@ export class DatabaseEditor implements TextInputHost {
     };
   }
 
+  private groupedGridFields(
+    view: Extract<View, { type: "grid" }>,
+    fields: Field[],
+  ): Field[] {
+    const groups = view.config.fieldGroups ?? [];
+    if (groups.length === 0) return fields;
+    const groupOf = new Map<string, (typeof groups)[number]>();
+    for (const group of groups) {
+      for (const fieldId of group.fieldIds) {
+        if (!groupOf.has(fieldId)) groupOf.set(fieldId, group);
+      }
+    }
+    const ordered: Field[] = [];
+    const emitted = new Set<string>();
+    for (const field of fields) {
+      const group = groupOf.get(field.id);
+      if (!group) {
+        ordered.push(field);
+        continue;
+      }
+      if (emitted.has(group.id)) continue;
+      emitted.add(group.id);
+      for (const member of fields) {
+        if (groupOf.get(member.id)?.id === group.id) ordered.push(member);
+      }
+    }
+    return ordered;
+  }
+
   private gridColumns(view: Extract<View, { type: "grid" }>, fields: Field[]) {
     const bodyLeft = this.layout.panelX + ROW_NUMBER_WIDTH;
     const bodyRight = this.layout.panelX + this.layout.panelWidth - 24;
@@ -3095,14 +3139,18 @@ export class DatabaseEditor implements TextInputHost {
     this.ruleLayer.visible = true;
     this.textLayer.visible = true;
     if (this.gridHeader) this.gridHeader.visible = true;
-    const fields = view.config.visibleFieldIds
+    const visibleFields = view.config.visibleFieldIds
       .map((id) => this.fieldsById.get(id))
       .filter((field): field is Field => Boolean(field));
+    const fields = this.groupedGridFields(view, visibleFields);
     const tableX = this.layout.panelX;
     const headerY = this.layout.panelY + 58;
     const width = this.layout.panelWidth;
     const columns = this.gridColumns(view, fields);
-    const bodyHeight = this.layout.panelHeight - 58 - HEADER_HEIGHT - 10;
+    const fieldGroups = view.config.fieldGroups ?? [];
+    const groupBandHeight = fieldGroups.length > 0 ? GROUP_BAND_HEIGHT : 0;
+    const headerHeight = HEADER_HEIGHT + groupBandHeight;
+    const bodyHeight = this.layout.panelHeight - 58 - headerHeight - 10;
 
     const bodyLeft = tableX + ROW_NUMBER_WIDTH;
     const bodyRight = tableX + width - 24;
@@ -3111,7 +3159,7 @@ export class DatabaseEditor implements TextInputHost {
       bodyRight - bodyLeft,
     );
     const frozenEnd = bodyLeft + frozenWidth;
-    const headerKey = `${tableX}\u0000${headerY}\u0000${width}\u0000${bodyLeft}\u0000${bodyRight}\u0000${view.config.frozenFieldId ?? ""}\u0000${columns
+    const headerKey = `${tableX}\u0000${headerY}\u0000${width}\u0000${bodyLeft}\u0000${bodyRight}\u0000${view.config.frozenFieldId ?? ""}\u0000${JSON.stringify(fieldGroups)}\u0000${columns
       .map((column) => `${column.field.id}\u0000${column.width}\u0000${column.frozen ? 1 : 0}`)
       .join("|")}`;
     if (!this.gridHeader || this.gridHeaderKey !== headerKey) {
@@ -3122,7 +3170,7 @@ export class DatabaseEditor implements TextInputHost {
       const header = new Container();
       header.addChild(
         new Graphics()
-          .rect(tableX, headerY, width - 24, HEADER_HEIGHT)
+          .rect(tableX, headerY, width - 24, headerHeight)
           .fill({ color: 0xeff2e8 }),
       );
       const corner = createText({
@@ -3130,35 +3178,36 @@ export class DatabaseEditor implements TextInputHost {
         style: { fontFamily: MONO_FONT, fontSize: 11, fill: 0xa5ac9f },
       });
       corner.x = tableX + 16;
-      corner.y = headerY + 14;
+      corner.y = headerY + groupBandHeight + 14;
       header.addChild(corner);
       const frozenHeader = new Container();
       const scrollHeader = new Container();
       const mask = new Graphics()
-        .rect(frozenEnd, headerY, Math.max(0, bodyRight - frozenEnd), HEADER_HEIGHT)
+        .rect(frozenEnd, headerY, Math.max(0, bodyRight - frozenEnd), headerHeight)
         .fill({ color: 0xffffff });
       const frozenMask = new Graphics()
-        .rect(bodyLeft, headerY, frozenWidth, HEADER_HEIGHT)
+        .rect(bodyLeft, headerY, frozenWidth, headerHeight)
         .fill({ color: 0xffffff });
       scrollHeader.mask = mask;
       frozenHeader.mask = frozenMask;
       scrollHeader.x = -this.gridScrollX;
       const paintHeaderCell = (container: Container, field: Field, x: number, columnWidth: number) => {
+        const headerTop = headerY + groupBandHeight;
         container.addChild(
-          new Graphics().rect(x, headerY, 1, HEADER_HEIGHT).fill({ color: 0xe1e6df }),
+          new Graphics().rect(x, headerTop, 1, HEADER_HEIGHT).fill({ color: 0xe1e6df }),
         );
         const label = createText({
           text: this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 34),
           style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
         });
         label.x = x + 10;
-        label.y = headerY + 14;
+        label.y = headerTop + 14;
         container.addChild(label);
         container.addChild(
           new Graphics()
-            .moveTo(x + columnWidth - 18, headerY + 17)
-            .lineTo(x + columnWidth - 14, headerY + 21)
-            .lineTo(x + columnWidth - 10, headerY + 17)
+            .moveTo(x + columnWidth - 18, headerTop + 17)
+            .lineTo(x + columnWidth - 14, headerTop + 21)
+            .lineTo(x + columnWidth - 10, headerTop + 17)
             .stroke({ color: 0xa5ac9f, width: 1.3, cap: "round" }),
         );
         const chip = createText({
@@ -3171,9 +3220,61 @@ export class DatabaseEditor implements TextInputHost {
           style: { fontFamily: MONO_FONT, fontSize: 8, fill: 0xa5ac9f, letterSpacing: 0.8 },
         });
         chip.x = x + 10;
-        chip.y = headerY + 28;
+        chip.y = headerTop + 28;
         container.addChild(chip);
       };
+      const paintGroupBand = (
+        container: Container,
+        group: FieldGroup,
+        segment: typeof columns,
+        xOffset: number,
+      ) => {
+        if (segment.length === 0) return;
+        const start = segment[0].x + xOffset;
+        const end = segment[segment.length - 1].x + segment[segment.length - 1].width + xOffset;
+        container.addChild(
+          new Graphics()
+            .rect(start, headerY, Math.max(0, end - start), groupBandHeight)
+            .fill({ color: 0xe4e9dd }),
+        );
+        const label = createText({
+          text: this.truncate(group.name, `${CELL_FONT}|600|10`, Math.max(20, end - start - 16)),
+          style: { fontFamily: CELL_FONT, fontSize: 10, fontWeight: 600, fill: 0x4b5b43 },
+        });
+        label.anchor.set(0.5, 0);
+        label.x = (start + end) / 2;
+        label.y = headerY + 5;
+        container.addChild(label);
+        container.addChild(
+          new Graphics()
+            .rect(start, headerY + groupBandHeight - 1, Math.max(0, end - start), 1)
+            .fill({ color: 0xc8d1c0 }),
+        );
+      };
+      for (const group of fieldGroups) {
+        const members = columns.filter((column) => group.fieldIds.includes(column.field.id));
+        let segment: typeof columns = [];
+        for (const column of members) {
+          if (segment.length > 0 && segment[0].frozen !== column.frozen) {
+            paintGroupBand(
+              segment[0].frozen ? frozenHeader : scrollHeader,
+              group,
+              segment,
+              segment[0].frozen ? 0 : this.gridScrollX,
+            );
+            segment = [];
+          }
+          segment.push(column);
+        }
+        if (segment.length > 0) {
+          paintGroupBand(
+            segment[0].frozen ? frozenHeader : scrollHeader,
+            group,
+            segment,
+            segment[0].frozen ? 0 : this.gridScrollX,
+          );
+        }
+      }
       for (const column of columns) {
         if (column.frozen) continue;
         if (column.x + column.width <= frozenEnd || column.x >= bodyRight) continue;
@@ -3331,8 +3432,8 @@ export class DatabaseEditor implements TextInputHost {
     for (let index = firstItem; index < display.length; index += 1) {
       const item = display.itemAt(index);
       if (!item) break;
-      const y = headerY + HEADER_HEIGHT + item.offset - this.gridScrollY;
-      if (y > headerY + HEADER_HEIGHT + bodyHeight) break;
+      const y = headerY + headerHeight + item.offset - this.gridScrollY;
+      if (y > headerY + headerHeight + bodyHeight) break;
       if (item.kind === "group") {
         this.renderedGroups.push({ key: item.key, y, height: GROUP_HEADER_HEIGHT });
         const groupColor = item.color ? parseInt(item.color.slice(1), 16) : 0xeff2e8;
@@ -3380,18 +3481,18 @@ export class DatabaseEditor implements TextInputHost {
     this.gridLines.visible = true;
     this.gridLines.clear();
     this.gridLines
-      .rect(bodyLeft, headerY + HEADER_HEIGHT, 1, bodyHeight)
+      .rect(bodyLeft, headerY + headerHeight, 1, bodyHeight)
       .fill({ color: 0xe1e6df });
     for (const column of columns) {
       const x = column.x + column.width;
       if (x < bodyLeft || x > bodyRight) continue;
       if (!column.frozen && x <= frozenEnd) continue;
       this.gridLines
-        .rect(x, headerY + HEADER_HEIGHT, 1, bodyHeight)
+        .rect(x, headerY + headerHeight, 1, bodyHeight)
         .fill({ color: 0xe1e6df });
     }
 
-    const newRowY = headerY + HEADER_HEIGHT + display.totalHeight - this.gridScrollY;
+    const newRowY = headerY + headerHeight + display.totalHeight - this.gridScrollY;
     const plus = createText({
       text: "+ New row",
       style: { fontFamily: CELL_FONT, fontSize: 12, fill: 0x2b6b5e },
@@ -3401,7 +3502,7 @@ export class DatabaseEditor implements TextInputHost {
     if (plus.y <= this.layout.panelY + this.layout.panelHeight - 26) {
       this.content.addChild(plus);
     }
-    this.drawScrollbar(bodyHeight, display.totalHeight, headerY + HEADER_HEIGHT, this.gridScrollY);
+    this.drawScrollbar(bodyHeight, display.totalHeight, headerY + headerHeight, this.gridScrollY);
     this.drawHorizontalScrollbar(frozenEnd, bodyRight);
   }
 
@@ -4804,6 +4905,7 @@ export class DatabaseEditor implements TextInputHost {
       columnColors:
         view?.type === "grid" ? (view.config.columnColors ?? {}) : {},
       frozenFieldId: view?.type === "grid" ? (view.config.frozenFieldId ?? null) : null,
+      fieldGroups: view?.type === "grid" ? (view.config.fieldGroups ?? []) : [],
       visibleFieldIds: view?.config.visibleFieldIds ?? [],
       formFieldIds: view?.type === "form" ? view.config.formFieldIds : [],
       requiredFieldIds: view?.type === "form" ? view.config.requiredFieldIds : [],

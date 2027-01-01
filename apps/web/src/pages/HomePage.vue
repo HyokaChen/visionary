@@ -901,6 +901,10 @@ footer {
   nav {
     gap: 12px;
   }
+  .home-header {
+    height: calc(64px + env(safe-area-inset-top));
+    padding-top: env(safe-area-inset-top);
+  }
   .home-header,
   main,
   .footer-inner {

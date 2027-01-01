@@ -737,11 +737,19 @@ function avatarLabel(name: string) {
 .more-menu button:hover { background: var(--color-bone); }
 @media (max-width: 900px) {
   .command-trigger span, .command-trigger kbd, .crumb .id, .presence { display: none; }
-  .app-header { gap: 12px; padding: 0 12px; }
+  .app-header {
+    height: calc(64px + env(safe-area-inset-top));
+    gap: 12px;
+    padding: env(safe-area-inset-top) 12px 0;
+  }
   .header-right { gap: 9px; }
 }
 @media (max-width: 640px) {
-  .app-header { gap: 8px; padding: 0 10px; }
+  .app-header {
+    height: calc(64px + env(safe-area-inset-top));
+    gap: 8px;
+    padding: env(safe-area-inset-top) 10px 0;
+  }
   .brand span { display: none; }
   .brand { width: 30px; height: 30px; justify-content: center; }
   .crumb { border-left: 0; padding-left: 0; gap: 6px; overflow: hidden; }
@@ -754,7 +762,12 @@ function avatarLabel(name: string) {
   .export { width: 32px; padding: 0; gap: 0; font-size: 0; justify-content: center; }
   .export svg:last-child { display: none; }
   .export-menu { width: 168px; }
-  .doc-status { gap: 8px; padding: 0 10px; font-size: 9px; }
+  .doc-status {
+    min-height: calc(30px + env(safe-area-inset-bottom));
+    gap: 8px;
+    padding: 0 10px env(safe-area-inset-bottom);
+    font-size: 9px;
+  }
   .status-selection { max-width: 32vw; }
   .status-mode { display: none; }
 }

@@ -14,6 +14,7 @@ import type {
   DeltaOp,
   DocumentKind,
   Field,
+  FieldGroup,
   FilterGroup,
   FilterRule,
   FlowBlock,
@@ -226,6 +227,7 @@ export interface ViewConfigPatch {
   conditionalColors?: ConditionalColorRule[] | null;
   columnColors?: Record<string, string> | null;
   frozenFieldId?: string | null;
+  fieldGroups?: FieldGroup[] | null;
   coverFieldId?: string | null;
   formFieldIds?: string[];
   requiredFieldIds?: string[];
@@ -1015,6 +1017,16 @@ function cloneDatabaseData(data: DatabaseData): DatabaseData {
           }),
         );
       }
+      if (grid.fieldGroups) {
+        grid.fieldGroups = grid.fieldGroups
+          .map((group) => ({
+            ...group,
+            fieldIds: group.fieldIds
+              .map((fieldId) => fieldIdMap.get(fieldId))
+              .filter((fieldId): fieldId is string => Boolean(fieldId)),
+          }))
+          .filter((group) => group.fieldIds.length > 0);
+      }
       grid.collapsedGroupIds = [];
       grid.conditionalColors = (grid.conditionalColors ?? []).flatMap((rule) => {
         const fieldId = fieldIdMap.get(rule.fieldId);
@@ -1363,6 +1375,17 @@ function deleteField(doc: LoroDoc, kind: DocumentKind, command: DeleteFieldComma
     ]) {
       if (view.get(key) === command.fieldId) view.set(key, null);
     }
+    const fieldGroups = view.get("fieldGroups");
+    if (Array.isArray(fieldGroups)) {
+      const next = (fieldGroups as FieldGroup[])
+        .map((group) => ({
+          ...group,
+          fieldIds: group.fieldIds.filter((fieldId) => fieldId !== command.fieldId),
+        }))
+        .filter((group) => group.fieldIds.length > 0);
+      if (next.length > 0) view.set("fieldGroups", next);
+      else view.delete("fieldGroups");
+    }
     if (view.get(`width.${command.fieldId}`) !== undefined) view.delete(`width.${command.fieldId}`);
   }
 }
@@ -1473,6 +1496,7 @@ function viewConfigKeys(type: View["type"]): string[] {
         "conditionalColors",
         "columnColors",
         "frozenFieldId",
+        "fieldGroups",
       ];
     case "gallery":
       return [...BASE_VIEW_CONFIG_KEYS, "coverFieldId"];
@@ -1497,7 +1521,8 @@ function viewConfigKeyRemovesValue(type: View["type"], key: string): boolean {
     key === "collapsedGroupIds" ||
     key === "conditionalColors" ||
     key === "columnColors" ||
-    key === "frozenFieldId"
+    key === "frozenFieldId" ||
+    key === "fieldGroups"
   );
 }
 
