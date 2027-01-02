@@ -8,6 +8,7 @@ import {
   CalendarDays,
   ChartGantt,
   CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   CircleDot,
@@ -18,6 +19,7 @@ import {
   EyeOff,
   FormInput,
   Grid3x3,
+  GripVertical,
   Group,
   Hash,
   Images,
@@ -194,6 +196,7 @@ const fieldGroupEditor = ref<{
   fieldIds: string[];
   error: string;
 } | null>(null);
+const fieldGroupDragId = ref<string | null>(null);
 const insertFieldEditor = ref<{
   afterId: string | null;
   side: "left" | "right";
@@ -1330,6 +1333,39 @@ function removeFieldGroup(groupId: string): void {
   editor?.setFieldGroups(state.fieldGroups.filter((group) => group.id !== groupId));
 }
 
+function toggleFieldGroupCollapsed(group: FieldGroup): void {
+  editor?.toggleFieldGroupCollapse(group.id);
+}
+
+function startFieldGroupDrag(groupId: string, event: DragEvent): void {
+  fieldGroupDragId.value = groupId;
+  event.dataTransfer?.setData("text/plain", groupId);
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+}
+
+function dropFieldGroup(targetId: string): void {
+  const sourceId = fieldGroupDragId.value;
+  fieldGroupDragId.value = null;
+  if (!sourceId || sourceId === targetId) return;
+  const from = state.fieldGroups.findIndex((group) => group.id === sourceId);
+  const to = state.fieldGroups.findIndex((group) => group.id === targetId);
+  if (from < 0 || to < 0) return;
+  const next = [...state.fieldGroups];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  editor?.reorderFieldGroups(next);
+}
+
+function moveFieldGroup(groupId: string, offset: -1 | 1): void {
+  const from = state.fieldGroups.findIndex((group) => group.id === groupId);
+  const to = from + offset;
+  if (from < 0 || to < 0 || to >= state.fieldGroups.length) return;
+  const next = [...state.fieldGroups];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  editor?.reorderFieldGroups(next);
+}
+
 function deleteFieldGroupFromEditor(): void {
   const groupId = fieldGroupEditor.value?.id;
   if (!groupId) return;
@@ -2160,11 +2196,41 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <section class="display-section">
             <p class="section-label">Field groups</p>
             <ul v-if="state.fieldGroups.length" class="field-group-list">
-              <li v-for="group in state.fieldGroups" :key="group.id">
+              <li
+                v-for="(group, index) in state.fieldGroups"
+                :key="group.id"
+                :data-group-id="group.id"
+                :class="{ dragging: fieldGroupDragId === group.id }"
+                draggable="true"
+                @dragstart="startFieldGroupDrag(group.id, $event)"
+                @dragover.prevent
+                @drop.prevent="dropFieldGroup(group.id)"
+                @dragend="fieldGroupDragId = null"
+              >
+                <span class="field-group-drag" aria-hidden="true">
+                  <GripVertical :size="13" :stroke-width="1.8" />
+                </span>
+                <button
+                  type="button"
+                  class="icon"
+                  :aria-label="group.collapsed ? 'Expand field group' : 'Collapse field group'"
+                  :title="group.collapsed ? 'Expand field group' : 'Collapse field group'"
+                  :aria-expanded="!group.collapsed"
+                  @click="toggleFieldGroupCollapsed(group)"
+                >
+                  <ChevronRight v-if="group.collapsed" :size="13" :stroke-width="1.8" />
+                  <ChevronDown v-else :size="13" :stroke-width="1.8" />
+                </button>
                 <span class="field-group-copy">
                   <strong>{{ group.name }}</strong>
                   <small>{{ fieldGroupSummary(group) }}</small>
                 </span>
+                <button type="button" class="icon" aria-label="Move field group up" title="Move field group up" :disabled="index === 0" @click="moveFieldGroup(group.id, -1)">
+                  <ArrowUp :size="13" :stroke-width="1.8" />
+                </button>
+                <button type="button" class="icon" aria-label="Move field group down" title="Move field group down" :disabled="index === state.fieldGroups.length - 1" @click="moveFieldGroup(group.id, 1)">
+                  <ArrowDown :size="13" :stroke-width="1.8" />
+                </button>
                 <button type="button" class="icon" aria-label="Edit field group" title="Edit field group" @click="openFieldGroupEditor(group)">
                   <Pencil :size="13" :stroke-width="1.8" />
                 </button>
@@ -3743,6 +3809,19 @@ button:disabled {
   padding: 3px 0;
   border-bottom: 1px solid var(--color-mist);
 }
+.field-group-list li.dragging {
+  opacity: 0.45;
+}
+.field-group-drag {
+  display: inline-flex;
+  flex: none;
+  color: var(--color-sage-mist);
+  cursor: grab;
+}
+.field-group-list li .icon:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
 .field-group-copy {
   display: grid;
   min-width: 0;
@@ -4658,8 +4737,8 @@ button:disabled {
   }
   .database-status {
     gap: 8px;
-    height: calc(28px + env(safe-area-inset-bottom));
-    padding: 0 10px env(safe-area-inset-bottom);
+    height: calc(28px + var(--safe-area-bottom));
+    padding: 0 calc(10px + var(--safe-area-right)) var(--safe-area-bottom) calc(10px + var(--safe-area-left));
     font-size: 8px;
   }
 }
@@ -4668,10 +4747,10 @@ button:disabled {
   .field-popover,
   .row-menu {
     position: fixed !important;
-    left: 8px !important;
-    right: 8px !important;
+    left: calc(8px + var(--safe-area-left)) !important;
+    right: calc(8px + var(--safe-area-right)) !important;
     top: auto !important;
-    bottom: calc(8px + env(safe-area-inset-bottom)) !important;
+    bottom: calc(8px + var(--safe-area-bottom)) !important;
     width: auto !important;
     max-height: min(70dvh, 560px);
     border-radius: 16px;

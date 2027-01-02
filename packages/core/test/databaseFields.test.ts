@@ -152,13 +152,19 @@ describe("person, link and formula fields", () => {
       viewId: view.id,
       patch: {
         fieldGroups: [
-          { id: "grp-1", name: "Status and name", fieldIds: ["status", "name"] },
+          {
+            id: "grp-1",
+            name: "Status and name",
+            fieldIds: ["status", "name"],
+            collapsed: true,
+          },
         ],
       },
     });
     let grid = snapshot(doc).props.views[0];
     if (grid.type === "grid") {
       expect(grid.config.fieldGroups?.[0].fieldIds).toEqual(["status", "name"]);
+      expect(grid.config.fieldGroups?.[0].collapsed).toBe(true);
     }
     executeCommand(doc, { kind: "deleteField", databaseId: "main", fieldId: "status" });
     grid = snapshot(doc).props.views[0];

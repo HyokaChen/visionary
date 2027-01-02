@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext } from "@playwright/test";
+import { devices, expect, test, type APIRequestContext } from "@playwright/test";
 
 async function createDocument(
   request: APIRequestContext,
@@ -82,6 +82,66 @@ test("mobile viewport opts into safe-area insets", async ({ page }) => {
     "content",
     /viewport-fit=cover/,
   );
+});
+
+test.describe("device safe-area insets", () => {
+  test.use({
+    viewport: devices["iPhone 13"].viewport,
+    userAgent: devices["iPhone 13"].userAgent,
+    deviceScaleFactor: devices["iPhone 13"].deviceScaleFactor,
+    isMobile: true,
+    hasTouch: true,
+  });
+
+  test("keeps header, status bar and bottom sheet clear of notches", async ({
+    page,
+    request,
+  }) => {
+    await page.goto("/");
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      root.style.setProperty("--safe-area-top", "47px");
+      root.style.setProperty("--safe-area-right", "0px");
+      root.style.setProperty("--safe-area-bottom", "34px");
+      root.style.setProperty("--safe-area-left", "12px");
+    });
+    const homeHeader = await page.locator(".home-header").boundingBox();
+    expect(homeHeader?.height ?? 0).toBeGreaterThanOrEqual(111);
+
+    const id = await createDocument(request, "database", "Safe area database");
+    await page.goto(`/d/${id}`);
+    await expect(page.locator(".database-status")).toContainText("2 fields");
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      root.style.setProperty("--safe-area-top", "47px");
+      root.style.setProperty("--safe-area-right", "0px");
+      root.style.setProperty("--safe-area-bottom", "34px");
+      root.style.setProperty("--safe-area-left", "12px");
+    });
+    const appHeader = await page.locator(".app-header").boundingBox();
+    expect(appHeader?.height ?? 0).toBeGreaterThanOrEqual(111);
+    expect(
+      await page
+        .locator(".database-status")
+        .evaluate((element) => getComputedStyle(element).paddingBottom),
+    ).toBe("34px");
+
+    await page.getByRole("button", { name: "New record" }).click();
+    await expect(page.locator(".database-status")).toContainText("1 record");
+    await page.waitForTimeout(200);
+    const canvas = page.locator("canvas");
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("database canvas has no box");
+    await page.touchscreen.tap(box.x + 300, box.y + 220);
+    const popover = page.locator(".cell-popover");
+    await expect(popover).toBeVisible();
+    expect(
+      await popover.evaluate((element) => getComputedStyle(element).bottom),
+    ).toBe("42px");
+    expect(
+      await popover.evaluate((element) => getComputedStyle(element).left),
+    ).toBe("20px");
+  });
 });
 
 test.describe("compact layout", () => {

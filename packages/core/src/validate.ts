@@ -729,6 +729,9 @@ function checkViewConfig(
             if (name.length === 0 || name.length > 40) {
               fail(`${path}.config.fieldGroups[${index}].name must be 1-40 characters`);
             }
+            if (group.collapsed !== undefined && typeof group.collapsed !== "boolean") {
+              fail(`${path}.config.fieldGroups[${index}].collapsed must be a boolean`);
+            }
             const fieldIds = checkArray(
               group.fieldIds,
               `${path}.config.fieldGroups[${index}].fieldIds`,

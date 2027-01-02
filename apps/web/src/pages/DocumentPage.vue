@@ -738,17 +738,17 @@ function avatarLabel(name: string) {
 @media (max-width: 900px) {
   .command-trigger span, .command-trigger kbd, .crumb .id, .presence { display: none; }
   .app-header {
-    height: calc(64px + env(safe-area-inset-top));
+    height: calc(64px + var(--safe-area-top));
     gap: 12px;
-    padding: env(safe-area-inset-top) 12px 0;
+    padding: var(--safe-area-top) calc(12px + var(--safe-area-right)) 0 calc(12px + var(--safe-area-left));
   }
   .header-right { gap: 9px; }
 }
 @media (max-width: 640px) {
   .app-header {
-    height: calc(64px + env(safe-area-inset-top));
+    height: calc(64px + var(--safe-area-top));
     gap: 8px;
-    padding: env(safe-area-inset-top) 10px 0;
+    padding: var(--safe-area-top) calc(10px + var(--safe-area-right)) 0 calc(10px + var(--safe-area-left));
   }
   .brand span { display: none; }
   .brand { width: 30px; height: 30px; justify-content: center; }
@@ -763,9 +763,9 @@ function avatarLabel(name: string) {
   .export svg:last-child { display: none; }
   .export-menu { width: 168px; }
   .doc-status {
-    min-height: calc(30px + env(safe-area-inset-bottom));
+    min-height: calc(30px + var(--safe-area-bottom));
     gap: 8px;
-    padding: 0 10px env(safe-area-inset-bottom);
+    padding: 0 calc(10px + var(--safe-area-right)) var(--safe-area-bottom) calc(10px + var(--safe-area-left));
     font-size: 9px;
   }
   .status-selection { max-width: 32vw; }

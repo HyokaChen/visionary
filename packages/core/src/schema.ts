@@ -183,6 +183,7 @@ export interface FieldGroup {
   id: string;
   name: string;
   fieldIds: string[];
+  collapsed?: boolean;
 }
 
 export interface ViewBaseConfig {

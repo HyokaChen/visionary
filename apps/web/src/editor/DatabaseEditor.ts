@@ -474,6 +474,7 @@ export class DatabaseEditor implements TextInputHost {
   private queryTimer: number | null = null;
   private lastProjectionCount = 0;
   private collapsedGroupsByView = new Map<string, Set<string>>();
+  private readonly collapsedFieldGroupAnchors = new Map<string, FieldGroup>();
   private recordOpen = false;
   private recordReturnFocus: RecordFocusSnapshot | null = null;
   private renderedRecordHandles: {
@@ -502,6 +503,13 @@ export class DatabaseEditor implements TextInputHost {
   private fieldsById = new Map<string, Field>();
   private renderedRows: { row: Row; y: number; height: number }[] = [];
   private renderedGroups: { key: string; y: number; height: number }[] = [];
+  private renderedFieldGroupBands: {
+    groupId: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }[] = [];
   // Grid cells are redrawn on every scroll/edit frame. Cell text is keyed by
   // row+field so scrolling rebinds only the row entering the viewport; rules
   // stay in a cursor pool because their geometry changes every frame anyway.
@@ -1024,6 +1032,48 @@ export class DatabaseEditor implements TextInputHost {
     const view = this.activeView();
     if (!view || view.type !== "grid") return;
     this.setDraft({ fieldGroups: groups.length > 0 ? groups : null });
+  }
+
+  reorderFieldGroups(groups: FieldGroup[]): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    const visible = view.config.visibleFieldIds;
+    const grouped = new Set(groups.flatMap((group) => group.fieldIds));
+    const ungrouped = visible.filter((fieldId) => !grouped.has(fieldId));
+    const indexOf = new Map(visible.map((fieldId, index) => [fieldId, index]));
+    const blocks = groups.map((group) =>
+      visible.filter((fieldId) => group.fieldIds.includes(fieldId)),
+    );
+    const buckets = new Map<number, number[]>();
+    blocks.forEach((block, groupIndex) => {
+      const anchor = block.length > 0 ? indexOf.get(block[0]) : undefined;
+      if (anchor === undefined) return;
+      const position = ungrouped.filter(
+        (fieldId) => (indexOf.get(fieldId) ?? 0) < anchor,
+      ).length;
+      const list = buckets.get(position) ?? [];
+      list.push(groupIndex);
+      buckets.set(position, list);
+    });
+    const ordered: string[] = [];
+    for (let position = 0; position <= ungrouped.length; position += 1) {
+      for (const groupIndex of buckets.get(position) ?? []) ordered.push(...blocks[groupIndex]);
+      if (position < ungrouped.length) ordered.push(ungrouped[position]);
+    }
+    this.setDraft({
+      fieldGroups: groups.length > 0 ? groups : null,
+      visibleFieldIds: ordered,
+    });
+  }
+
+  toggleFieldGroupCollapse(groupId: string): void {
+    const view = this.activeView();
+    if (!view || view.type !== "grid") return;
+    this.setFieldGroups(
+      (view.config.fieldGroups ?? []).map((group) =>
+        group.id === groupId ? { ...group, collapsed: !group.collapsed } : group,
+      ),
+    );
   }
 
   private savedView(): View | null {
@@ -3053,6 +3103,7 @@ export class DatabaseEditor implements TextInputHost {
     view: Extract<View, { type: "grid" }>,
     fields: Field[],
   ): Field[] {
+    this.collapsedFieldGroupAnchors.clear();
     const groups = view.config.fieldGroups ?? [];
     if (groups.length === 0) return fields;
     const groupOf = new Map<string, (typeof groups)[number]>();
@@ -3071,9 +3122,16 @@ export class DatabaseEditor implements TextInputHost {
       }
       if (emitted.has(group.id)) continue;
       emitted.add(group.id);
-      for (const member of fields) {
-        if (groupOf.get(member.id)?.id === group.id) ordered.push(member);
+      const members = fields.filter((member) => groupOf.get(member.id)?.id === group.id);
+      if (group.collapsed) {
+        const anchor = members[0];
+        if (anchor) {
+          this.collapsedFieldGroupAnchors.set(anchor.id, group);
+          ordered.push(anchor);
+        }
+        continue;
       }
+      ordered.push(...members);
     }
     return ordered;
   }
@@ -3082,12 +3140,20 @@ export class DatabaseEditor implements TextInputHost {
     const bodyLeft = this.layout.panelX + ROW_NUMBER_WIDTH;
     const bodyRight = this.layout.panelX + this.layout.panelWidth - 24;
     const widths = fields.map((field) =>
-      Math.max(80, this.columnPreview.get(field.id) ?? view.config.fieldWidths[field.id] ?? 160),
+      this.collapsedFieldGroupAnchors.has(field.id)
+        ? 180
+        : Math.max(80, this.columnPreview.get(field.id) ?? view.config.fieldWidths[field.id] ?? 160),
     );
     if (widths.length > 0) {
       const total = widths.reduce((sum, width) => sum + width, 0);
       const available = bodyRight - bodyLeft;
-      if (total < available) widths[widths.length - 1] += available - total;
+      if (total < available) {
+        let growIndex = widths.length - 1;
+        while (growIndex >= 0 && this.collapsedFieldGroupAnchors.has(fields[growIndex].id)) {
+          growIndex -= 1;
+        }
+        if (growIndex >= 0) widths[growIndex] += available - total;
+      }
     }
     const frozenId = view.config.frozenFieldId;
     const frozenIndex = frozenId ? fields.findIndex((field) => field.id === frozenId) : -1;
@@ -3139,6 +3205,7 @@ export class DatabaseEditor implements TextInputHost {
     this.ruleLayer.visible = true;
     this.textLayer.visible = true;
     if (this.gridHeader) this.gridHeader.visible = true;
+    this.renderedFieldGroupBands.length = 0;
     const visibleFields = view.config.visibleFieldIds
       .map((id) => this.fieldsById.get(id))
       .filter((field): field is Field => Boolean(field));
@@ -3148,7 +3215,12 @@ export class DatabaseEditor implements TextInputHost {
     const width = this.layout.panelWidth;
     const columns = this.gridColumns(view, fields);
     const fieldGroups = view.config.fieldGroups ?? [];
-    const groupBandHeight = fieldGroups.length > 0 ? GROUP_BAND_HEIGHT : 0;
+    const visibleGroupFields = new Set(fields.map((field) => field.id));
+    const groupBandHeight = fieldGroups.some((group) =>
+      group.fieldIds.some((fieldId) => visibleGroupFields.has(fieldId)),
+    )
+      ? GROUP_BAND_HEIGHT
+      : 0;
     const headerHeight = HEADER_HEIGHT + groupBandHeight;
     const bodyHeight = this.layout.panelHeight - 58 - headerHeight - 10;
 
@@ -3196,6 +3268,38 @@ export class DatabaseEditor implements TextInputHost {
         container.addChild(
           new Graphics().rect(x, headerTop, 1, HEADER_HEIGHT).fill({ color: 0xe1e6df }),
         );
+        const collapsedGroup = this.collapsedFieldGroupAnchors.get(field.id);
+        if (collapsedGroup) {
+          container.addChild(
+            new Graphics().rect(x, headerTop, columnWidth, HEADER_HEIGHT).fill({ color: 0xe9eee3 }),
+          );
+          const label = createText({
+            text: this.truncate(
+              `${collapsedGroup.fieldIds.length} fields`,
+              `${CELL_FONT}|600|12`,
+              columnWidth - 34,
+            ),
+            style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
+          });
+          label.x = x + 10;
+          label.y = headerTop + 14;
+          container.addChild(label);
+          container.addChild(
+            new Graphics()
+              .moveTo(x + columnWidth - 18, headerTop + 15)
+              .lineTo(x + columnWidth - 13, headerTop + 20)
+              .lineTo(x + columnWidth - 18, headerTop + 25)
+              .stroke({ color: 0x6b7860, width: 1.4, cap: "round" }),
+          );
+          const chip = createText({
+            text: "COLLAPSED",
+            style: { fontFamily: MONO_FONT, fontSize: 8, fill: 0xa5ac9f, letterSpacing: 0.8 },
+          });
+          chip.x = x + 10;
+          chip.y = headerTop + 28;
+          container.addChild(chip);
+          return;
+        }
         const label = createText({
           text: this.truncate(field.name, `${CELL_FONT}|600|12`, columnWidth - 34),
           style: { fontFamily: CELL_FONT, fontSize: 12, fontWeight: 600, fill: 0x2b390a },
@@ -3232,13 +3336,37 @@ export class DatabaseEditor implements TextInputHost {
         if (segment.length === 0) return;
         const start = segment[0].x + xOffset;
         const end = segment[segment.length - 1].x + segment[segment.length - 1].width + xOffset;
+        const bandWidth = Math.max(0, end - start);
+        this.renderedFieldGroupBands.push({
+          groupId: group.id,
+          x: start - xOffset,
+          y: headerY,
+          width: bandWidth,
+          height: groupBandHeight,
+        });
         container.addChild(
           new Graphics()
-            .rect(start, headerY, Math.max(0, end - start), groupBandHeight)
+            .rect(start, headerY, bandWidth, groupBandHeight)
             .fill({ color: 0xe4e9dd }),
         );
+        const chevron = new Graphics();
+        const chevronX = start + 8;
+        const chevronY = headerY + 7;
+        if (group.collapsed) {
+          chevron
+            .moveTo(chevronX, chevronY)
+            .lineTo(chevronX + 4, chevronY + 4)
+            .lineTo(chevronX, chevronY + 8);
+        } else {
+          chevron
+            .moveTo(chevronX, chevronY + 1)
+            .lineTo(chevronX + 4, chevronY + 5)
+            .lineTo(chevronX + 8, chevronY + 1);
+        }
+        chevron.stroke({ color: 0x6b7860, width: 1.2, cap: "round" });
+        container.addChild(chevron);
         const label = createText({
-          text: this.truncate(group.name, `${CELL_FONT}|600|10`, Math.max(20, end - start - 16)),
+          text: this.truncate(group.name, `${CELL_FONT}|600|10`, Math.max(20, end - start - 30)),
           style: { fontFamily: CELL_FONT, fontSize: 10, fontWeight: 600, fill: 0x4b5b43 },
         });
         label.anchor.set(0.5, 0);
@@ -3322,8 +3450,17 @@ export class DatabaseEditor implements TextInputHost {
       columnWidth: number,
     ) => {
       const { field } = column;
-      const value = this.cellValue(row.row, field);
       this.pushRenderedCell(row.row.id, field.id, x, y, columnWidth, this.rowHeight);
+      if (this.collapsedFieldGroupAnchors.has(field.id)) {
+        this.takeCellRule()
+          .rect(x + 1, y + 1, columnWidth - 2, this.rowHeight - 2)
+          .fill({ color: 0xf1f4ec });
+        this.takeCellRule()
+          .rect(x, y + this.rowHeight, columnWidth, 1)
+          .fill({ color: 0xe1e6df });
+        return;
+      }
+      const value = this.cellValue(row.row, field);
       const columnColor = columnColors[field.id];
       if (columnColor) {
         this.takeCellRule()
@@ -5055,16 +5192,27 @@ export class DatabaseEditor implements TextInputHost {
       const next = cell ? { rowId: cell.rowId, fieldId: cell.fieldId } : null;
       const changed = next?.rowId !== this.hoveredCell?.rowId || next?.fieldId !== this.hoveredCell?.fieldId;
       let cursor = cell ? "cell" : "default";
+      if (cell && this.collapsedFieldGroupAnchors.has(cell.fieldId)) cursor = "pointer";
       if (this.renderedGroups.some((item) => point.y >= item.y && point.y <= item.y + item.height)) {
         cursor = "pointer";
       }
       const headerY = this.layout.panelY + 58;
-      if (point.y >= headerY && point.y <= headerY + HEADER_HEIGHT) {
-        const fields = active.config.visibleFieldIds
+      const groupBandHeight = (active.config.fieldGroups ?? []).some((group) =>
+        group.fieldIds.some((fieldId) => active.config.visibleFieldIds.includes(fieldId)),
+      )
+        ? GROUP_BAND_HEIGHT
+        : 0;
+      const headerTop = headerY + groupBandHeight;
+      if (point.y >= headerY && point.y <= headerTop) {
+        cursor = "pointer";
+      } else if (point.y >= headerTop && point.y <= headerTop + HEADER_HEIGHT) {
+        const visibleFields = active.config.visibleFieldIds
           .map((id) => this.fieldsById.get(id))
           .filter((field): field is Field => Boolean(field));
+        const fields = this.groupedGridFields(active, visibleFields);
         const columns = this.gridColumns(active, fields);
         for (const column of columns) {
+          if (this.collapsedFieldGroupAnchors.has(column.field.id)) continue;
           if (Math.abs(point.x - (column.x + column.width)) <= 5) cursor = "col-resize";
         }
         if (cursor !== "col-resize") {
@@ -5141,6 +5289,12 @@ export class DatabaseEditor implements TextInputHost {
           point.y <= item.y + item.height,
       );
       if (!cell) return;
+      const collapsedGroup = this.collapsedFieldGroupAnchors.get(cell.fieldId);
+      if (collapsedGroup) {
+        event.preventDefault();
+        this.toggleFieldGroupCollapse(collapsedGroup.id);
+        return;
+      }
       const field = this.fieldsById.get(cell.fieldId);
       if (
         !field ||
@@ -5413,16 +5567,38 @@ export class DatabaseEditor implements TextInputHost {
       this.toggleGridGroup(group.key);
       return;
     }
+    const fieldGroupBand = this.renderedFieldGroupBands.find(
+      (band) =>
+        point.x >= band.x &&
+        point.x <= band.x + band.width &&
+        point.y >= band.y &&
+        point.y <= band.y + band.height,
+    );
+    if (fieldGroupBand) {
+      this.toggleFieldGroupCollapse(fieldGroupBand.groupId);
+      return;
+    }
     const headerY = this.layout.panelY + 58;
-    if (point.y >= headerY && point.y <= headerY + HEADER_HEIGHT) {
-      const fields = view.config.visibleFieldIds
-        .map((id) => this.fieldsById.get(id))
-        .filter((field): field is Field => Boolean(field));
-      const columns = this.gridColumns(view, fields);
+    const visibleFields = view.config.visibleFieldIds
+      .map((id) => this.fieldsById.get(id))
+      .filter((field): field is Field => Boolean(field));
+    const fields = this.groupedGridFields(view, visibleFields);
+    const columns = this.gridColumns(view, fields);
+    const visibleGroupFields = new Set(fields.map((field) => field.id));
+    const groupBandHeight = (view.config.fieldGroups ?? []).some((group) =>
+      group.fieldIds.some((fieldId) => visibleGroupFields.has(fieldId)),
+    )
+      ? GROUP_BAND_HEIGHT
+      : 0;
+    const headerTop = headerY + groupBandHeight;
+    if (point.y >= headerTop && point.y <= headerTop + HEADER_HEIGHT) {
       for (const column of columns) {
+        if (this.collapsedFieldGroupAnchors.has(column.field.id)) continue;
         if (Math.abs(point.x - (column.x + column.width)) > 5) continue;
         const available = this.layout.panelWidth - 24 - ROW_NUMBER_WIDTH;
-        const others = columns.filter((item) => item.field.id !== column.field.id).reduce((sum, item) => sum + item.width, 0);
+        const others = columns
+          .filter((item) => item.field.id !== column.field.id)
+          .reduce((sum, item) => sum + item.width, 0);
         this.columnDrag = {
           fieldId: column.field.id,
           startX: point.x,
@@ -5434,8 +5610,15 @@ export class DatabaseEditor implements TextInputHost {
         this.render();
         return;
       }
-      const hit = columns.find((column) => point.x >= column.x && point.x <= column.x + column.width);
+      const hit = columns.find(
+        (column) => point.x >= column.x && point.x <= column.x + column.width,
+      );
       if (hit) {
+        const collapsedGroup = this.collapsedFieldGroupAnchors.get(hit.field.id);
+        if (collapsedGroup) {
+          this.toggleFieldGroupCollapse(collapsedGroup.id);
+          return;
+        }
         this.input.blur();
         this.onFieldMenu({
           fieldId: hit.field.id,
@@ -5517,7 +5700,9 @@ export class DatabaseEditor implements TextInputHost {
         point.y <= item.y + item.height,
     );
     if (!cell) {
-      const newRow = this.layout.panelY + 58 + HEADER_HEIGHT + this.gridContentHeight(view);
+      const headerHeight =
+        HEADER_HEIGHT + ((view.config.fieldGroups ?? []).length > 0 ? GROUP_BAND_HEIGHT : 0);
+      const newRow = this.layout.panelY + 58 + headerHeight + this.gridContentHeight(view);
       if (point.y >= newRow - 20) {
         this.addRow();
       } else {
@@ -5527,6 +5712,11 @@ export class DatabaseEditor implements TextInputHost {
         this.input.blur();
         this.refresh();
       }
+      return;
+    }
+    const collapsedGroup = this.collapsedFieldGroupAnchors.get(cell.fieldId);
+    if (collapsedGroup) {
+      this.toggleFieldGroupCollapse(collapsedGroup.id);
       return;
     }
     const field = this.fieldsById.get(cell.fieldId);

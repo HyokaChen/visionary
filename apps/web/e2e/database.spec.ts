@@ -38,6 +38,52 @@ test("creates and edits a field group", async ({ page, request }) => {
   await dialog.getByRole("button", { name: "Cancel" }).click();
 });
 
+test("reorders and collapses field groups", async ({ page, request }) => {
+  const created = await request.post("http://127.0.0.1:5100/api/documents", {
+    data: { kind: "database", title: "Field group controls" },
+  });
+  expect(created.status()).toBe(201);
+  const id = ((await created.json()) as { id: string }).id;
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+
+  async function createGroup(name: string, fieldName: string): Promise<void> {
+    await page.getByRole("button", { name: "Display settings" }).click();
+    await page.getByRole("button", { name: "New field group" }).click();
+    const dialog = page.getByRole("dialog", { name: "Field group" });
+    await dialog.getByLabel("Field group name").fill(name);
+    await dialog.getByRole("checkbox", { name: fieldName, exact: true }).check();
+    await dialog.getByRole("button", { name: "Save" }).click();
+  }
+
+  await createGroup("Group A", "Name");
+  await createGroup("Group B", "Status");
+  await page.getByRole("button", { name: "Display settings" }).click();
+  const rows = page.locator(".field-group-list li");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("Group A");
+
+  await rows.nth(1).dragTo(rows.nth(0));
+  await expect(rows.nth(0)).toContainText("Group B");
+  await expect(rows.nth(1)).toContainText("Group A");
+  await page.getByRole("button", { name: "Apply to view" }).click();
+
+  await page.reload();
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+  await page.getByRole("button", { name: "Display settings" }).click();
+  await expect(rows.nth(0)).toContainText("Group B");
+  await expect(rows.nth(1)).toContainText("Group A");
+
+  await rows.nth(0).getByRole("button", { name: "Collapse field group" }).click();
+  await expect(rows.nth(0).getByRole("button", { name: "Expand field group" })).toBeVisible();
+  await rows.nth(0).getByRole("button", { name: "Expand field group" }).click();
+  await expect(rows.nth(0).getByRole("button", { name: "Collapse field group" })).toBeVisible();
+
+  await rows.nth(0).getByRole("button", { name: "Move field group down" }).click();
+  await expect(rows.nth(0)).toContainText("Group A");
+  await expect(rows.nth(1)).toContainText("Group B");
+});
+
 test("inserts a column left or right of the chosen field", async ({ page, request }) => {
   const created = await request.post("http://127.0.0.1:5100/api/documents", {
     data: { kind: "database", title: "Insert column smoke" },

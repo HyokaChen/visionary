@@ -902,8 +902,8 @@ footer {
     gap: 12px;
   }
   .home-header {
-    height: calc(64px + env(safe-area-inset-top));
-    padding-top: env(safe-area-inset-top);
+    height: calc(64px + var(--safe-area-top));
+    padding-top: var(--safe-area-top);
   }
   .home-header,
   main,
