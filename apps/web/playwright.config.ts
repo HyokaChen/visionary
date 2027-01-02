@@ -4,9 +4,10 @@ export default defineConfig({
   testDir: "./e2e",
   timeout: 45_000,
   fullyParallel: false,
+  workers: 2,
   retries: 0,
   use: {
-    baseURL: "http://127.0.0.1:5173",
+    baseURL: "http://127.0.0.1:5174",
     trace: "retain-on-failure",
     viewport: { width: 1440, height: 1000 },
   },
@@ -19,8 +20,8 @@ export default defineConfig({
       timeout: 120_000,
     },
     {
-      command: "pnpm dev",
-      url: "http://127.0.0.1:5173",
+      command: "pnpm exec vite --config vite.test.config.ts",
+      url: "http://127.0.0.1:5174",
       reuseExistingServer: true,
       timeout: 60_000,
     },

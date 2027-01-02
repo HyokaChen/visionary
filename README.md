@@ -75,6 +75,21 @@ pnpm --filter @visionary/web build
 pnpm --filter @visionary/web test:e2e      # Playwright smoke flow
 ```
 
+WebKit and physical-iPhone checks:
+
+```bash
+pnpm --filter @visionary/web exec playwright install webkit
+pnpm --filter @visionary/web test:e2e:safari  # Playwright WebKit + landscape insets
+pnpm verify:device                            # database URL + LAN collector
+pnpm verify:device -- --all                   # document, database and presentation
+```
+
+`verify:device` prints LAN URLs. Open each URL in iPhone Safari, allow Local
+Network access, and rotate portrait to landscape. The probe posts measured
+safe-area insets and layout bounds to the collector; results are written to
+`apps/web/test-results/device-safe-area.json`. Playwright WebKit is an engine
+check, not a substitute for the physical-device run.
+
 The server exposes:
 
 - `GET /api/documents`

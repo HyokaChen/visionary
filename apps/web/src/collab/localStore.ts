@@ -25,9 +25,20 @@ export interface LocalState {
 
 let databasePromise: Promise<IDBDatabase> | null = null;
 
+/** Safari before 17.4 has no Promise.withResolvers. */
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function openDatabase(): Promise<IDBDatabase> {
   if (databasePromise) return databasePromise;
-  const { promise, resolve, reject } = Promise.withResolvers<IDBDatabase>();
+  const { promise, resolve, reject } = deferred<IDBDatabase>();
   databasePromise = promise;
   const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
   request.onupgradeneeded = () => {
@@ -46,7 +57,7 @@ function openDatabase(): Promise<IDBDatabase> {
 }
 
 function transactionDone(transaction: IDBTransaction): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const { promise, resolve, reject } = deferred<void>();
   transaction.oncomplete = () => resolve();
   transaction.onerror = () => reject(transaction.error ?? new Error("IndexedDB transaction failed"));
   transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
@@ -54,7 +65,7 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
 }
 
 function requestResult<T>(request: IDBRequest<T>): Promise<T> {
-  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const { promise, resolve, reject } = deferred<T>();
   request.onsuccess = () => resolve(request.result);
   request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
   return promise;

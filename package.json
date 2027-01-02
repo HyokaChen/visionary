@@ -18,7 +18,8 @@
     "build:wasm": "bash scripts/build-row-sort-wasm.sh",
     "bench": "pnpm --filter @visionary/core exec tsx ../../scripts/bench.ts",
     "test:server": "dotnet test apps/server.Tests",
-    "test:e2e": "pnpm --filter @visionary/web test:e2e"
+    "test:e2e": "pnpm --filter @visionary/web test:e2e",
+    "verify:device": "node scripts/verify-device.mjs"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",

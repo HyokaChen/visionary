@@ -1,7 +1,7 @@
 import { EphemeralStore, LoroDoc, type Value } from "loro-crdt";
 import { LoroWebsocketClient, ClientStatus } from "loro-websocket";
 import { LoroAdaptor, LoroEphemeralAdaptor } from "loro-adaptors/loro";
-import { configureDocument, rootMeta } from "@visionary/core";
+import { configureDocument, createUuid, rootMeta } from "@visionary/core";
 import {
   appendLocalUpdate,
   loadLocalState,
@@ -57,7 +57,7 @@ export function localIdentity(): { id: string; name: string; color: string } {
   if (storedId && storedName && storedColor) {
     return { id: storedId, name: storedName, color: storedColor };
   }
-  const id = storedId ?? crypto.randomUUID();
+  const id = storedId ?? createUuid();
   const name = storedName ?? `Guest ${Math.floor(Math.random() * 900 + 100)}`;
   const palette = ["#0D9488", "#4F46E5", "#C2410C", "#7C3AED", "#0369A1", "#BE123C"];
   const color =

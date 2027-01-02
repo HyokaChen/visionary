@@ -1,4 +1,4 @@
-import type { PersonValue } from "@visionary/core";
+import { createUuid, type PersonValue } from "@visionary/core";
 
 export interface DirectoryPerson {
   id: string;
@@ -100,7 +100,7 @@ export function rememberPerson(name: string): DirectoryPerson | null {
   );
   if (existing) return existing;
   const person: DirectoryPerson = {
-    id: crypto.randomUUID(),
+    id: createUuid(),
     name: trimmed,
     color: personColor(trimmed),
   };

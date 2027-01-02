@@ -69,7 +69,17 @@ function onClose(): void {
 </template>
 
 <style scoped>
-.shortcuts-dialog { width: min(520px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--color-mist); border-radius: var(--radius-lg); background: var(--color-surface-glow); color: var(--color-forest-ink); box-shadow: 0 18px 50px rgb(10 29 8 / 16%); }
+.shortcuts-dialog { width: min(520px, calc(100vw - 32px)); max-height: calc(var(--visual-viewport-height) - 32px); overflow-y: auto; overscroll-behavior: contain; padding: 0; border: 1px solid var(--color-mist); border-radius: var(--radius-lg); background: var(--color-surface-glow); color: var(--color-forest-ink); box-shadow: 0 18px 50px rgb(10 29 8 / 16%); }
+@media (max-width: 640px) {
+  .shortcuts-dialog {
+    position: fixed;
+    top: calc(var(--visual-viewport-top) + 12px);
+    right: 0;
+    bottom: auto;
+    left: 0;
+    margin: 0 auto;
+  }
+}
 .shortcuts-dialog::backdrop { background: rgb(10 29 8 / 20%); overscroll-behavior: contain; }
 .shortcuts-dialog:modal { overscroll-behavior: contain; }
 header { display: flex; align-items: flex-start; justify-content: space-between; padding: 22px 22px 14px; }

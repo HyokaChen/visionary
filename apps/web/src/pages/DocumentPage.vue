@@ -410,6 +410,8 @@ function avatarLabel(name: string) {
   height: 100%;
   display: flex;
   flex-direction: column;
+  padding-left: var(--safe-area-left);
+  padding-right: var(--safe-area-right);
   background: #f8f9f5;
 }
 .document-page.presenting {
@@ -740,7 +742,7 @@ function avatarLabel(name: string) {
   .app-header {
     height: calc(64px + var(--safe-area-top));
     gap: 12px;
-    padding: var(--safe-area-top) calc(12px + var(--safe-area-right)) 0 calc(12px + var(--safe-area-left));
+    padding: var(--safe-area-top) 12px 0;
   }
   .header-right { gap: 9px; }
 }
@@ -748,7 +750,7 @@ function avatarLabel(name: string) {
   .app-header {
     height: calc(64px + var(--safe-area-top));
     gap: 8px;
-    padding: var(--safe-area-top) calc(10px + var(--safe-area-right)) 0 calc(10px + var(--safe-area-left));
+    padding: var(--safe-area-top) 10px 0;
   }
   .brand span { display: none; }
   .brand { width: 30px; height: 30px; justify-content: center; }
@@ -765,10 +767,19 @@ function avatarLabel(name: string) {
   .doc-status {
     min-height: calc(30px + var(--safe-area-bottom));
     gap: 8px;
-    padding: 0 calc(10px + var(--safe-area-right)) var(--safe-area-bottom) calc(10px + var(--safe-area-left));
+    padding: 0 10px var(--safe-area-bottom);
     font-size: 9px;
   }
   .status-selection { max-width: 32vw; }
   .status-mode { display: none; }
+}
+@media (orientation: landscape) and (max-height: 500px) {
+  .app-header {
+    height: calc(52px + var(--safe-area-top));
+    gap: 8px;
+  }
+  .doc-status {
+    min-height: calc(26px + var(--safe-area-bottom));
+  }
 }
 </style>

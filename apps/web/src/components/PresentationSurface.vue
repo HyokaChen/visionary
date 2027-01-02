@@ -1748,7 +1748,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
 .media-upload-notice {
   position: absolute;
   left: 50%;
-  bottom: 52px;
+  bottom: calc(52px + var(--safe-area-bottom));
   transform: translateX(-50%);
   z-index: 10;
   max-width: min(520px, calc(100% - 40px));
@@ -1829,7 +1829,7 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
 .rail-add {
   position: absolute;
   left: 20px;
-  bottom: 42px;
+  bottom: calc(42px + var(--safe-area-bottom));
   z-index: 6;
   display: inline-flex;
   align-items: center;
@@ -2267,7 +2267,7 @@ button.present:hover {
   position: absolute;
   left: 188px;
   right: 304px;
-  bottom: 38px;
+  bottom: calc(38px + var(--safe-area-bottom));
   z-index: 4;
 }
 .presentation-surface.rail-collapsed .notes-shell {
@@ -2339,7 +2339,7 @@ button.present:hover {
 .zoom-controls {
   position: absolute;
   right: 14px;
-  bottom: 8px;
+  bottom: calc(8px + var(--safe-area-bottom));
   z-index: 6;
   display: flex;
   align-items: center;
@@ -2395,7 +2395,7 @@ button.present:hover {
 .presenter-notes {
   position: absolute;
   left: 22px;
-  bottom: clamp(82px, 12vh, 128px);
+  bottom: calc(clamp(82px, 12vh, 128px) + var(--safe-area-bottom));
   z-index: 8;
   width: min(420px, calc(100% - 44px));
   max-height: min(38vh, 320px);
@@ -2433,7 +2433,7 @@ button.present:hover {
 }
 .slide-status {
   position: absolute;
-  bottom: 10px;
+  bottom: calc(10px + var(--safe-area-bottom));
   left: 190px;
   font-family: var(--font-mono);
   font-size: 9px;
@@ -2447,7 +2447,7 @@ button.present:hover {
 }
 .presenting-hint {
   position: absolute;
-  bottom: clamp(24px, 8vh, 88px);
+  bottom: calc(clamp(24px, 8vh, 88px) + var(--safe-area-bottom));
   left: 50%;
   transform: translateX(-50%);
   font-family: var(--font-mono);
@@ -2468,7 +2468,7 @@ button.present:hover {
 .presenting-controls {
   position: absolute;
   right: 22px;
-  bottom: clamp(18px, 4.5vh, 42px);
+  bottom: calc(clamp(18px, 4.5vh, 42px) + var(--safe-area-bottom));
   display: flex;
   align-items: center;
   gap: 2px;
@@ -2477,6 +2477,7 @@ button.present:hover {
   border-radius: 999px;
   background: rgb(10 29 8 / 72%);
   z-index: 5;
+  -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   transition: opacity 160ms ease;
 }
@@ -2557,7 +2558,7 @@ button.present:hover {
   .inspector-panel {
     top: 60px;
     right: 12px;
-    bottom: 48px;
+    bottom: calc(48px + var(--safe-area-bottom));
     left: 12px;
     width: auto;
     z-index: 8;
@@ -2567,8 +2568,8 @@ button.present:hover {
     right: 12px;
   }
   .notes-shell {
-    left: calc(12px + var(--safe-area-left));
-    right: calc(12px + var(--safe-area-right));
+    left: 12px;
+    right: 12px;
     bottom: calc(36px + var(--safe-area-bottom));
     z-index: 6;
   }
@@ -2576,7 +2577,7 @@ button.present:hover {
     height: 96px;
   }
   .slide-status {
-    left: calc(16px + var(--safe-area-left));
+    left: 16px;
     bottom: calc(8px + var(--safe-area-bottom));
     max-width: calc(100% - 170px);
     overflow: hidden;
@@ -2588,7 +2589,7 @@ button.present:hover {
     left: 16px;
   }
   .presenting-controls {
-    right: calc(12px + var(--safe-area-right));
+    right: 12px;
     bottom: calc(16px + var(--safe-area-bottom));
   }
 }

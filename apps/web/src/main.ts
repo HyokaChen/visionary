@@ -6,6 +6,7 @@ const HomePage = () => import("./pages/HomePage.vue");
 const DocumentPage = () => import("./pages/DocumentPage.vue");
 import "./styles.css";
 import { menuDirective, toolbarDirective } from "./interaction/keyboard";
+import { syncViewport } from "./viewport";
 
 const router = createRouter({
   history: createWebHistory(),
@@ -16,9 +17,22 @@ const router = createRouter({
   ],
 });
 
+syncViewport();
+window.visualViewport?.addEventListener("resize", syncViewport);
+window.visualViewport?.addEventListener("scroll", syncViewport);
+window.addEventListener("resize", syncViewport);
+window.addEventListener("orientationchange", syncViewport);
+
 createApp(App)
   .use(createPinia())
   .use(router)
   .directive("toolbar", toolbarDirective)
   .directive("menu", menuDirective)
   .mount("#app");
+
+if (
+  import.meta.env.DEV &&
+  new URLSearchParams(window.location.search).has("device-probe")
+) {
+  void import("./deviceProbe").then(({ mountDeviceProbe }) => mountDeviceProbe());
+}

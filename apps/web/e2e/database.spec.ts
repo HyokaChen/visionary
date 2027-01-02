@@ -62,8 +62,11 @@ test("reorders and collapses field groups", async ({ page, request }) => {
   const rows = page.locator(".field-group-list li");
   await expect(rows).toHaveCount(2);
   await expect(rows.nth(0)).toContainText("Group A");
+  await expect(rows.nth(1)).toContainText("Group B");
+  await rows.nth(0).scrollIntoViewIfNeeded();
+  await page.waitForTimeout(150);
 
-  await rows.nth(1).dragTo(rows.nth(0));
+  await rows.nth(1).dragTo(rows.nth(0), { targetPosition: { x: 24, y: 12 } });
   await expect(rows.nth(0)).toContainText("Group B");
   await expect(rows.nth(1)).toContainText("Group A");
   await page.getByRole("button", { name: "Apply to view" }).click();

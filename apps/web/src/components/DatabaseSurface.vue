@@ -62,7 +62,7 @@ import type {
   ViewConfigPatch,
   ViewType,
 } from "@visionary/core";
-import { validateFormula } from "@visionary/core";
+import { createUuid, validateFormula } from "@visionary/core";
 import type { CollabSession, PeerPresence } from "@/collab/session";
 import { searchEnterpriseDirectory, syncEnterpriseDirectory } from "@/api/directory";
 import { createPixiStage, loadRenderFonts, type PixiStage } from "@/editor/pixi";
@@ -903,7 +903,7 @@ function addColorRule() {
   const value = ruleValueFor(field, colorOperator.value, colorValue.value);
   if (typeof value === "number" && Number.isNaN(value)) return;
   const rule: ConditionalColorRule = {
-    id: crypto.randomUUID(),
+    id: createUuid(),
     fieldId: colorFieldId.value,
     operator: colorOperator.value,
     ...(value === undefined ? {} : { value }),
@@ -960,7 +960,7 @@ function addSelectOption(field: Field) {
       options: [
         ...field.config.options,
         {
-          id: crypto.randomUUID(),
+          id: createUuid(),
           label: `Option ${index + 1}`,
           color: palette[index % palette.length],
         },
@@ -1322,7 +1322,7 @@ function saveFieldGroup(): void {
       )
     : [
         ...state.fieldGroups,
-        { id: crypto.randomUUID(), name, fieldIds: [...draft.fieldIds] },
+        { id: createUuid(), name, fieldIds: [...draft.fieldIds] },
       ];
   editor?.setFieldGroups(next);
   fieldGroupEditor.value = null;
@@ -1431,7 +1431,7 @@ function createSelectOption() {
   if (field.type !== "singleSelect" && field.type !== "multiSelect") return;
   const palette = ["#9CA3AF", "#F59E0B", "#10B981", "#729D92", "#C27C93", "#80581C"];
   const option = {
-    id: crypto.randomUUID(),
+    id: createUuid(),
     label: createSelectLabel.value,
     color: palette[field.config.options.length % palette.length],
   };
@@ -3789,6 +3789,7 @@ button:disabled {
   z-index: 22;
   width: min(420px, calc(100% - 40px));
   max-height: min(600px, calc(100vh - 80px));
+  max-height: min(600px, calc(var(--visual-viewport-height) - 80px));
   overflow-y: auto;
   transform: translate(-50%, -50%);
   padding: 16px;
@@ -3851,6 +3852,7 @@ button:disabled {
   gap: 10px;
   width: min(420px, calc(100% - 40px));
   max-height: min(600px, calc(100vh - 80px));
+  max-height: min(600px, calc(var(--visual-viewport-height) - 80px));
   overflow-y: auto;
   transform: translate(-50%, -50%);
   padding: 16px;
@@ -4423,7 +4425,13 @@ button:disabled {
   position: fixed;
   z-index: 21;
   width: 230px;
-  max-height: min(360px, calc(100dvh - 80px));
+  max-height: min(360px, calc(100vh - 80px));
+  max-height: min(360px, calc(var(--visual-viewport-height) - 80px));
+  overflow-y: auto;
+}
+.field-popover {
+  max-height: min(360px, calc(100vh - 80px));
+  max-height: min(360px, calc(var(--visual-viewport-height) - 80px));
   overflow-y: auto;
 }
 .select-search {
@@ -4738,11 +4746,11 @@ button:disabled {
   .database-status {
     gap: 8px;
     height: calc(28px + var(--safe-area-bottom));
-    padding: 0 calc(10px + var(--safe-area-right)) var(--safe-area-bottom) calc(10px + var(--safe-area-left));
+    padding: 0 10px var(--safe-area-bottom);
     font-size: 8px;
   }
 }
-@media (max-width: 640px) {
+@media (max-width: 640px), (max-height: 500px) and (pointer: coarse) {
   .cell-popover,
   .field-popover,
   .row-menu {
@@ -4750,14 +4758,20 @@ button:disabled {
     left: calc(8px + var(--safe-area-left)) !important;
     right: calc(8px + var(--safe-area-right)) !important;
     top: auto !important;
-    bottom: calc(8px + var(--safe-area-bottom)) !important;
+    bottom: calc(8px + var(--safe-area-bottom) + var(--keyboard-inset)) !important;
     width: auto !important;
-    max-height: min(70dvh, 560px);
+    max-height: min(70vh, 560px);
+    max-height: min(
+      70dvh,
+      calc(var(--visual-viewport-height) - 88px),
+      560px
+    );
     border-radius: 16px;
   }
   .popover:not(.cell-popover):not(.field-popover):not(.row-menu) {
-    max-width: calc(100vw - 16px);
-    max-height: calc(100dvh - 120px);
+    max-width: calc(100vw - 16px - var(--safe-area-left) - var(--safe-area-right));
+    max-height: calc(100vh - 120px);
+    max-height: calc(var(--visual-viewport-height) - 120px);
     overflow-y: auto;
     overscroll-behavior: contain;
   }

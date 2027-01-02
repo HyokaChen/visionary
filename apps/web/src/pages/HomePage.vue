@@ -312,7 +312,10 @@ function relativeTime(value: string) {
 
 <style scoped>
 .home {
+  height: 100vh;
   height: 100dvh;
+  padding-left: var(--safe-area-left);
+  padding-right: var(--safe-area-right);
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;

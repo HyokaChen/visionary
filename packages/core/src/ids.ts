@@ -28,7 +28,7 @@ export function isValidBlockId(value: unknown, mode: IdFormat): value is string 
  */
 export function newBlockId(mode: IdFormat = "uuid"): string {
   if (mode === "uuid") {
-    return crypto.randomUUID();
+    return createUuid();
   }
   return `seed-${uuidv4()}`;
 }

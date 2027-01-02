@@ -112,6 +112,9 @@ function onClose(): void {
 <style scoped>
 .app-dialog {
   width: min(420px, calc(100vw - 32px));
+  max-height: calc(var(--visual-viewport-height) - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0;
   border: 1px solid var(--color-mist);
   border-radius: var(--radius-lg);
@@ -121,6 +124,16 @@ function onClose(): void {
 }
 .app-dialog::backdrop { background: rgb(10 29 8 / 20%); overscroll-behavior: contain; }
 .app-dialog:modal { overscroll-behavior: contain; }
+@media (max-width: 640px) {
+  .app-dialog {
+    position: fixed;
+    top: calc(var(--visual-viewport-top) + 12px);
+    right: 0;
+    bottom: auto;
+    left: 0;
+    margin: 0 auto;
+  }
+}
 form { padding: 22px; }
 h1 { margin: 0 0 10px; font-size: 18px; line-height: 1.35; }
 .dialog-description { margin: 0 0 18px; color: var(--color-sage-gray); font-size: 13px; line-height: 1.55; }

@@ -95,7 +95,18 @@ function onClose(): void {
 </template>
 
 <style scoped>
-.command-dialog { width: min(560px, calc(100vw - 32px)); max-height: min(560px, calc(100vh - 64px)); padding: 0; border: 1px solid var(--color-mist); border-radius: var(--radius-lg); background: var(--color-surface-glow); color: var(--color-forest-ink); box-shadow: 0 20px 60px rgb(10 29 8 / 18%); }
+.command-dialog { width: min(560px, calc(100vw - 32px)); max-height: min(560px, calc(100vh - 64px)); max-height: min(560px, calc(var(--visual-viewport-height) - 64px)); overflow-y: auto; overscroll-behavior: contain; padding: 0; border: 1px solid var(--color-mist); border-radius: var(--radius-lg); background: var(--color-surface-glow); color: var(--color-forest-ink); box-shadow: 0 20px 60px rgb(10 29 8 / 18%); }
+@media (max-width: 640px) {
+  .command-dialog {
+    position: fixed;
+    top: calc(var(--visual-viewport-top) + 12px);
+    right: 0;
+    bottom: auto;
+    left: 0;
+    max-height: calc(var(--visual-viewport-height) - 24px);
+    margin: 0 auto;
+  }
+}
 .command-dialog::backdrop { background: rgb(10 29 8 / 18%); overscroll-behavior: contain; }
 .command-dialog:modal { overscroll-behavior: contain; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

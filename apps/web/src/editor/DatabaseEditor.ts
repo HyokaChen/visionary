@@ -1,6 +1,7 @@
 import { Assets, Container, Graphics, Sprite, Text, Texture, type TextStyleFontWeight } from "pixi.js";
 import { createText } from "./pixiText.js";
 import { canShareDatabaseColumns, encodeDatabaseColumns } from "./databaseColumns.js";
+import ProjectionWorker from "./databaseProjection.worker.ts?worker";
 import { galleryWindow } from "./databaseGallery.js";
 import {
   LoroDoc,
@@ -286,6 +287,10 @@ interface GanttRowView {
   key: string;
 }
 
+const IS_WEBKIT =
+  typeof navigator !== "undefined" &&
+  navigator.vendor === "Apple Computer, Inc." &&
+  !("chrome" in window);
 const CELL_FONT = '"Inter", "Noto Sans SC", "PingFang SC", system-ui, sans-serif';
 const MONO_FONT = '"JetBrains Mono", "SFMono-Regular", monospace';
 const DEFAULT_GRID_ROW = 36;
@@ -2829,17 +2834,22 @@ export class DatabaseEditor implements TextInputHost {
   }
 
   private startProjectionWorker(): void {
-    if (typeof Worker === "undefined") {
+    // WebKit rejects the module worker under the COEP headers required for
+    // SharedArrayBuffer; the synchronous projection path stays available.
+    if (typeof Worker === "undefined" || IS_WEBKIT) {
       this.projectionWorkerFailed = true;
       return;
     }
     try {
-      const worker = new Worker(
-        new URL("./databaseProjection.worker.ts", import.meta.url),
-        { type: "module" },
-      );
+      const worker = new ProjectionWorker();
       worker.onmessage = (event) => this.handleProjectionMessage(event);
-      worker.onerror = () => this.failProjectionWorker();
+      // Worker projection is an optimization; WebKit can reject module workers
+      // under cross-origin isolation, so keep the failure local and use the
+      // synchronous projection path.
+      worker.onerror = (event) => {
+        event.preventDefault();
+        this.failProjectionWorker();
+      };
       this.projectionWorker = worker;
     } catch {
       this.projectionWorkerFailed = true;
