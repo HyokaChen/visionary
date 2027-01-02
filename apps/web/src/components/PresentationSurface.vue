@@ -680,14 +680,34 @@ function setSlideBackground(color: string) {
   editor?.setSlideBackground(color);
 }
 
+function numberField(event: Event, fallback: number): number | null {
+  const input = event.target as HTMLInputElement;
+  const raw = input.value.trim();
+  const value = Number(raw);
+  if (raw === "" || !Number.isFinite(value)) {
+    input.value = String(fallback);
+    return null;
+  }
+  return value;
+}
+
+function commitInspectorNumber(event: KeyboardEvent): void {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || input.type !== "number") return;
+  event.preventDefault();
+  input.blur();
+}
+
 function setTransformField(field: "x" | "y" | "width" | "height" | "rotation", event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (Number.isFinite(value)) editor?.setTransform({ [field]: value });
+  const current = state.selectedTransform;
+  if (!current) return;
+  const value = numberField(event, current[field]);
+  if (value !== null) editor?.setTransform({ [field]: value });
 }
 
 function setOpacity(event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (Number.isFinite(value)) editor?.setOpacity(value / 100);
+  const value = numberField(event, Math.round(state.selectedOpacity * 100));
+  if (value !== null) editor?.setOpacity(value / 100);
 }
 
 function toggleLaser() {
@@ -712,8 +732,8 @@ function setVariant(event: Event) {
 }
 
 function setFontSize(event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (Number.isFinite(value)) editor?.setFontSize(value);
+  const value = numberField(event, state.selectedFontSize ?? 24);
+  if (value !== null) editor?.setFontSize(value);
 }
 
 function setFill(event: Event) {
@@ -738,8 +758,8 @@ function setTextAlign(axis: "horizontal" | "vertical", value: string) {
 }
 
 function setBulletLevel(event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (Number.isFinite(value)) editor?.setBulletLevel(value);
+  const value = numberField(event, state.selectedBulletLevel ?? 0);
+  if (value !== null) editor?.setBulletLevel(value);
 }
 
 function setStroke(event: Event) {
@@ -747,8 +767,8 @@ function setStroke(event: Event) {
 }
 
 function setStrokeWidth(event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (Number.isFinite(value)) editor?.setStrokeWidth(value);
+  const value = numberField(event, state.selectedStrokeWidth ?? 1);
+  if (value !== null) editor?.setStrokeWidth(value);
 }
 
 function setImageFit(event: Event) {
@@ -1249,7 +1269,12 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
       <ChevronLeft :size="15" :stroke-width="1.8" />
     </button>
 
-    <aside v-if="!state.presenting && !rightCollapsed" class="inspector-panel" aria-label="Selection inspector">
+    <aside
+      v-if="!state.presenting && !rightCollapsed"
+      class="inspector-panel"
+      aria-label="Selection inspector"
+      @keydown.enter="commitInspectorNumber"
+    >
       <header class="inspector-head">
         <span>INSPECTOR</span>
         <button type="button" aria-label="Collapse inspector" title="Collapse inspector" @click="rightCollapsed = true">

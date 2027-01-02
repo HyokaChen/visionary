@@ -53,6 +53,9 @@ import {
   flowTextStyle,
   layoutRichText,
   layoutRichTextIncremental,
+  nextBoundary,
+  previousBoundary,
+  wordRangeAt,
   type BlockTextStyle,
   type LayoutLine,
   type PlacedFlowEntry,
@@ -215,6 +218,7 @@ const PRESENCE_PUBLISH_DELAY = 140;
 const EMPTY_DIRTY: ReadonlySet<string> = new Set();
 const TITLE_FONT_SIZE = 48;
 const TITLE_TOP = 64;
+const UNDO_MERGE_INTERVAL_MS = 600;
 const FLOW_SPEC = {
   paragraph: { top: 4, bottom: 4 },
   heading1: { top: 24, bottom: 8 },
@@ -226,31 +230,6 @@ const FLOW_SPEC = {
   numbered: { top: 4, bottom: 4 },
   todo: { top: 4, bottom: 4 },
 } as const;
-const graphemeSegmenter =
-  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-    : null;
-
-function previousBoundary(text: string, offset: number): number {
-  if (offset <= 0) return 0;
-  const slice = text.slice(0, offset);
-  if (graphemeSegmenter) {
-    let last = 0;
-    for (const item of graphemeSegmenter.segment(slice)) last = item.index;
-    return last;
-  }
-  const points = Array.from(slice);
-  return offset - (points[points.length - 1]?.length ?? 1);
-}
-
-function nextBoundary(text: string, offset: number): number {
-  if (offset >= text.length) return text.length;
-  const slice = text.slice(offset);
-  if (graphemeSegmenter) {
-    for (const item of graphemeSegmenter.segment(slice)) return offset + item.segment.length;
-  }
-  return offset + (Array.from(slice)[0]?.length ?? 1);
-}
 
 function textOf(source: FlowBlock | DeltaOp[] | undefined): string {
   if (!source) return "";
@@ -485,7 +464,7 @@ export class DocumentEditor implements TextInputHost {
     this.onPresence = onPresence;
     this.onLinkRequest = onLinkRequest ?? null;
     this.undoManager = new UndoManager(doc, {
-      mergeInterval: 600,
+      mergeInterval: UNDO_MERGE_INTERVAL_MS,
       maxUndoSteps: 200,
       excludeOriginPrefixes: ["comment:"],
     });
@@ -1487,7 +1466,10 @@ export class DocumentEditor implements TextInputHost {
 
   undo(): void {
     try {
-      if (this.undoManager.undo()) this.refresh();
+      if (this.undoManager.undo()) {
+        this.refresh();
+        this.settleHistorySelection();
+      }
     } catch (error) {
       console.warn("Undo failed", error);
     }
@@ -1495,10 +1477,31 @@ export class DocumentEditor implements TextInputHost {
 
   redo(): void {
     try {
-      if (this.undoManager.redo()) this.refresh();
+      if (this.undoManager.redo()) {
+        this.refresh();
+        this.settleHistorySelection();
+      }
     } catch (error) {
       console.warn("Redo failed", error);
     }
+  }
+
+  /**
+   * History can delete the block the caret lives in. Keep the toolbar in a
+   * state that still accepts the next shortcut instead of leaving
+   * `editing` set with no active text to edit.
+   */
+  private settleHistorySelection(): void {
+    if (this.active || this.docRange) {
+      if (this.editing) this.focusAfterRemote();
+      return;
+    }
+    if (this.editing) {
+      this.editing = false;
+      this.input.blur();
+      this.emitState();
+    }
+    this.focusSurface();
   }
 
   addComment(body: string): boolean {
@@ -1649,13 +1652,20 @@ export class DocumentEditor implements TextInputHost {
     ];
     const rule = rules.find((item) => text === item.prefix);
     if (!rule) return false;
-    executeCommand(this.doc, {
-      kind: "replaceText",
-      target: { kind: "flow", blockId },
-      start: 0,
-      end: rule.prefix.length,
-      insert: "",
-    });
+    // The conversion is its own undo step: Cmd+Z restores the literal prefix
+    // and block type together, leaving the typed space above it intact.
+    this.undoManager.setMergeInterval(0);
+    try {
+      executeCommand(this.doc, {
+        kind: "replaceText",
+        target: { kind: "flow", blockId },
+        start: 0,
+        end: rule.prefix.length,
+        insert: "",
+      });
+    } finally {
+      this.undoManager.setMergeInterval(UNDO_MERGE_INTERVAL_MS);
+    }
     executeCommand(this.doc, {
       kind: "updateFlowBlock",
       blockId,
@@ -2090,17 +2100,108 @@ export class DocumentEditor implements TextInputHost {
   }
 
   pasteText(text: string): void {
+    const normalized = text.replace(/\r\n?/g, "\n");
+    if (!normalized) return;
+    const lines = normalized.split("\n");
+    const first = lines.shift() ?? "";
+    const boundary = (action: () => void) => {
+      this.undoManager.setMergeInterval(0);
+      try {
+        action();
+      } finally {
+        this.undoManager.setMergeInterval(UNDO_MERGE_INTERVAL_MS);
+      }
+    };
     if (this.docRange) {
-      this.replaceDocRangeWithText(text);
+      boundary(() => this.replaceDocRangeWithText(first));
+      if (lines.length > 0) this.appendPastedLines(lines, "paragraph");
       return;
     }
     const active = this.active;
     if (!active) return;
-    this.replaceRange(
-      Math.min(active.anchor, active.focus),
-      Math.max(active.anchor, active.focus),
-      text,
-    );
+    if (active.kind === "title") {
+      this.replaceRange(
+        Math.min(active.anchor, active.focus),
+        Math.max(active.anchor, active.focus),
+        normalized.replace(/\n/g, " "),
+      );
+      return;
+    }
+    const block = this.findBlock(active.blockId);
+    if (!block || !("text" in block.block)) return;
+    const start = Math.min(active.anchor, active.focus);
+    const end = Math.max(active.anchor, active.focus);
+    if (block.block.type === "code" || lines.length === 0) {
+      this.replaceRange(start, end, normalized);
+      return;
+    }
+    boundary(() => {
+      executeCommand(this.doc, {
+        kind: "replaceText",
+        target: { kind: "flow", blockId: block.block.id },
+        start,
+        end,
+        insert: first,
+      });
+      this.active = {
+        kind: "flow",
+        blockId: block.block.id,
+        anchor: start + first.length,
+        focus: start + first.length,
+      };
+    });
+    this.appendPastedLines(lines, block.block.type);
+  }
+
+  /** Splits the active block once per pasted line, preserving list types. */
+  private appendPastedLines(lines: string[], sourceType: FlowBlock["type"]): void {
+    let active = this.active;
+    if (!active || active.kind !== "flow") return;
+    const listType =
+      sourceType === "bulleted" || sourceType === "numbered" || sourceType === "todo"
+        ? sourceType
+        : null;
+    for (const line of lines) {
+      const current = this.findBlock(active.blockId);
+      if (!current || !("text" in current.block)) return;
+      const offset = Math.min(active.focus, textOf(current.block).length);
+      let nextId: string | undefined;
+      try {
+        const result = executeCommand(this.doc, {
+          kind: "splitFlowBlock",
+          blockId: active.blockId,
+          offset,
+        });
+        nextId = result.newBlockIds?.[0];
+      } catch (error) {
+        if (!(error instanceof BlockCommandError)) throw error;
+        return;
+      }
+      if (!nextId) return;
+      if (listType) {
+        executeCommand(this.doc, {
+          kind: "updateFlowBlock",
+          blockId: nextId,
+          blockType: listType,
+          ...(listType === "todo" ? { checked: false } : {}),
+        });
+      }
+      if (line.length > 0) {
+        executeCommand(this.doc, {
+          kind: "replaceText",
+          target: { kind: "flow", blockId: nextId },
+          start: 0,
+          end: 0,
+          insert: line,
+        });
+      }
+      active = { kind: "flow", blockId: nextId, anchor: line.length, focus: line.length };
+      this.selectedId = nextId;
+    }
+    this.active = active;
+    this.refresh();
+    this.refocus();
+    this.emitState();
   }
 
   focusChanged(focused: boolean): void {
@@ -2796,36 +2897,17 @@ export class DocumentEditor implements TextInputHost {
     };
   }
 
-  private wordRangeAt(text: string, offset: number): { start: number; end: number } {
-    if (text.length === 0) return { start: 0, end: 0 };
-    const target = Math.max(0, Math.min(offset, text.length));
-    if (wordSegmenter) {
-      let fallback: { start: number; end: number } | null = null;
-      for (const segment of wordSegmenter.segment(text)) {
-        const start = segment.index;
-        const end = start + segment.segment.length;
-        if (target < start || target > end) continue;
-        if (segment.isWordLike) return { start, end };
-        fallback ??= { start, end };
-      }
-      if (fallback) return fallback;
-    }
-    return {
-      start: previousBoundary(text, target),
-      end: nextBoundary(text, target),
-    };
-  }
 
   private handleDoubleClick(event: MouseEvent): void {
     const target = this.textPointAt(screenToLocal(this.stage.app.canvas, event));
     if (!target) return;
     if (target.kind === "title") {
       const text = this.snapshot?.manifest.title ?? "";
-      const range = this.wordRangeAt(text, target.offset);
+      const range = wordRangeAt(text, target.offset);
       this.active = { kind: "title", anchor: range.start, focus: range.end };
       this.selectedId = null;
     } else {
-      const range = this.wordRangeAt(textOf(target.block.block), target.offset);
+      const range = wordRangeAt(textOf(target.block.block), target.offset);
       this.active = { kind: "flow", blockId: target.block.block.id, anchor: range.start, focus: range.end };
       this.selectedId = target.block.block.id;
     }
@@ -2989,6 +3071,12 @@ export class DocumentEditor implements TextInputHost {
         if (this.blocks.length > 0) this.selectAllBlocks();
         return;
       }
+      if (mod && event.key.toLowerCase() === "z") {
+        event.preventDefault();
+        if (event.shiftKey) this.redo();
+        else this.undo();
+        return;
+      }
       if (this.selectedIds.length === 0) return;
       if (event.key === "Tab") {
         event.preventDefault();
@@ -3008,12 +3096,6 @@ export class DocumentEditor implements TextInputHost {
       if (event.key === "Enter") {
         event.preventDefault();
         this.editBlockSelection();
-        return;
-      }
-      if (mod && event.key.toLowerCase() === "z") {
-        event.preventDefault();
-        if (event.shiftKey) this.redo();
-        else this.undo();
         return;
       }
       if (mod && event.key.toLowerCase() === "d") {
@@ -4067,6 +4149,7 @@ export class DocumentEditor implements TextInputHost {
     this.statsDirty = true;
     this.layout();
     this.refreshComments();
+    if (!this.active && !this.docRange && this.editing) this.editing = false;
     if (this.active) {
       if (this.active.kind === "flow") {
         const block = this.findBlock(this.active.blockId);

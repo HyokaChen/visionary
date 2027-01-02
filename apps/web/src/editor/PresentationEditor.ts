@@ -37,8 +37,11 @@ import {
   layoutRichTextIncremental,
   localMatrix,
   multiply,
+  nextBoundary,
   pointInRect,
+  previousBoundary,
   transformedAabb,
+  wordRangeAt,
   type Matrix2D,
   type RichTextLayout,
   type TextInputHost,
@@ -168,6 +171,7 @@ const RAIL_CARD_WIDTH = 128;
 const RAIL_CARD_PITCH = RAIL_CARD_HEIGHT + 14;
 const RAIL_CARD_TOP = 46;
 const RAIL_FOOTER = 56;
+const UNDO_MERGE_INTERVAL_MS = 600;
 const SLIDE_WIDTH = 1280;
 const SLIDE_HEIGHT = 720;
 const TEXT_PADDING_X = 12;
@@ -325,7 +329,10 @@ export class PresentationEditor implements TextInputHost {
     this.onState = onState;
     this.onPresence = onPresence;
     this.onPresenterAction = onPresenterAction;
-    this.undoManager = new UndoManager(doc, { mergeInterval: 600, maxUndoSteps: 200 });
+    this.undoManager = new UndoManager(doc, {
+      mergeInterval: UNDO_MERGE_INTERVAL_MS,
+      maxUndoSteps: 200,
+    });
     this.input.attach(this);
     this.stage.app.stage.addChild(this.root);
     this.root.addChild(
@@ -457,7 +464,7 @@ export class PresentationEditor implements TextInputHost {
       props: { background: "#fdfefb" },
       children: [],
     };
-    executeCommand(this.doc, { kind: "insertSlide", page });
+    this.executeSeparate({ kind: "insertSlide", page });
     this.activeSlideId = page.id;
     this.selectedIds = [];
     this.activeTool = { kind: "select" };
@@ -468,7 +475,7 @@ export class PresentationEditor implements TextInputHost {
 
   duplicateSlide(): void {
     if (!this.activeSlideId) return;
-    const result = executeCommand(this.doc, {
+    const result = this.executeSeparate({
       kind: "duplicateSlide",
       slideId: this.activeSlideId,
     });
@@ -482,7 +489,7 @@ export class PresentationEditor implements TextInputHost {
   deleteSlide(): void {
     if (!this.activeSlideId) return;
     this.pauseAllMedia();
-    const result = executeCommand(this.doc, {
+    const result = this.executeSeparate({
       kind: "deleteSlide",
       slideId: this.activeSlideId,
     });
@@ -1183,6 +1190,11 @@ export class PresentationEditor implements TextInputHost {
 
   replaceRange(start: number, end: number, text: string): void {
     if (!this.activeText || !this.activeSlideId) return;
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    const length = this.textLength(block);
+    start = clamp(start, 0, length);
+    end = clamp(end, start, length);
     executeCommand(this.doc, {
       kind: "replaceText",
       target: { kind: "canvasText", slideId: this.activeSlideId, blockId: this.activeText.blockId },
@@ -1212,8 +1224,15 @@ export class PresentationEditor implements TextInputHost {
       );
       return;
     }
+    const block = this.selectedBlock();
+    if (!block || block.type !== "text") return;
+    const text = block.text.map((op) => op.insert).join("");
     if (this.activeText.focus > 0) {
-      this.replaceRange(this.activeText.focus - 1, this.activeText.focus, "");
+      this.replaceRange(
+        previousBoundary(text, this.activeText.focus),
+        this.activeText.focus,
+        "",
+      );
     }
   }
 
@@ -1229,7 +1248,11 @@ export class PresentationEditor implements TextInputHost {
         "",
       );
     } else if (this.activeText.focus < text.length) {
-      this.replaceRange(this.activeText.focus, this.activeText.focus + 1, "");
+      this.replaceRange(
+        this.activeText.focus,
+        nextBoundary(text, this.activeText.focus),
+        "",
+      );
     }
   }
 
@@ -1238,6 +1261,15 @@ export class PresentationEditor implements TextInputHost {
     const mod = event.metaKey || event.ctrlKey;
     if (mod) {
       const key = event.key.toLowerCase();
+      if (key === "z") {
+        if (event.shiftKey) this.redo();
+        else this.undo();
+        return true;
+      }
+      if (key === "y") {
+        this.redo();
+        return true;
+      }
       if (key === "b" || key === "i" || key === "u") {
         this.toggleSelectedMark(key === "b" ? "bold" : key === "i" ? "italic" : "underline");
         return true;
@@ -1259,7 +1291,16 @@ export class PresentationEditor implements TextInputHost {
       return true;
     }
     if (event.key === "Enter") {
-      this.replaceRange(this.activeText.focus, this.activeText.focus, "\n");
+      const start = Math.min(this.activeText.anchor, this.activeText.focus);
+      const end = Math.max(this.activeText.anchor, this.activeText.focus);
+      // A paragraph break is a structural edit, not a continuation of typing:
+      // undo restores the selected text instead of erasing the whole edit run.
+      this.undoManager.setMergeInterval(0);
+      try {
+        this.replaceRange(start, end, "\n");
+      } finally {
+        this.undoManager.setMergeInterval(UNDO_MERGE_INTERVAL_MS);
+      }
       return true;
     }
     if (
@@ -1287,7 +1328,11 @@ export class PresentationEditor implements TextInputHost {
           focus = event.key === "Home" ? line.start : line.end;
         }
       } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-        focus = clamp(focus + (event.key === "ArrowLeft" ? -1 : 1), 0, length);
+        const text = block.text.map((op) => op.insert).join("");
+        focus =
+          event.key === "ArrowLeft"
+            ? previousBoundary(text, focus)
+            : nextBoundary(text, focus);
       } else if (event.key === "Home" || event.key === "End") {
         const line = lineAt(focus);
         focus = event.key === "Home" ? line.start : line.end;
@@ -1516,8 +1561,8 @@ export class PresentationEditor implements TextInputHost {
     this.refresh();
   }
 
-  private beginTextEditing(blockId: string, offset: number): void {
-    this.activeText = { blockId, anchor: offset, focus: offset };
+  private beginTextEditing(blockId: string, offset: number, end = offset): void {
+    this.activeText = { blockId, anchor: offset, focus: end };
     this.editing = true;
     this.caretVisible = true;
     // Render first: focusTextInput() needs this block's caret geometry, which
@@ -1651,9 +1696,19 @@ export class PresentationEditor implements TextInputHost {
     // Validate against the freshly materialized slide, not the derived index:
     // flatById is only rebuilt inside render(), so a block inserted this frame
     // would otherwise look missing and cancel the edit we just started.
-    if (this.activeText && !this.flatBlockExistsBeforeRender(this.activeText.blockId)) {
-      this.activeText = null;
-      this.editing = false;
+    if (this.activeText) {
+      const block = this.findBlockBeforeRender(this.activeText.blockId);
+      if (!block || block.type !== "text") {
+        this.activeText = null;
+        this.editing = false;
+      } else {
+        const length = this.textLength(block);
+        const anchor = clamp(this.activeText.anchor, 0, length);
+        const focus = clamp(this.activeText.focus, 0, length);
+        if (anchor !== this.activeText.anchor || focus !== this.activeText.focus) {
+          this.activeText = { ...this.activeText, anchor, focus };
+        }
+      }
     }
     if (this.selectedIds.length > 0) {
       this.selectedIds = this.selectedIds.filter((id) => this.flatBlockExistsBeforeRender(id));
@@ -1768,12 +1823,33 @@ export class PresentationEditor implements TextInputHost {
     this.entranceFrame = requestAnimationFrame(step);
   }
 
+  private executeSeparate(command: DocumentCommand) {
+    this.undoManager.setMergeInterval(0);
+    try {
+      return executeCommand(this.doc, command);
+    } finally {
+      this.undoManager.setMergeInterval(UNDO_MERGE_INTERVAL_MS);
+    }
+  }
+
   private flatBlockExistsBeforeRender(id: string): boolean {
+    return this.findBlockBeforeRender(id) !== null;
+  }
+
+  private findBlockBeforeRender(id: string): CanvasBlock | null {
     const slide = this.activeSlide();
-    if (!slide) return false;
-    const find = (blocks: CanvasBlock[]): boolean =>
-      blocks.some((block) => block.id === id || (block.type === "group" && find(block.children)));
-    return find(slide.children);
+    if (!slide) return null;
+    const search = (blocks: CanvasBlock[]): CanvasBlock | null => {
+      for (const block of blocks) {
+        if (block.id === id) return block;
+        if (block.type === "group") {
+          const nested = search(block.children);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    };
+    return search(slide.children);
   }
 
   private computeViewport(resetUserView: boolean): void {
@@ -3245,7 +3321,6 @@ export class PresentationEditor implements TextInputHost {
     if (event.button !== 0 && event.button !== 1) return;
     const screen = screenToLocal(this.stage.app.canvas, event);
     if (this.contextMenu) this.closeContextMenu();
-    this.stage.app.canvas.focus({ preventScroll: true });
     if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
       if (event.button !== 0) return;
       event.preventDefault();
@@ -3256,6 +3331,7 @@ export class PresentationEditor implements TextInputHost {
       );
       const slide = this.slides[index];
       if (slide) {
+        this.stage.app.canvas.focus({ preventScroll: true });
         this.setActiveSlide(slide.id);
         this.railDrag = {
           slideId: slide.id,
@@ -3273,17 +3349,34 @@ export class PresentationEditor implements TextInputHost {
       return;
     }
     event.preventDefault();
-    if (this.activeText) this.blurText();
     if (this.activeTool.kind === "text" || this.activeTool.kind === "shape") {
+      if (this.activeText) this.blurText();
+      this.stage.app.canvas.focus({ preventScroll: true });
       this.beginInsertion(screen);
       return;
     }
     const handle = this.hitHandle(screen);
     if (handle) {
+      if (this.activeText) this.blurText();
+      this.stage.app.canvas.focus({ preventScroll: true });
       this.startGesture(handle, screen);
       return;
     }
     const hit = this.hitTest(screen);
+    const topEntry = hit ? this.topLevelEntry(hit) : null;
+    if (this.activeText) {
+      if (topEntry?.block.id === this.activeText.blockId) {
+        const offset = this.textOffsetAt(topEntry, screen);
+        const anchor = event.shiftKey ? this.activeText.anchor : offset;
+        this.activeText = { blockId: topEntry.block.id, anchor, focus: offset };
+        this.lastHit = null;
+        this.refresh();
+        this.focusTextInput();
+        return;
+      }
+      this.blurText();
+    }
+    this.stage.app.canvas.focus({ preventScroll: true });
     if (!hit) {
       this.marquee = {
         startX: screen.x,
@@ -3299,7 +3392,6 @@ export class PresentationEditor implements TextInputHost {
       }
       return;
     }
-    const topEntry = this.topLevelEntry(hit);
     if (!topEntry) return;
     if (event.shiftKey) {
       this.selectedIds = this.selectedIds.includes(topEntry.block.id)
@@ -3321,7 +3413,9 @@ export class PresentationEditor implements TextInputHost {
     this.lastHit = { time: now, x: screen.x, y: screen.y, id: topEntry.block.id };
     if (isDoubleClick && topEntry.block.type === "text") {
       this.lastHit = null;
-      this.beginTextEditing(topEntry.block.id, this.textOffsetAt(topEntry, screen));
+      const text = topEntry.block.text.map((op) => op.insert).join("");
+      const range = wordRangeAt(text, this.textOffsetAt(topEntry, screen));
+      this.beginTextEditing(topEntry.block.id, range.start, range.end);
       return;
     }
     if (isDoubleClick && topEntry.block.type === "media") {
@@ -3546,7 +3640,7 @@ export class PresentationEditor implements TextInputHost {
       const drag = this.railDrag;
       this.railDrag = null;
       if (drag.active && drag.toIndex !== drag.fromIndex) {
-        executeCommand(this.doc, {
+        this.executeSeparate({
           kind: "moveSlide",
           slideId: drag.slideId,
           toIndex: drag.toIndex,
@@ -3819,7 +3913,7 @@ export class PresentationEditor implements TextInputHost {
     const local = applyMatrix(invert(entry.world), point);
     return layout.hitTest({
       x: local.x - TEXT_PADDING_X,
-      y: local.y - TEXT_PADDING_Y - this.textOffsetY(entry.block, layout.height),
+      y: Math.max(0, local.y - TEXT_PADDING_Y - this.textOffsetY(entry.block, layout.height)),
     });
   }
 
