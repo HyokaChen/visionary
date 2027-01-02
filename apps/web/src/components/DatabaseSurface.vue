@@ -1239,7 +1239,7 @@ function openCellMenu(request: CellMenuRequest): void {
     if (!window.matchMedia("(pointer: coarse)").matches) {
       void nextTick(() => selectSearchInput.value?.focus({ preventScroll: true }));
     }
-  } else if (request.kind === "attachment") {
+  } else if (request.kind === "attachment" || request.kind === "form-attachment") {
     attachmentUrl.value = "";
    } else if (request.kind === "person" || request.kind === "form-person") {
      personSelection.value = [...request.value];
@@ -1726,12 +1726,37 @@ function addAttachmentUrl(rowId: string, fieldId: string): void {
   showToast("File attached");
 }
 
-function removeAttachmentFile(rowId: string, fieldId: string, attachmentId: string): void {
+function removeAttachmentFromMenu(attachmentId: string): void {
   const request = cellMenu.value;
-  if (request?.kind === "attachment") {
+  if (!request) return;
+  if (request.kind === "attachment") {
     request.value = request.value.filter((file) => file.id !== attachmentId);
+    editor?.removeAttachment(request.rowId, request.fieldId, attachmentId);
+  } else if (request.kind === "form-attachment") {
+    request.value = request.value.filter((file) => file.id !== attachmentId);
+    editor?.removeFormAttachment(request.fieldId, attachmentId);
   }
-  editor?.removeAttachment(rowId, fieldId, attachmentId);
+}
+
+function addAttachmentFromMenu(): void {
+  const request = cellMenu.value;
+  if (!request) return;
+  const url = attachmentUrl.value.trim();
+  if (!url) return;
+  if (request.kind === "attachment") {
+    addAttachmentUrl(request.rowId, request.fieldId);
+    return;
+  }
+  if (request.kind !== "form-attachment") return;
+  const attachment = editor?.addFormAttachment(request.fieldId, url);
+  if (!attachment) {
+    showToast("Enter a valid http(s) URL");
+    return;
+  }
+  request.value = [...request.value, attachment];
+  attachmentUrl.value = "";
+  closeMenus(false);
+  showToast("File attached");
 }
 
 function addPerson(person: DirectoryPerson): void {
@@ -3051,7 +3076,7 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <button type="button" class="primary" @click="applyDate"><Check :size="13" :stroke-width="2.2" aria-hidden="true" /> Apply</button>
         </div>
       </template>
-      <template v-else-if="cellMenu.kind === 'attachment'">
+      <template v-else-if="cellMenu.kind === 'attachment' || cellMenu.kind === 'form-attachment'">
         <p class="panel-note">Files stay as http(s) links.</p>
         <ul v-if="attachmentFiles(cellMenu.value).length" class="attachment-list">
           <li v-for="file in attachmentFiles(cellMenu.value)" :key="file.id">
@@ -3061,7 +3086,7 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
               type="button"
               class="icon"
               aria-label="Remove attachment"
-              @click="removeAttachmentFile(cellMenu.rowId, cellMenu.fieldId, file.id)"
+              @click="removeAttachmentFromMenu(file.id)"
             >
               <X :size="13" :stroke-width="1.8" />
             </button>
@@ -3069,8 +3094,8 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
         </ul>
         <p v-else class="empty-note">No files attached.</p>
        <div class="attachment-add">
-          <input v-model="attachmentUrl" type="url" placeholder="https://…" aria-label="Attachment URL" @keydown.enter.prevent="addAttachmentUrl(cellMenu.rowId, cellMenu.fieldId)" />
-          <button type="button" class="primary" @click="addAttachmentUrl(cellMenu.rowId, cellMenu.fieldId)">
+          <input v-model="attachmentUrl" type="url" placeholder="https://…" aria-label="Attachment URL" @keydown.enter.prevent="addAttachmentFromMenu" />
+          <button type="button" class="primary" @click="addAttachmentFromMenu">
             <Plus :size="13" :stroke-width="1.8" aria-hidden="true" /> Add
           </button>
         </div>

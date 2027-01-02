@@ -1,5 +1,5 @@
 import { Assets, Container, Graphics, Rectangle, Sprite, Text, Texture } from "pixi.js";
-import { createText } from "./pixiText.js";
+import { createText, fitText } from "./pixiText.js";
 import { LoroDoc, UndoManager, type LoroEventBatch, type LoroMap, type LoroMovableList, type LoroText } from "loro-crdt";
 import type {
   CanvasBlock,
@@ -2399,6 +2399,7 @@ export class PresentationEditor implements TextInputHost {
         fill: 0xa5ac9f,
       },
     });
+    fitText(placeholder, Math.max(0, block.transform.width - TEXT_PADDING_X * 2));
     placeholder.x = TEXT_PADDING_X;
     placeholder.y = TEXT_PADDING_Y + offsetY;
     return placeholder;
@@ -2578,6 +2579,7 @@ export class PresentationEditor implements TextInputHost {
           text: "Image",
           style: { fontFamily: "Inter", fontSize: 18, fill: 0xa5ac9f },
         });
+        fitText(placeholder, Math.max(0, block.transform.width - 32));
         placeholder.x = 16;
         placeholder.y = 16;
         container.addChild(placeholder);
@@ -2620,6 +2622,7 @@ export class PresentationEditor implements TextInputHost {
           text: "AUDIO",
           style: { fontFamily: "Fragment Mono, monospace", fontSize: 10, fill: 0x6b7860, letterSpacing: 1.2 },
         });
+        fitText(title, Math.max(0, width - 98));
         title.x = 82;
         title.y = 24;
         container.addChild(title);
@@ -2627,14 +2630,18 @@ export class PresentationEditor implements TextInputHost {
           text: this.mediaLabel(block.props.src),
           style: { fontFamily: "Inter, sans-serif", fontSize: 16, fill: 0x2b390a },
         });
+        fitText(label, Math.max(0, width - 100));
         label.x = 82;
         label.y = 44;
         container.addChild(label);
-        container.addChild(
-          new Graphics()
-            .rect(82, 50, Math.max(20, width - 100), 2)
-            .fill({ color: 0xc5ccb6 }),
-        );
+        const progressY = Math.max(72, label.y + label.height + 8);
+        if (progressY <= height - 10) {
+          container.addChild(
+            new Graphics()
+              .rect(82, progressY, Math.max(20, width - 100), 2)
+              .fill({ color: 0xc5ccb6 }),
+          );
+        }
       } else {
         const playing = this.mediaPlaying.has(block.id);
         const posterUrl = block.props.poster ?? "";
@@ -2662,6 +2669,7 @@ export class PresentationEditor implements TextInputHost {
             text: "VIDEO",
             style: { fontFamily: "Fragment Mono, monospace", fontSize: 11, fill: 0xc5ccb6, letterSpacing: 1.2 },
           });
+          fitText(placeholder, Math.max(0, width - 36));
           placeholder.x = 18;
           placeholder.y = 18;
           container.addChild(placeholder);

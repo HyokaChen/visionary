@@ -1,5 +1,5 @@
 import { Container, Graphics, Text } from "pixi.js";
-import { createText } from "./pixiText.js";
+import { createText, fitText } from "./pixiText.js";
 import {
   LoroDoc,
   UndoManager,
@@ -4689,24 +4689,6 @@ export class DocumentEditor implements TextInputHost {
     }
   }
 
-  private fitText(text: Text, maxWidth: number): void {
-    if (maxWidth <= 0) {
-      text.text = "";
-      return;
-    }
-    if (text.width <= maxWidth) return;
-    const full = text.text;
-    let low = 0;
-    let high = full.length;
-    while (low < high) {
-      const mid = Math.ceil((low + high) / 2);
-      text.text = `${full.slice(0, mid)}…`;
-      if (text.width <= maxWidth) low = mid;
-      else high = mid - 1;
-    }
-    text.text = `${full.slice(0, low)}…`;
-  }
-
   private drawDatabaseBlock(flat: FlatBlock, y: number, target: Container): void {
     const block = flat.block as DatabaseBlock;
     const width = flat.textWidth;
@@ -4726,7 +4708,7 @@ export class DocumentEditor implements TextInputHost {
         fill: 0x6b7860,
       },
     });
-    this.fitText(title, width - 32);
+    fitText(title, width - 32);
     title.x = flat.textX + 16;
     title.y = y + 14;
     target.addChild(title);
@@ -4739,7 +4721,7 @@ export class DocumentEditor implements TextInputHost {
         text: field.name,
         style: { fontFamily: "Inter", fontSize: 12, fontWeight: 600, fill: 0x4a6d47 },
       });
-      this.fitText(text, columnWidth - 10);
+      fitText(text, columnWidth - 10);
       text.x = flat.textX + 16 + index * columnWidth;
       text.y = y + 42;
       target.addChild(text);
@@ -4770,7 +4752,7 @@ export class DocumentEditor implements TextInputHost {
           text: rendered,
           style: { fontFamily: "Inter", fontSize: 13, fill: 0x6b7860 },
         });
-        this.fitText(text, columnWidth - 10);
+        fitText(text, columnWidth - 10);
         text.x = flat.textX + 16 + fieldIndex * columnWidth;
         text.y = rowY + 8;
         target.addChild(text);

@@ -184,6 +184,53 @@ test("formula ranges and the people directory work end to end", async ({ page, r
   await expect(page.locator(".record-fields li", { hasText: "Owner" })).toContainText("Ada");
 });
 
+test("form reflows on resize and scrolls attachment fields into view", async ({ page, request }) => {
+  const id = await createDatabase(request, "Scrollable form");
+  await page.goto(`/d/${id}`);
+  await expect(page.locator(".database-status")).toContainText("2 fields");
+
+  await page.getByRole("button", { name: "Show and hide fields" }).click();
+  await addField(page, "Checkbox", "Done");
+  await addField(page, "Number", "Score");
+  await addField(page, "Date", "Due");
+  await addField(page, "Files", "Files");
+  await page.keyboard.press("Escape");
+
+  await page.getByRole("button", { name: "New view" }).click();
+  await page.getByRole("button", { name: "Form", exact: true }).click();
+  await page.setViewportSize({ width: 1280, height: 520 });
+  await page.waitForTimeout(250);
+
+  const canvas = page.locator("canvas");
+  const box = await canvas.boundingBox();
+  if (!box) throw new Error("database canvas has no box");
+  await page.mouse.move(box.x + 600, box.y + 300);
+  await page.mouse.wheel(0, 400);
+  await page.waitForTimeout(250);
+
+  await page.mouse.click(box.x + 500, box.y + 302);
+  const popover = page.locator(".cell-popover");
+  await expect(popover).toBeVisible();
+  await expect(popover).toContainText("Files stay as http(s) links.");
+  await popover.getByLabel("Attachment URL").fill("https://example.com/spec.pdf");
+  await popover.locator(".attachment-add").getByRole("button", { name: "Add" }).click();
+  await expect(popover).toHaveCount(0);
+
+  await page.mouse.click(box.x + 300, box.y + 364);
+  await expect(page.locator(".database-status")).toContainText("1 record");
+  await expect(page.locator(".database-status")).not.toContainText("0 of");
+
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.getByRole("tab", { name: "Grid" }).click();
+  const gridBox = await page.locator("canvas").boundingBox();
+  if (!gridBox) throw new Error("database canvas has no box");
+  await page.mouse.click(gridBox.x + 40 + 48 + 80, gridBox.y + 104 + 58 + 40 + 18);
+  await page.getByRole("button", { name: "Open record details" }).click();
+  await expect(
+    page.locator(".record-fields li", { hasText: "Files" }),
+  ).toContainText("spec.pdf");
+});
+
 test("frozen columns stay fixed while the grid scrolls", async ({ page, request }) => {
   const id = await createDatabase(request, "Freeze database");
   await page.goto(`/d/${id}`);
