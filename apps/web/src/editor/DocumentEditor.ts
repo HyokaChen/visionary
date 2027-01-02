@@ -1012,6 +1012,22 @@ export class DocumentEditor implements TextInputHost {
   private replaceDocRange(insert: string | null): void {
     const range = this.docRange;
     if (!range) return;
+    const merged = this.replaceCrossBlockRange(range, insert);
+    if (merged) {
+      this.docRange = null;
+      this.selectedIds = [];
+      this.blockSelectionAnchor = null;
+      this.active = {
+        kind: "flow",
+        blockId: merged.blockId,
+        anchor: merged.caret,
+        focus: merged.caret,
+      };
+      this.editing = true;
+      this.refresh();
+      this.refocus();
+      return;
+    }
     const segments = this.rangeSegments();
     const edits: {
       blockId: string;
@@ -1047,6 +1063,77 @@ export class DocumentEditor implements TextInputHost {
     this.editing = true;
     this.refresh();
     this.refocus();
+  }
+
+  /**
+   * A selection that spans sibling text blocks is a single replacement, not one
+   * edit per block: drop the selected tails, delete the blocks between, then
+   * merge the tail of the last block into the first. Batched so undo restores
+   * the whole operation at once.
+   */
+  private replaceCrossBlockRange(
+    range: CrossBlockRange,
+    insert: string | null,
+  ): { blockId: string; caret: number } | null {
+    const anchor = this.findBlock(range.anchorBlockId);
+    const focus = this.findBlock(range.focusBlockId);
+    if (
+      !anchor ||
+      !focus ||
+      anchor.block.id === focus.block.id ||
+      anchor.parentId !== focus.parentId ||
+      !("text" in anchor.block) ||
+      !("text" in focus.block)
+    ) {
+      return null;
+    }
+    const forward = anchor.order < focus.order;
+    const start = forward ? anchor : focus;
+    const end = forward ? focus : anchor;
+    if (!("text" in start.block) || !("text" in end.block)) return null;
+    const startLength = textOf(start.block).length;
+    const endLength = textOf(end.block).length;
+    const startOffset = Math.min(forward ? range.anchorOffset : range.focusOffset, startLength);
+    const endOffset = Math.min(forward ? range.focusOffset : range.anchorOffset, endLength);
+    const inserted = insert ?? "";
+    const commands: DocumentCommand[] = [];
+    if (startOffset < startLength) {
+      commands.push({
+        kind: "replaceText",
+        target: { kind: "flow", blockId: start.block.id },
+        start: startOffset,
+        end: startLength,
+        insert: "",
+      });
+    }
+    if (inserted.length > 0) {
+      commands.push({
+        kind: "replaceText",
+        target: { kind: "flow", blockId: start.block.id },
+        start: startOffset,
+        end: startOffset,
+        insert: inserted,
+      });
+    }
+    if (endOffset > 0) {
+      commands.push({
+        kind: "replaceText",
+        target: { kind: "flow", blockId: end.block.id },
+        start: 0,
+        end: endOffset,
+        insert: "",
+      });
+    }
+    const between = this.blocks.slice(start.order + 1, end.order);
+    const betweenIds = new Set(between.map((flat) => flat.block.id));
+    for (let index = between.length - 1; index >= 0; index -= 1) {
+      const flat = between[index];
+      if (!flat || (flat.parentId && betweenIds.has(flat.parentId))) continue;
+      commands.push({ kind: "deleteFlowBlock", blockId: flat.block.id });
+    }
+    commands.push({ kind: "mergeFlowBlock", blockId: end.block.id });
+    this.executeBatch(commands);
+    return { blockId: start.block.id, caret: startOffset + inserted.length };
   }
 
   deleteBlockSelection(): void {
@@ -1663,6 +1750,26 @@ export class DocumentEditor implements TextInputHost {
     const text = textOf(block.block);
     if (active.focus < text.length) {
       this.replaceRange(active.focus, nextBoundary(text, active.focus), "");
+      return;
+    }
+    const next = this.adjacentTextBlock(block.order, 1);
+    if (!next) return;
+    try {
+      const result = executeCommand(this.doc, { kind: "mergeFlowBlock", blockId: next.block.id });
+      if (result.selection?.kind === "flow") {
+        this.active = {
+          kind: "flow",
+          blockId: result.selection.focus.blockId,
+          anchor: result.selection.focus.offset,
+          focus: result.selection.focus.offset,
+        };
+        this.selectedId = result.selection.focus.blockId;
+        this.render();
+        this.refocus();
+        this.emitState();
+      }
+    } catch (error) {
+      if (!(error instanceof BlockCommandError)) throw error;
     }
   }
 
@@ -1839,6 +1946,16 @@ export class DocumentEditor implements TextInputHost {
       return true;
     }
     if (event.key === "Tab") {
+      const active = this.active;
+      const block = active?.kind === "flow" ? this.findBlock(active.blockId) : undefined;
+      if (active?.kind === "flow" && block?.block.type === "code") {
+        if (event.shiftKey) {
+          this.outdentCodeLine(active.blockId, active.focus, block);
+        } else {
+          this.replaceRange(active.focus, active.focus, "  ");
+        }
+        return true;
+      }
       this.changeIndent(event.shiftKey);
       return true;
     }
@@ -2153,7 +2270,26 @@ export class DocumentEditor implements TextInputHost {
   ): void {
     const active = this.active;
     if (!active) return;
-    const anchor = extend ? active.anchor : active.focus;
+    if (!extend && active.anchor !== active.focus) {
+      const start = Math.min(active.anchor, active.focus);
+      const end = Math.max(active.anchor, active.focus);
+      let target = direction === "left" || direction === "up" || direction === "home" ? start : end;
+      if (active.kind === "title") {
+        if (direction === "home") target = 0;
+        if (direction === "end") target = this.snapshot?.manifest.title.length ?? 0;
+      } else if (direction === "home" || direction === "end") {
+        const block = this.findBlock(active.blockId);
+        if (block?.layout) {
+          const line = this.lineAt(block.layout, target);
+          target = direction === "home" ? line.start : line.end;
+        }
+      }
+      this.active = { ...active, anchor: target, focus: target };
+      this.render();
+      this.refocus();
+      this.emitState();
+      return;
+    }
     let focus = active.focus;
     if (active.kind === "title") {
       const text = this.snapshot?.manifest.title ?? "";
@@ -2161,7 +2297,7 @@ export class DocumentEditor implements TextInputHost {
       if (direction === "right") focus = nextBoundary(text, focus);
       if (direction === "home") focus = 0;
       if (direction === "end") focus = text.length;
-      this.active = { kind: "title", anchor, focus };
+      this.active = { kind: "title", anchor: extend ? active.anchor : focus, focus };
       this.render();
       this.refocus();
       this.emitState();
@@ -2170,8 +2306,20 @@ export class DocumentEditor implements TextInputHost {
     const block = this.findBlock(active.blockId);
     if (!block || !block.layout || !block.style) return;
     const text = textOf(block.block);
-    if (direction === "left") focus = previousBoundary(text, focus);
-    if (direction === "right") focus = nextBoundary(text, focus);
+    if (direction === "left") {
+      if (focus === 0) {
+        this.moveToAdjacentBlock(block, -1, extend, false);
+        return;
+      }
+      focus = previousBoundary(text, focus);
+    }
+    if (direction === "right") {
+      if (focus === text.length) {
+        this.moveToAdjacentBlock(block, 1, extend, true);
+        return;
+      }
+      focus = nextBoundary(text, focus);
+    }
     if (direction === "home" || direction === "end") {
       const line = this.lineAt(block.layout, focus);
       focus = direction === "home" ? line.start : line.end;
@@ -2190,14 +2338,19 @@ export class DocumentEditor implements TextInputHost {
       const targetY = direction === "up" ? line.y - 1 : line.y + line.height + 1;
       focus = block.layout.hitTest({ x: caret.x, y: targetY });
     }
-    this.active = { kind: "flow", blockId: active.blockId, anchor, focus };
+    this.active = {
+      kind: "flow",
+      blockId: active.blockId,
+      anchor: extend ? active.anchor : focus,
+      focus,
+    };
     this.render();
     this.refocus();
     this.emitState();
   }
 
   private moveToAdjacentBlock(block: FlatBlock, direction: -1 | 1, extend: boolean, toStart: boolean): void {
-    const next = this.blocks[block.order + direction];
+    const next = this.adjacentTextBlock(block.order, direction);
     if (extend && next?.layout && this.active?.kind === "flow") {
       this.setDocRange({
         anchorBlockId: this.active.blockId,
@@ -2315,6 +2468,26 @@ export class DocumentEditor implements TextInputHost {
     }
     this.render();
     this.refocus();
+  }
+
+  private outdentCodeLine(blockId: string, offset: number, block: FlatBlock): void {
+    if (!block.layout) return;
+    const text = textOf(block.block);
+    const line = this.lineAt(block.layout, offset);
+    const leading = text.startsWith("  ", line.start) ? 2 : text[line.start] === " " ? 1 : 0;
+    if (leading === 0) return;
+    executeCommand(this.doc, {
+      kind: "replaceText",
+      target: { kind: "flow", blockId },
+      start: line.start,
+      end: line.start + leading,
+      insert: "",
+    });
+    const caret = Math.max(line.start, offset - leading);
+    this.active = { kind: "flow", blockId, anchor: caret, focus: caret };
+    this.render();
+    this.refocus();
+    this.emitState();
   }
 
   private lineAt(layout: RichTextLayout, offset: number): LayoutLine {

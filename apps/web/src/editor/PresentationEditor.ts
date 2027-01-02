@@ -215,6 +215,7 @@ export class PresentationEditor implements TextInputHost {
   private readonly slideLayer = new Container();
   private readonly rail = new Container();
   private readonly overlay = new Graphics();
+  private readonly marqueeLayer = new Graphics();
   private readonly peerLayer = new Container();
   private readonly peerLabels = new Map<string, Text>();
   private slideContainer: Container | null = null;
@@ -300,6 +301,14 @@ export class PresentationEditor implements TextInputHost {
   private lastStateKey = "";
   private presenceKey = "";
   private lastHit: { time: number; x: number; y: number; id: string } | null = null;
+  private marquee: {
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    active: boolean;
+    base: string[];
+  } | null = null;
   private destroyed = false;
 
   constructor(
@@ -319,7 +328,14 @@ export class PresentationEditor implements TextInputHost {
     this.undoManager = new UndoManager(doc, { mergeInterval: 600, maxUndoSteps: 200 });
     this.input.attach(this);
     this.stage.app.stage.addChild(this.root);
-    this.root.addChild(this.background, this.slideLayer, this.rail, this.overlay, this.peerLayer);
+    this.root.addChild(
+      this.background,
+      this.slideLayer,
+      this.rail,
+      this.overlay,
+      this.marqueeLayer,
+      this.peerLayer,
+    );
     this.stage.app.canvas.tabIndex = 0;
     this.stage.app.canvas.setAttribute("aria-label", "Presentation canvas");
     this.computeViewport(true);
@@ -1246,23 +1262,45 @@ export class PresentationEditor implements TextInputHost {
       this.replaceRange(this.activeText.focus, this.activeText.focus, "\n");
       return true;
     }
-    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    if (
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowRight" ||
+      event.key === "ArrowUp" ||
+      event.key === "ArrowDown" ||
+      event.key === "Home" ||
+      event.key === "End"
+    ) {
       const block = this.selectedBlock();
-      const length = block?.type === "text" ? this.textLength(block) : 0;
-      const delta = event.key === "ArrowLeft" ? -1 : 1;
-      const focus = clamp(this.activeText.focus + delta, 0, length);
-      this.activeText = {
-        ...this.activeText,
-        focus,
-        anchor: event.shiftKey ? this.activeText.anchor : focus,
-      };
-      this.refresh();
-      return true;
-    }
-    if (event.key === "Home" || event.key === "End") {
-      const block = this.selectedBlock();
-      const length = block?.type === "text" ? this.textLength(block) : 0;
-      const focus = event.key === "Home" ? 0 : length;
+      if (!block || block.type !== "text") return true;
+      const layout = this.blockLayouts.get(block.id);
+      if (!layout) return true;
+      const length = this.textLength(block);
+      const start = Math.min(this.activeText.anchor, this.activeText.focus);
+      const end = Math.max(this.activeText.anchor, this.activeText.focus);
+      const lineAt = (offset: number) =>
+        layout.lines.find((line) => offset <= line.end) ?? layout.lines[layout.lines.length - 1];
+      let focus = this.activeText.focus;
+      if (!event.shiftKey && start !== end) {
+        focus = event.key === "ArrowLeft" || event.key === "ArrowUp" || event.key === "Home" ? start : end;
+        if (event.key === "Home" || event.key === "End") {
+          const line = lineAt(focus);
+          focus = event.key === "Home" ? line.start : line.end;
+        }
+      } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        focus = clamp(focus + (event.key === "ArrowLeft" ? -1 : 1), 0, length);
+      } else if (event.key === "Home" || event.key === "End") {
+        const line = lineAt(focus);
+        focus = event.key === "Home" ? line.start : line.end;
+      } else {
+        const line = lineAt(focus);
+        if (event.key === "ArrowUp" && line.index > 0) {
+          const caret = layout.caretRect(focus);
+          focus = layout.hitTest({ x: caret.x, y: line.y - 1 });
+        } else if (event.key === "ArrowDown" && line.index < layout.lines.length - 1) {
+          const caret = layout.caretRect(focus);
+          focus = layout.hitTest({ x: caret.x, y: line.y + line.height + 1 });
+        }
+      }
       this.activeText = {
         ...this.activeText,
         focus,
@@ -2372,6 +2410,7 @@ export class PresentationEditor implements TextInputHost {
 
   private applyOverlayRender(): void {
     this.overlay.clear();
+    this.marqueeLayer.clear();
     this.renderSelection();
     this.renderEditingOverlay();
     this.renderDragGhost();
@@ -2864,7 +2903,7 @@ export class PresentationEditor implements TextInputHost {
       selectedStrokeWidth: selected?.style.strokeWidth ?? 2,
       selectedShapeKind: selected?.type === "shape" ? selected.props.shapeKind : null,
       selectedImageFit: selected?.type === "image" ? selected.props.fit : null,
-      selectedTransform: selected ? this.transformOf(selected) : null,
+      selectedTransform: selected ? this.inspectorTransform(this.transformOf(selected)) : null,
       selectedOpacity: selected?.style.opacity ?? 1,
       selectedTopLevel: selected ? slide?.children.some((child) => child.id === selected.id) ?? false : false,
       selectedMediaKind: selected?.type === "media" ? selected.props.mediaKind : null,
@@ -2894,6 +2933,18 @@ export class PresentationEditor implements TextInputHost {
     if (key === this.lastStateKey) return;
     this.lastStateKey = key;
     this.onState(state);
+  }
+
+  private inspectorTransform(transform: Transform): Transform {
+    const round = (value: number) => Math.round(value * 100) / 100;
+    return {
+      ...transform,
+      x: round(transform.x),
+      y: round(transform.y),
+      width: round(transform.width),
+      height: round(transform.height),
+      rotation: round(transform.rotation),
+    };
   }
 
   private computeSelectionBar(): PresentationSelectionBar | null {
@@ -3137,6 +3188,12 @@ export class PresentationEditor implements TextInputHost {
       this.emitState();
       return true;
     }
+    if (this.marquee) {
+      this.selectedIds = this.marquee.base;
+      this.marquee = null;
+      this.refresh();
+      return true;
+    }
     if (this.contextMenu) {
       this.closeContextMenu();
       return true;
@@ -3228,7 +3285,15 @@ export class PresentationEditor implements TextInputHost {
     }
     const hit = this.hitTest(screen);
     if (!hit) {
-      if (this.selectedIds.length > 0) {
+      this.marquee = {
+        startX: screen.x,
+        startY: screen.y,
+        x: screen.x,
+        y: screen.y,
+        active: false,
+        base: event.shiftKey ? [...this.selectedIds] : [],
+      };
+      if (!event.shiftKey && this.selectedIds.length > 0) {
         this.selectedIds = [];
         this.refresh();
       }
@@ -3376,6 +3441,30 @@ export class PresentationEditor implements TextInputHost {
       this.applyOverlayRender();
       return;
     }
+    if (this.marquee) {
+      const marquee = this.marquee;
+      marquee.x = screen.x;
+      marquee.y = screen.y;
+      if (
+        !marquee.active &&
+        Math.hypot(marquee.x - marquee.startX, marquee.y - marquee.startY) >= 4
+      ) {
+        marquee.active = true;
+      }
+      if (marquee.active) {
+        const x = Math.min(marquee.startX, marquee.x);
+        const y = Math.min(marquee.startY, marquee.y);
+        const width = Math.abs(marquee.x - marquee.startX);
+        const height = Math.abs(marquee.y - marquee.startY);
+        this.marqueeLayer
+          .clear()
+          .rect(x, y, width, height)
+          .fill({ color: 0x2b6b5e, alpha: 0.06 })
+          .stroke({ color: 0x2b6b5e, width: 1, alpha: 0.7 });
+        this.stage.render();
+      }
+      return;
+    }
     if (!this.gesture) {
       if (this.spaceDown || this.activeTool.kind === "hand" || this.activeTool.kind === "text" || this.activeTool.kind === "shape") {
         if (this.hoveredId) {
@@ -3468,6 +3557,31 @@ export class PresentationEditor implements TextInputHost {
     }
     if (this.pendingInsert) {
       this.finishInsertion();
+      return;
+    }
+    if (this.marquee) {
+      const marquee = this.marquee;
+      this.marquee = null;
+      if (marquee.active) {
+        const start = this.screenToSlide({ x: marquee.startX, y: marquee.startY });
+        const current = this.screenToSlide({ x: marquee.x, y: marquee.y });
+        const entries = this.sceneIndex.search({
+          minX: Math.min(start.x, current.x),
+          minY: Math.min(start.y, current.y),
+          maxX: Math.max(start.x, current.x),
+          maxY: Math.max(start.y, current.y),
+        });
+        const ids = new Set(marquee.base);
+        for (const entry of entries) {
+          const flat = this.flatById.get(entry.id);
+          if (!flat) continue;
+          const top = this.topLevelEntry(flat);
+          if (top) ids.add(top.block.id);
+        }
+        this.selectedIds = [...ids];
+      }
+      this.hoveredId = null;
+      this.refresh();
       return;
     }
     if (!this.gesture) return;
