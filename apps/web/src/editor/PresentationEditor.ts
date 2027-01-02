@@ -1294,21 +1294,19 @@ export class PresentationEditor implements TextInputHost {
     // Composition is committed once at the end.
   }
 
-  copySelection(): Promise<string> {
-    if (!this.activeText) return Promise.resolve("");
+  copySelectionText(): string {
+    if (!this.activeText) return "";
     const block = this.selectedBlock();
-    if (!block || block.type !== "text") return Promise.resolve("");
+    if (!block || block.type !== "text") return "";
     const text = block.text.map((op) => op.insert).join("");
-    return Promise.resolve(
-      text.slice(
-        Math.min(this.activeText.anchor, this.activeText.focus),
-        Math.max(this.activeText.anchor, this.activeText.focus),
-      ),
+    return text.slice(
+      Math.min(this.activeText.anchor, this.activeText.focus),
+      Math.max(this.activeText.anchor, this.activeText.focus),
     );
   }
 
-  cutSelection(): Promise<string> {
-    const text = this.copySelection();
+  cutSelectionText(): string {
+    const text = this.copySelectionText();
     if (this.activeText && this.activeText.anchor !== this.activeText.focus) {
       this.replaceRange(
         Math.min(this.activeText.anchor, this.activeText.focus),
@@ -1317,6 +1315,14 @@ export class PresentationEditor implements TextInputHost {
       );
     }
     return text;
+  }
+
+  copySelection(): Promise<string> {
+    return Promise.resolve(this.copySelectionText());
+  }
+
+  cutSelection(): Promise<string> {
+    return Promise.resolve(this.cutSelectionText());
   }
 
   pasteText(text: string): void {

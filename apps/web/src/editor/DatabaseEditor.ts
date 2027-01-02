@@ -70,7 +70,6 @@ import {
   type TextInputHost,
 } from "@visionary/pixi-editor";
 import type { PeerPresence } from "@/collab/session";
-import { isEditableTarget } from "@/interaction/keyboard";
 import type { PixiStage } from "./pixi.js";
 import { screenToLocal } from "./pixi.js";
 import {
@@ -614,7 +613,6 @@ export class DatabaseEditor implements TextInputHost {
     this.ganttBody.mask = this.ganttMask;
     this.ganttScrollbar.visible = false;
     this.bindPointer();
-    this.bindSelectionClipboard();
     this.startProjectionWorker();
     this.unsubscribe = doc.subscribe((batch) => this.handleLoroBatch(batch));
     this.refresh();
@@ -1846,13 +1844,40 @@ export class DatabaseEditor implements TextInputHost {
     }
     if (!this.activeCell && !this.activeFormField && this.selectedCell) {
       const isMod = event.metaKey || event.ctrlKey;
-      if (!isMod && (event.key === "F2" || event.key === "Enter")) {
-        this.beginCellEdit(this.selectedCell.rowId, this.selectedCell.fieldId, true);
+      const selected = this.selectedCell;
+      const field = this.fieldsById.get(selected.fieldId);
+      if (!isMod && field && (event.key === "F2" || event.key === "Enter")) {
+        if (field.type === "checkbox") {
+          const row = this.snapshot?.props.rows.find((item) => item.id === selected.rowId);
+          this.setCellValue(selected.rowId, selected.fieldId, row?.cells[field.id] !== true);
+          return true;
+        }
+        const cell = this.renderedCells.find(
+          (item) => item.rowId === selected.rowId && item.fieldId === selected.fieldId,
+        );
+        const rect = this.stage.app.canvas.getBoundingClientRect();
+        if (
+          this.openFieldCellMenu(
+            selected.rowId,
+            field,
+            rect.left + (cell?.x ?? 0) + 12,
+            rect.top + (cell?.y ?? 0) + 12,
+          )
+        ) {
+          return true;
+        }
+        this.beginCellEdit(selected.rowId, selected.fieldId, true);
         return true;
       }
       if (isMod && event.key === "Enter") {
         event.preventDefault();
         this.openRecordPeek(this.selectedCell.rowId);
+        return true;
+      }
+      if (!isMod && event.key === " " && field?.type === "checkbox") {
+        event.preventDefault();
+        const row = this.snapshot?.props.rows.find((item) => item.id === selected.rowId);
+        this.setCellValue(selected.rowId, selected.fieldId, row?.cells[field.id] !== true);
         return true;
       }
       if (!isMod && event.key === " ") {
@@ -1937,29 +1962,25 @@ export class DatabaseEditor implements TextInputHost {
     // Committed at compositionend.
   }
 
-  copySelection(): Promise<string> {
+  copySelectionText(): string {
     if (this.activeCell) {
       const text = this.cellText(this.activeCell.rowId, this.activeCell.fieldId);
-      return Promise.resolve(
-        text.slice(
-          Math.min(this.activeCell.anchor, this.activeCell.focus),
-          Math.max(this.activeCell.anchor, this.activeCell.focus),
-        ),
+      return text.slice(
+        Math.min(this.activeCell.anchor, this.activeCell.focus),
+        Math.max(this.activeCell.anchor, this.activeCell.focus),
       );
     }
-    if (this.activeFormField) return Promise.resolve(this.formSelectionText());
+    if (this.activeFormField) return this.formSelectionText();
     const range = this.gridSelectionRange();
-    if (!range) return Promise.resolve("");
-    return Promise.resolve(
-      encodeTsv(
-        range.rows.map((row) =>
-         range.fields.map((field) => cellToTsv(field, this.cellValue(row, field))),
-        ),
+    if (!range) return "";
+    return encodeTsv(
+      range.rows.map((row) =>
+        range.fields.map((field) => cellToTsv(field, this.cellValue(row, field))),
       ),
     );
   }
 
-  cutSelection(): Promise<string> {
+  cutSelectionText(): string {
     if (this.activeCell) {
       const text = this.selectionText();
       this.replaceRange(
@@ -1967,21 +1988,32 @@ export class DatabaseEditor implements TextInputHost {
         Math.max(this.activeCell.anchor, this.activeCell.focus),
         "",
       );
-      return Promise.resolve(text);
+      return text;
     }
-    const text = this.copySelection();
+    const text = this.copySelectionText();
     const range = this.gridSelectionRange();
     if (range) {
-      executeCommand(this.doc, {
-        kind: "updateCells",
-        databaseId: this.snapshot?.props.id ?? "main",
-        updates: range.rows.flatMap((row) =>
-          range.fields.map((field) => ({ rowId: row.id, fieldId: field.id, value: null })),
-        ),
-      });
+      const fields = range.fields.filter((field) => field.type !== "formula");
+      if (fields.length > 0) {
+        executeCommand(this.doc, {
+          kind: "updateCells",
+          databaseId: this.snapshot?.props.id ?? "main",
+          updates: range.rows.flatMap((row) =>
+            fields.map((field) => ({ rowId: row.id, fieldId: field.id, value: null })),
+          ),
+        });
+      }
       this.refresh();
     }
     return text;
+  }
+
+  copySelection(): Promise<string> {
+    return Promise.resolve(this.copySelectionText());
+  }
+
+  cutSelection(): Promise<string> {
+    return Promise.resolve(this.cutSelectionText());
   }
 
   pasteText(text: string): void {
@@ -5369,38 +5401,6 @@ export class DatabaseEditor implements TextInputHost {
     });
   }
 
-  private bindSelectionClipboard(): void {
-    const handler = (event: KeyboardEvent) => {
-      if (event.defaultPrevented) return;
-      const target = event.target as HTMLElement | null;
-      if (target !== this.input.element && isEditableTarget(target)) return;
-      if (this.handleUndoShortcut(event)) return;
-      if (!this.selectedCell || this.activeCell || this.activeFormField) return;
-      if (this.activeView()?.type !== "grid") return;
-      if (target?.closest("input, textarea, select, [contenteditable='true']")) return;
-      const mod = event.metaKey || event.ctrlKey;
-      if (!mod) return;
-      const key = event.key.toLocaleLowerCase();
-      if (key === "c" || key === "x") {
-        event.preventDefault();
-        void this.copySelection().then((text) => {
-          if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
-        });
-        if (key === "x") this.clearGridSelection();
-        return;
-      }
-      if (key === "v") {
-        event.preventDefault();
-        void navigator.clipboard
-          ?.readText()
-          .then((text) => this.pasteText(text.replace(/\r\n/g, "\n")))
-          .catch(() => undefined);
-      }
-    };
-    window.addEventListener("keydown", handler);
-    this.cleanups.push(() => window.removeEventListener("keydown", handler));
-  }
-
   private clearGridSelection(): void {
     const range = this.gridSelectionRange();
     if (!range || !this.snapshot) return;
@@ -5414,6 +5414,79 @@ export class DatabaseEditor implements TextInputHost {
       ),
     });
     this.refresh();
+  }
+
+  private openFieldCellMenu(rowId: string, field: Field, x: number, y: number): boolean {
+    if (!this.snapshot) return false;
+    const row = this.snapshot.props.rows.find((item) => item.id === rowId);
+    if (field.type === "singleSelect" || field.type === "multiSelect") {
+      const raw = row?.cells[field.id];
+      this.onCellMenu({
+        kind: "select",
+        rowId,
+        fieldId: field.id,
+        multi: field.type === "multiSelect",
+        value:
+          field.type === "multiSelect"
+            ? Array.isArray(raw) ? (raw as string[]) : []
+            : typeof raw === "string" ? raw : null,
+        x,
+        y,
+      });
+      this.refresh();
+      return true;
+    }
+    if (field.type === "date") {
+      const raw = row?.cells[field.id];
+      this.onCellMenu({
+        kind: "date",
+        rowId,
+        fieldId: field.id,
+        value: typeof raw === "string" ? raw : null,
+        x,
+        y,
+      });
+      this.refresh();
+      return true;
+    }
+    if (field.type === "attachment") {
+      const raw = row?.cells[field.id];
+      this.onCellMenu({
+        kind: "attachment",
+        rowId,
+        fieldId: field.id,
+        value: Array.isArray(raw) ? (raw as Attachment[]) : [],
+        x,
+        y,
+      });
+      this.refresh();
+      return true;
+    }
+    if (field.type === "person") {
+      const raw = row?.cells[field.id];
+      const value = Array.isArray(raw)
+        ? (raw as PersonValue[])
+        : raw && typeof raw === "object"
+          ? [raw as PersonValue]
+          : [];
+      this.onCellMenu({ kind: "person", rowId, fieldId: field.id, value, x, y });
+      this.refresh();
+      return true;
+    }
+    if (field.type === "link") {
+      const raw = row?.cells[field.id];
+      this.onCellMenu({
+        kind: "link",
+        rowId,
+        fieldId: field.id,
+        value: raw && typeof raw === "object" ? (raw as LinkValue) : null,
+        x,
+        y,
+      });
+      this.refresh();
+      return true;
+    }
+    return false;
   }
 
   private pointerDown(event: PointerEvent): void {
@@ -5713,7 +5786,8 @@ export class DatabaseEditor implements TextInputHost {
       const headerHeight =
         HEADER_HEIGHT + ((view.config.fieldGroups ?? []).length > 0 ? GROUP_BAND_HEIGHT : 0);
       const newRow = this.layout.panelY + 58 + headerHeight + this.gridContentHeight(view);
-      if (point.y >= newRow - 20) {
+      const inTable = point.x >= this.layout.panelX + 24 && point.x <= this.layout.panelX + this.layout.panelWidth - 24;
+      if (inTable && point.y >= newRow - 12 && point.y <= newRow + this.rowHeight + 8) {
         this.addRow();
       } else {
         this.activeCell = null;
@@ -5752,85 +5826,7 @@ export class DatabaseEditor implements TextInputHost {
       this.setCellValue(cell.rowId, cell.fieldId, !value);
       return;
     }
-    if (field.type === "singleSelect" || field.type === "multiSelect") {
-      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
-      const raw = row?.cells[field.id];
-      this.onCellMenu({
-        kind: "select",
-        rowId: cell.rowId,
-        fieldId: cell.fieldId,
-        multi: field.type === "multiSelect",
-        value:
-          field.type === "multiSelect"
-            ? Array.isArray(raw) ? (raw as string[]) : []
-            : typeof raw === "string" ? raw : null,
-        x: event.clientX,
-        y: event.clientY,
-      });
-      this.refresh();
-      return;
-    }
-    if (field.type === "date") {
-      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
-      const raw = row?.cells[field.id];
-      this.onCellMenu({
-        kind: "date",
-        rowId: cell.rowId,
-        fieldId: cell.fieldId,
-        value: typeof raw === "string" ? raw : null,
-        x: event.clientX,
-        y: event.clientY,
-      });
-      this.refresh();
-      return;
-    }
-    if (field.type === "attachment") {
-      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
-      const raw = row?.cells[field.id];
-      this.onCellMenu({
-        kind: "attachment",
-        rowId: cell.rowId,
-        fieldId: cell.fieldId,
-        value: Array.isArray(raw) ? (raw as Attachment[]) : [],
-        x: event.clientX,
-        y: event.clientY,
-      });
-      this.refresh();
-      return;
-    }
-    if (field.type === "person") {
-      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
-      const raw = row?.cells[field.id];
-      const value = Array.isArray(raw)
-        ? (raw as PersonValue[])
-        : raw && typeof raw === "object"
-          ? [raw as PersonValue]
-          : [];
-      this.onCellMenu({
-        kind: "person",
-        rowId: cell.rowId,
-        fieldId: cell.fieldId,
-        value,
-        x: event.clientX,
-        y: event.clientY,
-      });
-      this.refresh();
-      return;
-    }
-    if (field.type === "link") {
-      const row = this.snapshot.props.rows.find((item) => item.id === cell.rowId);
-      const raw = row?.cells[field.id];
-      this.onCellMenu({
-        kind: "link",
-        rowId: cell.rowId,
-        fieldId: cell.fieldId,
-        value: raw && typeof raw === "object" ? (raw as LinkValue) : null,
-        x: event.clientX,
-        y: event.clientY,
-      });
-      this.refresh();
-      return;
-    }
+    if (this.openFieldCellMenu(cell.rowId, field, event.clientX, event.clientY)) return;
     if (field.type === "formula") {
       this.activeCell = null;
       this.render();

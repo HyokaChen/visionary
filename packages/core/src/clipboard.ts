@@ -1,4 +1,5 @@
 import type {
+  Attachment,
   CanvasBlock,
   CellValue,
   DeltaOp,
@@ -68,9 +69,7 @@ export function cellToTsv(field: Field, value: CellValue): string {
             .join(", ")
         : "";
     case "attachment":
-      return Array.isArray(value)
-        ? (value as { name?: string }[]).map((item) => item.name ?? "").filter(Boolean).join(", ")
-        : "";
+      return Array.isArray(value) ? JSON.stringify(value) : "";
     case "person":
       if (Array.isArray(value)) return (value as PersonValue[]).map((item) => item.name).join(", ");
       return (value as PersonValue).name;
@@ -92,25 +91,29 @@ export function parseTsvCell(field: Field, raw: string): ParsedTsvCell {
   }
   if (field.type === "number") {
     if (text.length === 0) return { value: null, error: null };
-    const number = Number(text);
-    if (!Number.isFinite(number)) return { value: null, error: `"${raw}" is not a number` };
+    const number = parseNumberText(text);
+    if (number === null) return { value: null, error: `"${raw}" is not a number` };
     return { value: number, error: null };
   }
   if (field.type === "checkbox") {
     const normalized = text.toLocaleLowerCase();
     if (normalized.length === 0) return { value: null, error: null };
-    if (["true", "1", "yes", "y", "checked"].includes(normalized)) {
+    if (["true", "1", "yes", "y", "checked", "是", "✓", "✔", "对"].includes(normalized)) {
       return { value: true, error: null };
     }
-    if (["false", "0", "no", "n", "unchecked"].includes(normalized)) {
+    if (["false", "0", "no", "n", "unchecked", "否", "✗", "✘", "错"].includes(normalized)) {
       return { value: false, error: null };
     }
     return { value: null, error: `"${raw}" is not a checkbox value` };
   }
   if (field.type === "date") {
     if (text.length === 0) return { value: null, error: null };
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return { value: null, error: `"${raw}" is not YYYY-MM-DD` };
-    return { value: text, error: null };
+    const match = /^(\d{4})[-/年.](\d{1,2})[-/月.](\d{1,2})日?$/.exec(text);
+    if (!match) return { value: null, error: `"${raw}" is not a year-first date` };
+    return {
+      value: `${match[1]}-${match[2].padStart(2, "0")}-${match[3].padStart(2, "0")}`,
+      error: null,
+    };
   }
   if (field.type === "singleSelect") {
     if (text.length === 0) return { value: null, error: null };
@@ -120,17 +123,33 @@ export function parseTsvCell(field: Field, raw: string): ParsedTsvCell {
   }
   if (field.type === "person") {
     if (text.length === 0) return { value: null, error: null };
-    const people: PersonValue[] = text
-      .split(",")
-      .map((name) => name.trim())
-      .filter(Boolean)
-      .slice(0, field.config.multiple ? 50 : 1)
-      .map((name) => ({ id: newBlockId(), name }));
+    const parsed = parseJson(text);
+    const names = Array.isArray(parsed)
+      ? parsed
+          .map((item) =>
+            isinstancePerson(item) ? item : typeof item === "string" ? { id: newBlockId(), name: item } : null,
+          )
+          .filter((item): item is PersonValue => item !== null)
+      : splitList(text).map((name) => ({ id: newBlockId(), name }));
+    const people = names
+      .map((person) => ({ id: person.id || newBlockId(), name: person.name.trim() }))
+      .filter((person) => person.name.length > 0)
+      .slice(0, field.config.multiple ? 50 : 1);
     if (people.length === 0) return { value: null, error: null };
     return { value: field.config.multiple ? people : people[0], error: null };
   }
   if (field.type === "link") {
     if (text.length === 0) return { value: null, error: null };
+    const parsed = parseJson(text);
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const candidate = parsed as Partial<LinkValue>;
+      const url = typeof candidate.url === "string" ? candidate.url.trim() : "";
+      if (!/^https?:\/\/\S+$/i.test(url)) return { value: null, error: `"${raw}" is not a URL` };
+      return {
+        value: { text: typeof candidate.text === "string" && candidate.text.trim() ? candidate.text : url, url },
+        error: null,
+      };
+    }
     const match = /^(.*?)\s*<(https?:\/\/\S+)>$/i.exec(text);
     const url = (match?.[2] ?? text).trim();
     if (!/^https?:\/\/\S+$/i.test(url)) return { value: null, error: `"${raw}" is not a URL` };
@@ -141,15 +160,84 @@ export function parseTsvCell(field: Field, raw: string): ParsedTsvCell {
   }
   if (field.type === "multiSelect") {
     if (text.length === 0) return { value: [], error: null };
+    const parsed = parseJson(text);
+    const parts = Array.isArray(parsed)
+      ? parsed.filter((item): item is string => typeof item === "string")
+      : splitList(text);
     const ids: string[] = [];
-    for (const part of text.split(",").map((item) => item.trim()).filter(Boolean)) {
+    for (const part of parts) {
       const match = findOption(field.config.options, part);
       if (!match) return { value: null, error: `Unknown option "${part}"` };
       if (!ids.includes(match.id)) ids.push(match.id);
     }
     return { value: ids, error: null };
   }
-  return { value: null, error: "Attachments cannot be pasted as text" };
+  if (field.type === "attachment") {
+    if (text.length === 0) return { value: null, error: null };
+    const parsed = parseJson(text);
+    if (!Array.isArray(parsed)) {
+      return { value: null, error: `"${raw}" is not an attachment list` };
+    }
+    const attachments = parsed
+      .map((item) => (isAttachment(item) ? item : null))
+      .filter((item): item is Attachment => item !== null);
+    return attachments.length > 0
+      ? { value: attachments, error: null }
+      : { value: null, error: `"${raw}" is not an attachment list` };
+  }
+  return { value: null, error: "This field cannot be pasted as text" };
+}
+
+function parseNumberText(text: string): number | null {
+  let value = text.trim();
+  if (value.length === 0) return null;
+  let negative = false;
+  if (value.startsWith("(") && value.endsWith(")")) {
+    negative = true;
+    value = value.slice(1, -1);
+  }
+  value = value.replace(/[,\s]/g, "").replace(/^[¥$€£₩]+/, "").replace(/%$/, "");
+  const number = Number(value);
+  if (!Number.isFinite(number)) return null;
+  return negative ? -number : number;
+}
+
+function splitList(text: string): string[] {
+  return text
+    .split(/[,，、;；\n]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function parseJson(text: string): unknown {
+  const value = text.trim();
+  if (!value.startsWith("[") && !value.startsWith("{")) return undefined;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+function isinstancePerson(value: unknown): value is PersonValue {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { name?: unknown }).name === "string" &&
+    typeof (value as { id?: unknown }).id === "string"
+  );
+}
+
+function isAttachment(value: unknown): value is Attachment {
+  if (typeof value !== "object" || value === null) return false;
+  const item = value as Partial<Attachment>;
+  return (
+    typeof item.id === "string" &&
+    typeof item.name === "string" &&
+    typeof item.url === "string" &&
+    typeof item.mimeType === "string" &&
+    typeof item.size === "number"
+  );
 }
 
 function findOption(

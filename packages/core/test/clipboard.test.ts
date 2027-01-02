@@ -74,12 +74,35 @@ describe("TSV clipboard", () => {
     expect(parseTsvCell(fields.checkbox, "yes")).toEqual({ value: true, error: null });
     expect(parseTsvCell(fields.checkbox, "maybe").error).toContain("not a checkbox");
     expect(parseTsvCell(fields.date, "2026-11-26")).toEqual({ value: "2026-11-26", error: null });
-    expect(parseTsvCell(fields.date, "11/26/2026").error).toContain("YYYY-MM-DD");
+    expect(parseTsvCell(fields.date, "2026/1/5")).toEqual({ value: "2026-01-05", error: null });
+    expect(parseTsvCell(fields.date, "2026年12月20日")).toEqual({ value: "2026-12-20", error: null });
+    expect(parseTsvCell(fields.date, "11/26/2026").error).toContain("year-first date");
     expect(parseTsvCell(fields.single, "done")).toEqual({ value: "done", error: null });
     expect(parseTsvCell(fields.single, "Done").value).toBe("done");
     expect(parseTsvCell(fields.single, "Blocked").error).toContain("Unknown option");
     expect(parseTsvCell(fields.multi, "Bug, Docs, Bug")).toEqual({ value: ["bug", "docs"], error: null });
+    expect(parseTsvCell(fields.multi, "Bug、Docs")).toEqual({ value: ["bug", "docs"], error: null });
     expect(parseTsvCell(fields.multi, "Bug, Missing").error).toContain("Missing");
+  });
+
+  it("accepts formatted numbers, Chinese checkbox text and typed records", () => {
+    expect(parseTsvCell(fields.number, "1,280.5").value).toBe(1280.5);
+    expect(parseTsvCell(fields.number, "¥1,280.50").value).toBe(1280.5);
+    expect(parseTsvCell(fields.number, "(1,280.50)").value).toBe(-1280.5);
+    expect(parseTsvCell(fields.number, "50%").value).toBe(50);
+    expect(parseTsvCell(fields.checkbox, "是")).toEqual({ value: true, error: null });
+    expect(parseTsvCell(fields.checkbox, "否")).toEqual({ value: false, error: null });
+
+    const person: Field = { id: "person", name: "Owner", type: "person", config: { multiple: true } };
+    expect(parseTsvCell(person, "张三、李四").value).toEqual([
+      { id: expect.any(String), name: "张三" },
+      { id: expect.any(String), name: "李四" },
+    ]);
+
+    const attachment: Field = { id: "file", name: "File", type: "attachment", config: {} };
+    const files = [{ id: "a1", name: "a.png", url: "https://example.com/a.png", mimeType: "image/png", size: 12 }];
+    expect(cellToTsv(attachment, files)).toBe(JSON.stringify(files));
+    expect(parseTsvCell(attachment, JSON.stringify(files))).toEqual({ value: files, error: null });
   });
 
   it("creates a versioned TSV clipboard payload", () => {

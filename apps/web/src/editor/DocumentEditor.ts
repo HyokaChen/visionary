@@ -1942,30 +1942,34 @@ export class DocumentEditor implements TextInputHost {
     this.focusSurface();
   }
 
-  copySelection(): Promise<string> {
-    if (this.docRange) return Promise.resolve(this.rangeText());
-    if (!this.active && this.selectedIds.length > 0) {
-      return Promise.resolve(this.blockSelectionText());
-    }
-    const active = this.active;
-    if (!active) return Promise.resolve("");
-    return Promise.resolve(this.selectionText());
+  copySelectionText(): string {
+    if (this.docRange) return this.rangeText();
+    if (!this.active && this.selectedIds.length > 0) return this.blockSelectionText();
+    return this.selectionText();
   }
 
-  cutSelection(): Promise<string> {
+  cutSelectionText(): string {
     if (this.docRange) {
       const text = this.rangeText();
       this.deleteDocRange();
-      return Promise.resolve(text);
+      return text;
     }
     if (!this.active && this.selectedIds.length > 0) {
       const text = this.blockSelectionText();
       this.deleteBlockSelection();
-      return Promise.resolve(text);
+      return text;
     }
     const text = this.selectionText();
     this.deleteSelection();
-    return Promise.resolve(text);
+    return text;
+  }
+
+  copySelection(): Promise<string> {
+    return Promise.resolve(this.copySelectionText());
+  }
+
+  cutSelection(): Promise<string> {
+    return Promise.resolve(this.cutSelectionText());
   }
 
   pasteText(text: string): void {
@@ -2773,20 +2777,6 @@ export class DocumentEditor implements TextInputHost {
           else this.undo();
           return;
         }
-        if (mod && event.key.toLowerCase() === "c") {
-          event.preventDefault();
-          void this.copySelection().then((text) => {
-            if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
-          });
-          return;
-        }
-        if (mod && event.key.toLowerCase() === "x") {
-          event.preventDefault();
-          void this.cutSelection().then((text) => {
-            if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
-          });
-          return;
-        }
         if (event.key === "Enter") {
           event.preventDefault();
           this.deleteDocRange();
@@ -2856,20 +2846,6 @@ export class DocumentEditor implements TextInputHost {
       if (mod && event.key.toLowerCase() === "d") {
         event.preventDefault();
         this.duplicateBlockSelection();
-        return;
-      }
-      if (mod && event.key.toLowerCase() === "c") {
-        event.preventDefault();
-        void this.copySelection().then((text) => {
-          if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
-        });
-        return;
-      }
-      if (mod && event.key.toLowerCase() === "x") {
-        event.preventDefault();
-        void this.cutSelection().then((text) => {
-          if (text) void navigator.clipboard?.writeText(text).catch(() => undefined);
-        });
         return;
       }
       if (event.key === "ArrowUp" || event.key === "ArrowDown") {

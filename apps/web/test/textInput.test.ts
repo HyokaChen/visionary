@@ -7,6 +7,8 @@ function host(replaceRange = vi.fn()): TextInputHost {
     deleteBackward: vi.fn(),
     deleteForward: vi.fn(),
     handleKey: vi.fn(() => false),
+    copySelectionText: vi.fn(() => ""),
+    cutSelectionText: vi.fn(() => ""),
   };
 }
 
@@ -27,6 +29,35 @@ describe("TextInputController", () => {
     element.dispatchEvent(new CompositionEvent("compositionend", { data: "你" }));
     expect(replaceRange).toHaveBeenCalledOnce();
     expect(replaceRange).toHaveBeenCalledWith(0, 0, "你");
+    controller.destroy();
+  });
+
+  it("writes and reads the native clipboard without navigator.clipboard", () => {
+    const controller = new TextInputController();
+    const pasteText = vi.fn();
+    controller.attach({
+      ...host(),
+      copySelectionText: () => "copied text",
+      cutSelectionText: () => "cut text",
+      pasteText,
+    });
+    const copied = new Map<string, string>();
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, "clipboardData", {
+      value: {
+        setData: (type: string, value: string) => copied.set(type, value),
+      },
+    });
+    window.dispatchEvent(copy);
+    expect(copied.get("text/plain")).toBe("copied text");
+    expect(copy.defaultPrevented).toBe(true);
+
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", {
+      value: { getData: () => "pasted text" },
+    });
+    window.dispatchEvent(paste);
+    expect(pasteText).toHaveBeenCalledWith("pasted text");
     controller.destroy();
   });
 

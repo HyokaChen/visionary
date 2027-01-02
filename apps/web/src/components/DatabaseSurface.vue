@@ -383,6 +383,35 @@ const selectOptions = computed(() => {
     ? field.config.options.filter((option) => option.label.toLowerCase().includes(needle))
     : field.config.options;
 });
+const selectActiveIndex = ref(0);
+watch(selectOptions, (options) => {
+  if (selectActiveIndex.value >= options.length) {
+    selectActiveIndex.value = Math.max(0, options.length - 1);
+  }
+});
+watch(selectQuery, () => {
+  selectActiveIndex.value = 0;
+});
+function onSelectKeydown(event: KeyboardEvent): void {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    if (selectOptions.value.length === 0) return;
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    selectActiveIndex.value =
+      (selectActiveIndex.value + delta + selectOptions.value.length) % selectOptions.value.length;
+    void nextTick(() => {
+      document
+        .querySelector<HTMLElement>(".cell-popover .option-row.active")
+        ?.scrollIntoView({ block: "nearest" });
+    });
+    return;
+  }
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  const option = selectOptions.value[selectActiveIndex.value];
+  if (option) chooseSelect(option.id);
+  else if (canCreateSelectOption.value) createSelectOption();
+}
 const personOptions = computed(() => {
   const needle = personQuery.value.trim().toLowerCase();
   const selectedIds = new Set(personSelection.value.map((person) => person.id));
@@ -466,16 +495,26 @@ function onGlobalKeydown(event: KeyboardEvent): void {
     focusQuickQuery();
     return;
   }
-  if (
-    event.key === "Escape" &&
-    !activeMenu.value &&
-    !cellMenu.value &&
-    !fieldMenu.value &&
-    !fieldConfigId.value &&
-    !rowMenu.value &&
-    !state.recordOpen &&
-    state.quickQuery
-  ) {
+  if (event.key !== "Escape") return;
+  const overlayOpen = Boolean(
+    activeMenu.value ||
+      cellMenu.value ||
+      fieldMenu.value ||
+      fieldConfigId.value ||
+      rowMenu.value ||
+      fieldGroupEditor.value ||
+      insertFieldEditor.value ||
+      state.recordOpen,
+  );
+  if (overlayOpen) {
+    event.preventDefault();
+    if (state.recordOpen) closeRecord();
+    closeMenus(false);
+    fieldGroupEditor.value = null;
+    insertFieldEditor.value = null;
+    return;
+  }
+  if (state.quickQuery) {
     event.preventDefault();
     editor?.clearQuickQuery();
   }
@@ -1030,6 +1069,22 @@ function freezeField(fieldId: string): void {
   closeMenus();
 }
 
+function changeFilterField(event: Event): void {
+  filterFieldId.value = (event.target as HTMLSelectElement).value;
+  filterValue.value = "";
+  filterOperator.value = operatorsFor(filterField.value)[0] ?? "contains";
+}
+
+function changeFilterOperator(event: Event): void {
+  filterOperator.value = (event.target as HTMLSelectElement).value as FilterOperator;
+  filterValue.value = "";
+}
+
+function changeColorOperator(event: Event): void {
+  colorOperator.value = (event.target as HTMLSelectElement).value as FilterOperator;
+  colorValue.value = "";
+}
+
 function addFilter() {
   const field = filterField.value;
   if (!field) return;
@@ -1172,6 +1227,15 @@ function openCellMenu(request: CellMenuRequest): void {
   cellError.value = "";
   if (request.kind === "select" || request.kind === "form-select") {
     multiSelection.value = Array.isArray(request.value) ? [...request.value] : [];
+    const selected = request.multi
+      ? multiSelection.value[0]
+      : typeof request.value === "string"
+        ? request.value
+        : null;
+    selectActiveIndex.value = Math.max(
+      0,
+      selectOptions.value.findIndex((option) => option.id === selected),
+    );
     if (!window.matchMedia("(pointer: coarse)").matches) {
       void nextTick(() => selectSearchInput.value?.focus({ preventScroll: true }));
     }
@@ -2130,7 +2194,7 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
               <select v-model="colorFieldId" aria-label="Color condition field" @change="changeColorField">
                 <option v-for="field in state.fields" :key="field.id" :value="field.id">{{ field.name }}</option>
               </select>
-              <select v-model="colorOperator" aria-label="Color condition operator">
+              <select v-model="colorOperator" aria-label="Color condition operator" @change="changeColorOperator">
                 <option v-for="operator in colorOperators" :key="operator" :value="operator">{{ operator }}</option>
               </select>
               <select v-if="colorField?.type === 'singleSelect' || colorField?.type === 'multiSelect'" v-model="colorValue" aria-label="Color condition value">
@@ -2580,10 +2644,10 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           <span class="join-chip">Join with {{ state.filters.op.toUpperCase() }}</span>
         </button>
         <div class="form-row">
-          <select v-model="filterFieldId">
+          <select v-model="filterFieldId" @change="changeFilterField">
             <option v-for="field in currentFieldOptions" :key="field.id" :value="field.id">{{ field.name }}</option>
           </select>
-          <select v-model="filterOperator">
+          <select v-model="filterOperator" @change="changeFilterOperator">
             <option v-for="operator in operators" :key="operator" :value="operator">{{ operator }}</option>
           </select>
         </div>
@@ -2943,18 +3007,26 @@ const fieldTypes: Field["type"][] = ["text", "number", "checkbox", "singleSelect
           placeholder="Search or create option"
           aria-label="Search options"
           autocomplete="off"
+          @keydown="onSelectKeydown"
         />
         <button
-          v-for="option in selectOptions"
+          v-for="(option, index) in selectOptions"
           :key="option.id"
           type="button"
           class="option-row"
-          :class="{ selected: cellMenu.multi ? multiSelection.includes(option.id) : cellMenu.value === option.id }"
+          :class="{
+            selected: cellMenu.multi ? multiSelection.includes(option.id) : cellMenu.value === option.id,
+            active: index === selectActiveIndex,
+          }"
+          @mouseenter="selectActiveIndex = index"
           @click="chooseSelect(option.id)"
         >
           <span class="option-dot" :style="{ background: option.color }" />
           {{ option.label }}
-          <span v-if="cellMenu.multi && multiSelection.includes(option.id)" class="check">
+          <span
+            v-if="cellMenu.multi ? multiSelection.includes(option.id) : cellMenu.value === option.id"
+            class="check"
+          >
             <Check :size="13" :stroke-width="2.2" />
           </span>
         </button>
@@ -4466,6 +4538,9 @@ button:disabled {
 }
 .option-row.selected {
   background: #f0fdfa !important;
+}
+.option-row.active:not(.selected) {
+  background: #f4f6f1 !important;
 }
 .option-dot {
   width: 8px;

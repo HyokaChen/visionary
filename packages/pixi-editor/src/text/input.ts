@@ -9,8 +9,9 @@ export interface TextInputHost {
   deleteBackward(): void;
   deleteForward(): void;
   handleKey(event: KeyboardEvent): boolean;
-  copySelection?(): Promise<string>;
-  cutSelection?(): Promise<string>;
+  /** Synchronous snapshot for the native copy/cut event clipboardData. */
+  copySelectionText(): string;
+  cutSelectionText(): string;
   pasteText?(text: string): void;
   focusChanged?(focused: boolean): void;
   compositionPreview?(text: string | null): void;
@@ -176,12 +177,6 @@ export class TextInputController {
         this.host?.deleteForward();
         return;
       }
-      if (type === "insertFromPaste") {
-        input.preventDefault();
-        const text = input.dataTransfer?.getData("text/plain");
-        if (text) this.host?.pasteText?.(text.replace(/\r\n/g, "\n"));
-        return;
-      }
       if (type === "historyUndo" || type === "historyRedo") {
         input.preventDefault();
         this.dispatchSyntheticKey("z", type === "historyUndo", false);
@@ -192,29 +187,6 @@ export class TextInputController {
       if (this.composing || key.isComposing) return;
       const host = this.host;
       if (!host) return;
-      const isMod = key.metaKey || key.ctrlKey;
-      if (isMod && (key.key === "c" || key.key === "x")) {
-        key.preventDefault();
-        const selection = this.currentSelection;
-        if (key.key === "c") {
-          void host.copySelection?.().then((text) => {
-            if (text) void navigator.clipboard?.writeText(text);
-          });
-        } else {
-          void host.cutSelection?.().then((text) => {
-            if (text) void navigator.clipboard?.writeText(text);
-          });
-        }
-        return;
-      }
-      if (isMod && key.key === "v") {
-        key.preventDefault();
-        void navigator.clipboard
-          ?.readText()
-          .then((text) => host.pasteText?.(text.replace(/\r\n/g, "\n")))
-          .catch(() => undefined);
-        return;
-      }
       if (host.handleKey(key)) {
         key.preventDefault();
       }
@@ -223,6 +195,42 @@ export class TextInputController {
       this.commitComposition();
       this.host?.focusChanged?.(false);
     });
+    // Use the native copy/cut/paste events instead of navigator.clipboard:
+    // they work in non-secure LAN contexts and Safari, and clipboardData is
+    // writable synchronously while the event is dispatched. The window
+    // listener also covers block selection while the textarea is blurred.
+    this.listen(window, "copy", (event) => {
+      if (!this.acceptsClipboardEvent(event)) return;
+      const clipboard = (event as ClipboardEvent).clipboardData;
+      const text = this.host?.copySelectionText() ?? "";
+      if (!clipboard || text.length === 0) return;
+      event.preventDefault();
+      clipboard.setData("text/plain", text);
+    });
+    this.listen(window, "cut", (event) => {
+      if (!this.acceptsClipboardEvent(event)) return;
+      const clipboard = (event as ClipboardEvent).clipboardData;
+      const text = this.host?.cutSelectionText() ?? "";
+      if (!clipboard || text.length === 0) return;
+      event.preventDefault();
+      clipboard.setData("text/plain", text);
+    });
+    this.listen(window, "paste", (event) => {
+      if (!this.acceptsClipboardEvent(event)) return;
+      const text = (event as ClipboardEvent).clipboardData?.getData("text/plain") ?? "";
+      if (!text || !this.host?.pasteText) return;
+      event.preventDefault();
+      this.host.pasteText(text.replace(/\r\n/g, "\n"));
+    });
+  }
+
+  private acceptsClipboardEvent(event: Event): boolean {
+    const target = event.target;
+    if (target === this.textarea) return true;
+    return !(
+      target instanceof HTMLElement &&
+      target.closest("input, textarea, select, [contenteditable='true']")
+    );
   }
 
   private dispatchSyntheticKey(key: string, meta = false, shift = false): void {

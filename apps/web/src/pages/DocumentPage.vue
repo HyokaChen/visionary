@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from "vue";
 import { useRouter } from "vue-router";
 import {
   ArrowLeft,
@@ -24,6 +24,7 @@ import type { DocumentKind } from "@visionary/core";
 import {
   encodeDocument,
   encodePagePack,
+  executeCommand,
   materializeSnapshot,
   rootMeta,
 } from "@visionary/core";
@@ -57,6 +58,9 @@ const moreOpen = ref(false);
 const moreTrigger = ref<HTMLButtonElement | null>(null);
 const commandTrigger = ref<HTMLButtonElement | null>(null);
 const headerNotice = ref("");
+const titleEditing = ref(false);
+const titleDraft = ref("");
+const titleInput = useTemplateRef<HTMLInputElement>("titleInput");
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let shortcutsReturnFocus: Element | null = null;
 
@@ -115,6 +119,31 @@ function showNotice(message: string): void {
   if (noticeTimer) clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { headerNotice.value = ""; }, 2400);
 }
+function beginTitleEdit(): void {
+  const title = metadata.value?.title ?? "";
+  titleDraft.value = title;
+  titleEditing.value = true;
+  void nextTick(() => {
+    titleInput.value?.focus();
+    titleInput.value?.select();
+  });
+}
+
+function commitTitle(): void {
+  if (!titleEditing.value) return;
+  titleEditing.value = false;
+  const doc = session.value?.doc;
+  const current = doc?.getText("title").toString() ?? metadata.value?.title ?? "";
+  const next = titleDraft.value.trim() || "Untitled";
+  if (!doc || next === current) return;
+  executeCommand(doc, { kind: "replaceTitle", start: 0, end: current.length, insert: next });
+  metadata.value = metadata.value ? { ...metadata.value, title: next } : metadata.value;
+}
+
+function cancelTitle(): void {
+  titleEditing.value = false;
+}
+
 function openCommandPalette(): void {
   exportOpen.value = false;
   moreOpen.value = false;
@@ -285,7 +314,21 @@ function avatarLabel(name: string) {
       <div class="crumb">
         <span class="glyph"><component :is="kindIcon" :size="15" :stroke-width="1.7" /></span>
         <span class="kind">{{ kindLabel }}</span>
-        <span class="title">{{ metadata?.title }}</span>
+        <input
+          v-if="titleEditing"
+          ref="titleInput"
+          v-model="titleDraft"
+          class="title title-input"
+          type="text"
+          maxlength="200"
+          aria-label="Document title"
+          @keydown.enter.prevent="commitTitle"
+          @keydown.esc.prevent="cancelTitle"
+          @blur="commitTitle"
+        />
+        <button v-else type="button" class="title title-button" title="Rename document" @click="beginTitleEdit">
+          {{ metadata?.title || "Untitled" }}
+        </button>
         <span class="id">{{ id.slice(0, 8) }}</span>
       </div>
       <button ref="commandTrigger" type="button" class="command-trigger" aria-label="Open command palette" title="Command palette (⌘K / Ctrl+K)" @click="paletteOpen = true; moreOpen = false; exportOpen = false">
@@ -477,6 +520,31 @@ function avatarLabel(name: string) {
   white-space: nowrap;
   color: #0a1d08;
   font-weight: 500;
+}
+.title-button {
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  cursor: text;
+}
+.title-button:hover,
+.title-button:focus-visible {
+  background: #edf1e8;
+  outline: none;
+}
+.title-input {
+  width: min(240px, 36vw);
+  padding: 2px 4px;
+  border: 1px solid #c9d5c5;
+  border-radius: 4px;
+  background: #fdfefb;
+  font: inherit;
+  outline: 2px solid #dfe8da;
 }
 .crumb .id {
   font-family: "JetBrains Mono", monospace;
