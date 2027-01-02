@@ -225,7 +225,7 @@ const FLOW_SPEC = {
   heading2: { top: 20, bottom: 6 },
   heading3: { top: 16, bottom: 4 },
   quote: { top: 4, bottom: 4 },
-  code: { top: 0, bottom: 0 },
+  code: { top: 8, bottom: 8 },
   bulleted: { top: 4, bottom: 4 },
   numbered: { top: 4, bottom: 4 },
   todo: { top: 4, bottom: 4 },
@@ -4228,6 +4228,7 @@ export class DocumentEditor implements TextInputHost {
       fontSize: TITLE_FONT_SIZE,
       fontWeight: 300,
       lineHeight: 1.04,
+      letterSpacing: TITLE_FONT_SIZE * -0.02,
     };
     this.titleLayout = layoutRichTextIncremental(
       [{ insert: title }],
@@ -4427,8 +4428,10 @@ export class DocumentEditor implements TextInputHost {
     this.selectionHighlights.clear();
     if (this.selectedIds.length === 0) return;
     const multiple = this.selectedIds.length > 1 && !this.active;
+    const activeFlowId = this.active?.kind === "flow" ? this.active.blockId : null;
     const selected = this.topLevelSelectedBlocks();
     for (const block of selected) {
+      if (activeFlowId === block.block.id) continue;
       const y = this.index.getY(block.block.id);
       if (y === undefined) continue;
       this.selectionHighlights
@@ -4686,6 +4689,24 @@ export class DocumentEditor implements TextInputHost {
     }
   }
 
+  private fitText(text: Text, maxWidth: number): void {
+    if (maxWidth <= 0) {
+      text.text = "";
+      return;
+    }
+    if (text.width <= maxWidth) return;
+    const full = text.text;
+    let low = 0;
+    let high = full.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      text.text = `${full.slice(0, mid)}…`;
+      if (text.width <= maxWidth) low = mid;
+      else high = mid - 1;
+    }
+    text.text = `${full.slice(0, low)}…`;
+  }
+
   private drawDatabaseBlock(flat: FlatBlock, y: number, target: Container): void {
     const block = flat.block as DatabaseBlock;
     const width = flat.textWidth;
@@ -4705,6 +4726,7 @@ export class DocumentEditor implements TextInputHost {
         fill: 0x6b7860,
       },
     });
+    this.fitText(title, width - 32);
     title.x = flat.textX + 16;
     title.y = y + 14;
     target.addChild(title);
@@ -4717,6 +4739,7 @@ export class DocumentEditor implements TextInputHost {
         text: field.name,
         style: { fontFamily: "Inter", fontSize: 12, fontWeight: 600, fill: 0x4a6d47 },
       });
+      this.fitText(text, columnWidth - 10);
       text.x = flat.textX + 16 + index * columnWidth;
       text.y = y + 42;
       target.addChild(text);
@@ -4747,6 +4770,7 @@ export class DocumentEditor implements TextInputHost {
           text: rendered,
           style: { fontFamily: "Inter", fontSize: 13, fill: 0x6b7860 },
         });
+        this.fitText(text, columnWidth - 10);
         text.x = flat.textX + 16 + fieldIndex * columnWidth;
         text.y = rowY + 8;
         target.addChild(text);

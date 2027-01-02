@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { resizeBounds, resizeTransform } from "../src/index.js";
+import {
+  clampCrop,
+  containRect,
+  coverCrop,
+  moveCrop,
+  resizeBounds,
+  resizeCrop,
+  resizeTransform,
+  snapRotation,
+} from "../src/index.js";
 
 const base = { x: 100, y: 50, width: 80, height: 40, rotation: 0, flipX: false, flipY: false };
 
@@ -50,6 +59,56 @@ describe("resize transform", () => {
     const result = resizeTransform(base, "se", -500, -500, { minSize: 8 });
     expect(result.width).toBe(8);
     expect(result.height).toBe(8);
+  });
+});
+
+describe("image crop", () => {
+  it("starts from the visible cover rect", () => {
+    const wide = coverCrop(200, 100, 100, 100);
+    expect(wide).toMatchObject({ x: 0.25, y: 0, width: 0.5, height: 1 });
+    const tall = coverCrop(100, 200, 100, 100);
+    expect(tall).toMatchObject({ x: 0, y: 0.25, width: 1, height: 0.5 });
+  });
+
+  it("centers a contained source and reports its frame rect", () => {
+    expect(containRect(200, 100, 100, 100)).toMatchObject({
+      x: 0,
+      y: 25,
+      width: 100,
+      height: 50,
+    });
+  });
+
+  it("resizes from a corner while keeping the frame aspect", () => {
+    const crop = { x: 0.2, y: 0.2, width: 0.6, height: 0.3 };
+    const resized = resizeCrop(crop, "se", { x: 0.9, y: 0.9 }, 2);
+    expect(resized.x).toBeCloseTo(0.2, 6);
+    expect(resized.y).toBeCloseTo(0.2, 6);
+    expect(resized.width / resized.height).toBeCloseTo(2, 6);
+    expect(resized.x + resized.width).toBeLessThanOrEqual(1 + 1e-6);
+    expect(resized.y + resized.height).toBeLessThanOrEqual(1 + 1e-6);
+  });
+
+  it("keeps a crop inside the source and clamps movement", () => {
+    const moved = moveCrop({ x: 0.1, y: 0.1, width: 0.4, height: 0.4 }, -0.5, 0.8);
+    expect(moved).toMatchObject({ x: 0, y: 0.6, width: 0.4, height: 0.4 });
+    expect(clampCrop({ x: 0.8, y: 0.9, width: 0.5, height: 0.5 })).toMatchObject({
+      x: 0.5,
+      y: 0.5,
+    });
+  });
+});
+
+describe("rotation snapping", () => {
+  it("snaps to 15 degree steps near a guide", () => {
+    expect(snapRotation(43)).toBe(45);
+    expect(snapRotation(359)).toBe(0);
+    expect(snapRotation(37)).toBe(37);
+  });
+
+  it("hard snaps while shift is held", () => {
+    expect(snapRotation(37, 15, 4, true)).toBe(30);
+    expect(snapRotation(53, 15, 4, true)).toBe(60);
   });
 });
 

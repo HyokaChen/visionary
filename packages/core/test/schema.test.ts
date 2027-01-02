@@ -18,6 +18,7 @@ import {
   paragraphBlock,
   executeCommand,
   newBlockId,
+  type CanvasImageBlock,
 } from "../src/index.js";
 
 const documentId = "11111111-1111-4111-8111-111111111111";
@@ -30,6 +31,57 @@ function seeded(kind: "document" | "database" | "presentation") {
 }
 
 describe("schema seeds and JSONL", () => {
+  it("round-trips an image crop and rejects oversized rects", () => {
+    const doc = seeded("presentation");
+    const slide = materializeSnapshot(doc, documentId, "presentation").blocks[0];
+    if (!slide || slide.type !== "page") throw new Error("missing seed slide");
+    const image: CanvasImageBlock = {
+      id: "image-crop",
+      type: "image",
+      v: 1,
+      transform: { x: 100, y: 100, width: 640, height: 360, rotation: 0, flipX: false, flipY: false },
+      style: { opacity: 1 },
+      props: { src: "https://example.test/photo.png", fit: "cover" },
+      children: [],
+    };
+    executeCommand(doc, { kind: "insertCanvasBlock", slideId: slide.id, block: image });
+    executeCommand(doc, {
+      kind: "updateCanvasBlock",
+      slideId: slide.id,
+      blockId: image.id,
+      patch: { props: { crop: { x: 0.1, y: 0.2, width: 0.5, height: 0.25 } } },
+    });
+    const snapshot = materializeSnapshot(doc, documentId, "presentation");
+    const stored = snapshot.blocks[0];
+    if (!stored || stored.type !== "page") throw new Error("missing slide");
+    expect(stored.children[0]).toMatchObject({
+      type: "image",
+      props: { crop: { x: 0.1, y: 0.2, width: 0.5, height: 0.25 } },
+    });
+    expect(() => checkSnapshot(snapshot)).not.toThrow();
+
+    const invalid = structuredClone(snapshot);
+    const invalidSlide = invalid.blocks[0];
+    if (!invalidSlide || invalidSlide.type !== "page") throw new Error("missing slide");
+    const invalidImage = invalidSlide.children[0];
+    if (!invalidImage || invalidImage.type !== "image") throw new Error("missing image");
+    invalidImage.props.crop = { x: 0.9, y: 0.2, width: 0.5, height: 0.25 };
+    expect(() => checkSnapshot(invalid)).toThrow(SchemaValidationError);
+  });
+  it("round-trips every slide transition", () => {
+    const doc = seeded("presentation");
+    const slide = materializeSnapshot(doc, documentId, "presentation").blocks[0];
+    if (!slide || slide.type !== "page") throw new Error("missing seed slide");
+    for (const transition of ["none", "fade", "slide", "zoom", "rise", "wipe"] as const) {
+      executeCommand(doc, { kind: "updateSlide", slideId: slide.id, transition });
+      const snapshot = materializeSnapshot(doc, documentId, "presentation");
+      const stored = snapshot.blocks[0];
+      if (!stored || stored.type !== "page") throw new Error("missing slide");
+      expect(stored.props.transition).toBe(transition);
+      expect(() => checkSnapshot(snapshot)).not.toThrow();
+    }
+  });
+
   it("materializes a valid snapshot for all document kinds", () => {
     for (const kind of ["document", "database", "presentation"] as const) {
       const doc = seeded(kind);

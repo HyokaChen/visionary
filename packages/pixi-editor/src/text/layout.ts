@@ -87,6 +87,10 @@ const graphemeSegmenter =
 
 const CJK_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const WHITESPACE_PATTERN = /[\s\u00a0]/u;
+// Closing punctuation should not start a line (kinsoku shori). When one lands
+// on the boundary, move the preceding glyph down with it instead of orphaning
+// the mark at the head of the next line.
+const CLOSING_PUNCTUATION = /^[、。，．！？：；）\]】》」』〕〉〗〙〞’”…,.;:!?]$/u;
 
 function splitGraphemes(text: string): { segment: string; index: number }[] {
   if (graphemeSegmenter) {
@@ -118,7 +122,10 @@ function buildGlyphSeeds(delta: DeltaLike[], style: BlockTextStyle, measure: (te
         text: segment,
         attributes: op.attributes,
         style: runStyle,
-        width: segment === "\n" ? 0 : measure(segment, runStyle),
+        width:
+          segment === "\n"
+            ? 0
+            : measure(segment, runStyle) + runStyle.letterSpacing,
       });
       offset += segment.length;
     }
@@ -189,6 +196,7 @@ function sameLayoutStyle(left: BlockTextStyle, right: BlockTextStyle): boolean {
     left.fontSize === right.fontSize &&
     left.fontWeight === right.fontWeight &&
     left.lineHeight === right.lineHeight &&
+    left.letterSpacing === right.letterSpacing &&
     left.textColor === right.textColor &&
     left.codeFill === right.codeFill &&
     left.linkColor === right.linkColor &&
@@ -313,6 +321,28 @@ export function layoutRichText(
       continue;
     }
 
+    if (
+      token.glyphs.length === 1 &&
+      CLOSING_PUNCTUATION.test(token.glyphs[0]?.text ?? "") &&
+      currentGlyphs.length > 0
+    ) {
+      if (currentGlyphs.length > 1) {
+        const previous = currentGlyphs.pop();
+        if (previous) {
+          currentWidth -= previous.width;
+          finishLine(previous.start);
+          currentGlyphs.push(previous);
+          currentWidth = previous.width;
+          lineEnd = previous.end;
+        }
+      }
+      const punctuation = token.glyphs[0];
+      currentGlyphs.push(punctuation);
+      currentWidth += punctuation.width;
+      lineEnd = punctuation.end;
+      continue;
+    }
+
     if (currentGlyphs.length > 0) {
       finishLine(token.glyphs[0]?.start ?? lineEnd);
     }
@@ -326,7 +356,18 @@ export function layoutRichText(
 
     for (const glyph of token.glyphs) {
       if (currentGlyphs.length > 0 && currentWidth + glyph.width > maxWidth) {
-        finishLine(glyph.start);
+        if (CLOSING_PUNCTUATION.test(glyph.text) && currentGlyphs.length > 1) {
+          const previous = currentGlyphs.pop();
+          if (previous) {
+            currentWidth -= previous.width;
+            finishLine(previous.start);
+            currentGlyphs.push(previous);
+            currentWidth = previous.width;
+            lineEnd = previous.end;
+          }
+        } else {
+          finishLine(glyph.start);
+        }
       }
       currentGlyphs.push(glyph);
       currentWidth += glyph.width;

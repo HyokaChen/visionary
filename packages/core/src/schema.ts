@@ -310,8 +310,15 @@ export interface CanvasShapeBlock
   children: [];
 }
 
+export interface CanvasCrop {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface CanvasImageBlock
-  extends CanvasBase<"image", { src: string; fit: "contain" | "cover" }> {
+  extends CanvasBase<"image", { src: string; fit: "contain" | "cover"; crop?: CanvasCrop }> {
   children: [];
 }
 
@@ -344,7 +351,7 @@ export type CanvasBlock =
   | CanvasMediaBlock
   | CanvasGroupBlock;
 
-export type SlideTransition = "none" | "fade" | "slide";
+export type SlideTransition = "none" | "fade" | "slide" | "zoom" | "rise" | "wipe";
 
 export interface SlideBlock
   extends BlockBase<"page", { background: string; notes?: string; transition?: SlideTransition }> {

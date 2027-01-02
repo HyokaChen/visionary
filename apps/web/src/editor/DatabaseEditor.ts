@@ -3811,6 +3811,7 @@ export class DatabaseEditor implements TextInputHost {
         fontWeight: 500,
         italic: false,
         lineHeight: 1.2,
+        letterSpacing: 0,
         textColor: "#000000",
         codeFill: "#eff2e8",
         linkColor: "#2b6b5e",
@@ -3854,6 +3855,7 @@ export class DatabaseEditor implements TextInputHost {
             fontWeight: 400,
             italic: false,
             lineHeight: 1.2,
+            letterSpacing: 0,
             textColor: "#000000",
             codeFill: "#eff2e8",
             linkColor: "#2b6b5e",
@@ -4094,7 +4096,11 @@ export class DatabaseEditor implements TextInputHost {
       const required = view.config.requiredFieldIds.includes(field.id);
       const active = this.activeFormField === field.id;
       const label = createText({
-        text: `${field.name.toUpperCase()}${required ? "  *" : ""}`,
+        text: this.truncate(
+          `${field.name.toUpperCase()}${required ? "  *" : ""}`,
+          `${MONO_FONT}|400|9`,
+          width - 10,
+        ),
         style: {
           fontFamily: MONO_FONT,
           fontSize: 9,
@@ -4112,8 +4118,18 @@ export class DatabaseEditor implements TextInputHost {
       this.content.addChild(box);
       const value = this.formCells[field.id];
       const rendered = value === null || value === undefined ? "" : formatCellText(field, value);
+      const placeholder =
+        field.type === "singleSelect" || field.type === "multiSelect"
+          ? "Select an option..."
+          : field.type === "date"
+            ? "Pick a date..."
+            : field.type === "person"
+              ? "Choose a person..."
+              : field.type === "link"
+                ? "Paste a link..."
+                : "Type a value...";
       const valueText = createText({
-        text: rendered || "Type a value...",
+        text: this.truncate(rendered || placeholder, `${CELL_FONT}|400|13`, width - 28),
         style: {
           fontFamily: CELL_FONT,
           fontSize: 13,
@@ -4166,12 +4182,19 @@ export class DatabaseEditor implements TextInputHost {
     const candidates = nonEmptyGroups.length > 0 ? nonEmptyGroups : groups;
     const gap = 14;
     const minimumColumnWidth = 210;
+    const maximumColumnWidth = 340;
     const maxColumns = Math.max(
       1,
       Math.floor((this.layout.panelWidth - 48 + gap) / (minimumColumnWidth + gap)),
     );
     const visibleGroups = candidates.slice(0, maxColumns);
-    const columnWidth = Math.max(minimumColumnWidth, (this.layout.panelWidth - 48 - gap * (visibleGroups.length - 1)) / visibleGroups.length);
+    const columnWidth = Math.min(
+      maximumColumnWidth,
+      Math.max(
+        minimumColumnWidth,
+        (this.layout.panelWidth - 48 - gap * (visibleGroups.length - 1)) / visibleGroups.length,
+      ),
+    );
     const top = this.layout.panelY + 74;
     const height = this.layout.panelHeight - 90;
     visibleGroups.forEach((group, index) => {
@@ -6049,6 +6072,7 @@ export class DatabaseEditor implements TextInputHost {
       fontWeight: Number(parts[1] ?? 400) as 400 | 500 | 600 | 700,
       italic: false,
       lineHeight: 1.2,
+      letterSpacing: 0,
       textColor: "#000000",
       codeFill: "#eff2e8",
       linkColor: "#2b6b5e",

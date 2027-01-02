@@ -10,14 +10,17 @@ export interface PixiStage {
 }
 
 const RENDER_FONTS = [
+  '300 16px "Inter"',
   '400 16px "Inter"',
   '500 16px "Inter"',
   '600 16px "Inter"',
   '700 16px "Inter"',
   '300 48px "Newsreader"',
   '400 16px "Newsreader"',
+  '700 16px "Newsreader"',
   'italic 300 48px "Newsreader"',
   'italic 400 16px "Newsreader"',
+  'italic 700 16px "Newsreader"',
   '400 16px "Fragment Mono"',
   '400 16px "JetBrains Mono"',
   '500 16px "JetBrains Mono"',

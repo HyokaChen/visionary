@@ -5,4 +5,5 @@ export * from "./text/input.js";
 export * from "./text/boundary.js";
 export * from "./document/FlowLayoutIndex.js";
 export * from "./presentation/geometry.js";
+export * from "./presentation/transitions.js";
 export * from "./presentation/CanvasSceneIndex.js";

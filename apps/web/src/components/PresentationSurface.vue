@@ -20,6 +20,7 @@ import {
   Clapperboard,
   Copy,
   CopyPlus,
+  Crop,
   Group,
   Hand,
   Image as ImageIcon,
@@ -87,6 +88,10 @@ const state = shallowReactive<PresentationUiState>({
   selectedStrokeWidth: 2,
   selectedShapeKind: null,
   selectedImageFit: null,
+  selectedTextOverflow: false,
+  selectedImageCrop: null,
+  imageCropping: false,
+  imageCropAvailable: false,
   selectedTransform: null,
   selectedOpacity: 1,
   selectedTopLevel: false,
@@ -784,6 +789,22 @@ function setImageFit(event: Event) {
   if (value === "contain" || value === "cover") editor?.setImageFit(value);
 }
 
+function startImageCrop() {
+  editor?.startImageCrop();
+}
+
+function commitImageCrop() {
+  editor?.commitImageCrop();
+}
+
+function cancelImageCrop() {
+  editor?.cancelImageCrop();
+}
+
+function resetImageCrop() {
+  editor?.resetImageCrop();
+}
+
 const fontFamilies: { value: CanvasTextBlock["props"]["fontFamily"]; label: string }[] = [
   { value: "sans", label: "Sans" },
   { value: "serif", label: "Serif" },
@@ -1318,6 +1339,9 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
               <option value="none">None</option>
               <option value="fade">Fade</option>
               <option value="slide">Slide</option>
+              <option value="zoom">Zoom</option>
+              <option value="rise">Rise</option>
+              <option value="wipe">Wipe</option>
             </select>
           </label>
           <div class="inspector-meta">1280 × 720 · 16:9</div>
@@ -1332,6 +1356,9 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
         <section class="inspector-section">
           <p class="inspector-kicker">TEXT</p>
           <h3>{{ state.selectedIds.length === 1 ? "Text object" : `${state.selectedIds.length} objects` }}</h3>
+          <div v-if="state.selectedTextOverflow" class="inspector-warning" role="status">
+            Text is clipped by the frame. Increase H to reveal it.
+          </div>
           <label class="inspector-field">
             <span>Variant</span>
             <select :value="state.selectedVariant ?? 'body'" @change="setVariant">
@@ -1492,11 +1519,41 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
           <h3>{{ state.selectedIds.length === 1 ? "Image" : `${state.selectedIds.length} objects` }}</h3>
           <label class="inspector-field">
             <span>Fit</span>
-            <select :value="state.selectedImageFit ?? 'contain'" @change="setImageFit">
+            <select
+              :value="state.selectedImageFit ?? 'contain'"
+              :disabled="state.imageCropping || Boolean(state.selectedImageCrop)"
+              @change="setImageFit"
+            >
               <option value="contain">Contain</option>
               <option value="cover">Cover</option>
             </select>
           </label>
+          <div v-if="state.imageCropping" class="inspector-button-row">
+            <button type="button" class="inspector-button" @click="commitImageCrop">Done</button>
+            <button type="button" class="inspector-button" @click="cancelImageCrop">Cancel</button>
+          </div>
+          <template v-else>
+            <button
+              type="button"
+              class="inspector-button"
+              :disabled="!state.imageCropAvailable"
+              @click="startImageCrop"
+            >
+              <Crop :size="13" :stroke-width="1.8" aria-hidden="true" />
+              Crop image
+            </button>
+            <button
+              v-if="state.selectedImageCrop"
+              type="button"
+              class="inspector-button"
+              @click="resetImageCrop"
+            >
+              Reset crop
+            </button>
+          </template>
+          <div class="inspector-meta">
+            {{ state.imageCropping ? "Drag the corners or the crop area. Enter applies, Escape cancels." : state.selectedImageCrop ? "Cropped" : "Full image" }}
+          </div>
         </section>
         <section class="inspector-section">
           <p class="inspector-kicker">LAYOUT</p>
@@ -2293,6 +2350,15 @@ button.present:hover {
   flex-wrap: wrap;
   gap: 4px;
 }
+.inspector-warning {
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--color-crimson-specimen) 35%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-crimson-specimen) 7%, transparent);
+  color: var(--color-crimson-specimen);
+  font-size: 11px;
+  line-height: 1.45;
+}
 .inspector-button {
   width: 100%;
   height: 30px;
@@ -2311,6 +2377,14 @@ button.present:hover {
 }
 .inspector-button:hover {
   background: var(--color-eucalyptus) !important;
+}
+.inspector-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.inspector-button-row {
+  display: flex;
+  gap: 6px;
 }
 .inspector-button.danger {
   color: var(--color-crimson-specimen) !important;

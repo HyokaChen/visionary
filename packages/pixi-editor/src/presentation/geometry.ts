@@ -131,6 +131,118 @@ export function normalizeRotation(degrees: number): number {
   return value < 0 ? value + 360 : value;
 }
 
+/** Rotation snapping used by the canvas rotate handle. */
+export function snapRotation(
+  degrees: number,
+  step = 15,
+  tolerance = 4,
+  hard = false,
+): number {
+  const normalized = normalizeRotation(degrees);
+  const safeStep = step > 0 ? step : 15;
+  const nearest = Math.round(normalized / safeStep) * safeStep;
+  if (!hard && Math.abs(normalized - nearest) > Math.max(0, tolerance)) return normalized;
+  return normalizeRotation(nearest);
+}
+
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface ContainRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale: number;
+}
+
+/** The rect a source image occupies inside a frame with `contain` scaling. */
+export function containRect(
+  sourceWidth: number,
+  sourceHeight: number,
+  frameWidth: number,
+  frameHeight: number,
+): ContainRect {
+  const sourceW = Math.max(1, sourceWidth);
+  const sourceH = Math.max(1, sourceHeight);
+  const scale = Math.min(frameWidth / sourceW, frameHeight / sourceH);
+  const width = sourceW * scale;
+  const height = sourceH * scale;
+  return { x: (frameWidth - width) / 2, y: (frameHeight - height) / 2, width, height, scale };
+}
+
+/**
+ * The source rect that `cover` currently shows. Used as the starting crop so
+ * entering crop mode does not jump the image.
+ */
+export function coverCrop(
+  sourceWidth: number,
+  sourceHeight: number,
+  frameWidth: number,
+  frameHeight: number,
+): CropRect {
+  const sourceAspect = Math.max(1, sourceWidth) / Math.max(1, sourceHeight);
+  const frameAspect = frameWidth / Math.max(1, frameHeight);
+  if (sourceAspect > frameAspect) {
+    const width = frameAspect / sourceAspect;
+    return { x: (1 - width) / 2, y: 0, width, height: 1 };
+  }
+  const height = sourceAspect / frameAspect;
+  return { x: 0, y: (1 - height) / 2, width: 1, height };
+}
+
+export function clampCrop(crop: CropRect): CropRect {
+  const width = Math.min(1, Math.max(0.01, crop.width));
+  const height = Math.min(1, Math.max(0.01, crop.height));
+  return {
+    x: Math.min(1 - width, Math.max(0, crop.x)),
+    y: Math.min(1 - height, Math.max(0, crop.y)),
+    width,
+    height,
+  };
+}
+
+export function moveCrop(crop: CropRect, dx: number, dy: number): CropRect {
+  return clampCrop({ ...crop, x: crop.x + dx, y: crop.y + dy });
+}
+
+/**
+ * Resizes a crop rect from one corner while keeping the frame aspect ratio.
+ * `point` is normalized to the full source image.
+ */
+export function resizeCrop(
+  crop: CropRect,
+  corner: "nw" | "ne" | "se" | "sw",
+  point: { x: number; y: number },
+  aspect: number,
+  minSize = 0.04,
+): CropRect {
+  const safeAspect = aspect > 0 ? aspect : 1;
+  const east = corner.includes("e");
+  const south = corner.includes("s");
+  const anchorX = east ? crop.x : crop.x + crop.width;
+  const anchorY = south ? crop.y : crop.y + crop.height;
+  const availableWidth = east ? 1 - anchorX : anchorX;
+  const availableHeight = south ? 1 - anchorY : anchorY;
+  const maxWidth = Math.max(0.01, Math.min(availableWidth, availableHeight * safeAspect));
+  const requested = Math.max(
+    Math.abs(point.x - anchorX),
+    Math.abs(point.y - anchorY) * safeAspect,
+  );
+  const width = Math.min(maxWidth, Math.max(Math.max(0.01, minSize), requested));
+  const height = width / safeAspect;
+  return clampCrop({
+    x: east ? anchorX : anchorX - width,
+    y: south ? anchorY : anchorY - height,
+    width,
+    height,
+  });
+}
+
 export type ResizeHandle =
   | "nw"
   | "n"

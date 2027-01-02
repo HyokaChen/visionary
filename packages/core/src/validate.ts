@@ -2,6 +2,7 @@ import type {
   Attachment,
   BlockId,
   CanvasBlock,
+  CanvasCrop,
   CanvasGroupBlock,
   CanvasMediaBlock,
   CanvasStyle,
@@ -1184,18 +1185,20 @@ function checkCanvasBlock(
 
   if (type === "image") {
     const props = checkObject(block.props, `${path}.props`);
-    forbidUnknownKeys(props, ["src", "fit"], `${path}.props`);
+    forbidUnknownKeys(props, ["src", "fit", "crop"], `${path}.props`);
     if (typeof props.src !== "string" || (props.src.length > 0 && !URL_PATTERN.test(props.src))) {
       fail(`${path}.props.src must be an http(s) URL or empty`);
     }
     if (props.fit !== "contain" && props.fit !== "cover") {
       fail(`${path}.props.fit is invalid`);
     }
+    const crop =
+      props.crop === undefined ? undefined : checkCrop(props.crop, `${path}.props.crop`);
     return {
       id,
       type: "image",
       v: checkVersion(block.v, `${path}.v`),
-      props: { src: props.src, fit: props.fit },
+      props: { src: props.src, fit: props.fit, ...(crop ? { crop } : {}) },
       transform,
       style,
       children: [],
@@ -1301,10 +1304,34 @@ export function checkRootBlocks(value: unknown, path: string): RootBlock[] {
 }
 
 function checkSlideTransition(value: unknown, path: string): SlideTransition {
-  if (value !== "none" && value !== "fade" && value !== "slide") {
-    fail(`${path} must be none, fade, or slide`);
+  if (
+    value !== "none" &&
+    value !== "fade" &&
+    value !== "slide" &&
+    value !== "zoom" &&
+    value !== "rise" &&
+    value !== "wipe"
+  ) {
+    fail(`${path} must be none, fade, slide, zoom, rise, or wipe`);
   }
   return value;
+}
+
+function checkCrop(value: unknown, path: string): CanvasCrop {
+  const crop = checkObject(value, path);
+  forbidUnknownKeys(crop, ["x", "y", "width", "height"], path);
+  const x = checkNumber(crop.x, `${path}.x`);
+  const y = checkNumber(crop.y, `${path}.y`);
+  const width = checkNumber(crop.width, `${path}.width`);
+  const height = checkNumber(crop.height, `${path}.height`);
+  const epsilon = 1e-6;
+  if (x < 0 || y < 0 || width <= 0 || height <= 0) {
+    fail(`${path} must be a positive normalized rectangle`);
+  }
+  if (x + width > 1 + epsilon || y + height > 1 + epsilon) {
+    fail(`${path} must stay inside the source image`);
+  }
+  return { x, y, width, height };
 }
 
 function checkPage(value: unknown, index: number, path: string): Page {

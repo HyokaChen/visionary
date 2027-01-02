@@ -30,6 +30,26 @@ async function widthOfSelected(page: Page): Promise<number> {
   return Number(await page.getByRole("spinbutton", { name: "W", exact: true }).inputValue());
 }
 
+const TEST_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+async function routeImage(page: Page, url: string) {
+  await page.route(url, (route) =>
+    route.fulfill({ status: 200, contentType: "image/png", body: TEST_PNG }),
+  );
+}
+
+async function addImage(page: Page, url: string) {
+  await page.getByRole("button", { name: "Image", exact: true }).click();
+  await page.getByRole("menuitem", { name: /Image URL/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Add image from URL" });
+  await dialog.getByLabel("URL").fill(url);
+  await dialog.getByRole("button", { name: "Add" }).click();
+  await expect(page.getByRole("button", { name: "Crop image" })).toBeEnabled();
+}
+
 test("context menu aligns a multi-selection and keeps both objects selected", async ({ page }) => {
   await createPresentation(page, "Context align");
   await drawRect(page, 400, 220, 480, 280);
@@ -161,6 +181,99 @@ test("marquee drag selects every object it crosses", async ({ page }) => {
   await page.mouse.move(box.x + 720, box.y + 420, { steps: 10 });
   await page.mouse.up();
   await expect(page.locator(".slide-status")).toContainText("2 selected");
+});
+
+test("arrow tool creates a visible head and a usable hit box", async ({ page }) => {
+  await createPresentation(page, "Arrow hit box");
+  await page.getByRole("button", { name: "Shape options" }).click();
+  await page.getByRole("menuitem", { name: /Arrow/ }).click();
+  await expect(page.getByRole("button", { name: "Shape tool: Arrow" })).toBeVisible();
+  await page.waitForTimeout(150);
+  const box = await canvasBox(page);
+  await page.mouse.move(box.x + 400, box.y + 400);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 700, box.y + 400, { steps: 8 });
+  await page.mouse.up();
+  await expect(page.getByLabel("Kind")).toHaveValue("arrow");
+  expect(Number(await page.getByRole("spinbutton", { name: "H", exact: true }).inputValue())).toBeGreaterThanOrEqual(20);
+
+  await page.mouse.click(box.x + 350, box.y + 200);
+  await page.mouse.click(box.x + 550, box.y + 400);
+  await expect(page.getByLabel("Kind")).toHaveValue("arrow");
+});
+
+test("overflowing text is clipped by line and flagged in the inspector", async ({ page }) => {
+  await createPresentation(page, "Text overflow");
+  await page.getByRole("button", { name: "Text tool" }).click();
+  const box = await canvasBox(page);
+  await page.mouse.click(box.x + 420, box.y + 300);
+  await page.keyboard.type(
+    "A very long presentation headline that will overflow the default text box because it keeps going and going without any regard for the frame, then continues into another line that should not be painted outside the object.",
+  );
+  await expect(page.getByText(/Text is clipped by the frame/)).toBeVisible();
+});
+
+test("rotation snaps to 15 degree guides and the toolbar clears the grip", async ({ page }) => {
+  await createPresentation(page, "Rotation snap");
+  await drawRect(page, 400, 300, 520, 380);
+  const box = await canvasBox(page);
+  const canvas = page.locator("canvas");
+  let gripY: number | null = null;
+  for (let y = 200; y <= 280; y += 2) {
+    await page.mouse.move(box.x + 460, box.y + y);
+    await page.waitForTimeout(20);
+    const cursor = await canvas.evaluate((node) => (node as HTMLCanvasElement).style.cursor);
+    if (cursor === "grab") {
+      gripY = y;
+      break;
+    }
+  }
+  expect(gripY).not.toBeNull();
+  await page.mouse.move(box.x + 460, box.y + (gripY ?? 276));
+  await page.mouse.down();
+  await page.mouse.move(box.x + 504, box.y + 293, { steps: 12 });
+  await page.mouse.up();
+  await expect(page.getByLabel("Rotation")).toHaveValue("45");
+});
+
+test("image crop commits, survives reload and can be reset", async ({ page }) => {
+  const url = "https://visionary.test/crop.png";
+  await routeImage(page, url);
+  await createPresentation(page, "Image crop");
+  await addImage(page, url);
+
+  await page.getByRole("button", { name: "Crop image" }).click();
+  await expect(page.getByText(/Drag the corners/)).toBeVisible();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await expect(page.getByText("Cropped", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Reset crop" })).toBeVisible();
+
+  await page.reload();
+  await expect(page.locator("canvas")).toBeVisible();
+  const box = await canvasBox(page);
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(page.getByText("Cropped", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Reset crop" }).click();
+  await expect(page.getByText("Full image", { exact: true })).toBeVisible();
+});
+
+test("zoom transition persists and advances slides in presentation", async ({ page }) => {
+  await createPresentation(page, "Zoom transition");
+  await page.getByRole("button", { name: "Add slide" }).click();
+  await expect(page.locator(".slide-status")).toContainText("2 / 2");
+  const box = await canvasBox(page);
+  await page.mouse.click(box.x + 80, box.y + 80);
+  await expect(page.locator(".slide-status")).toContainText("1 / 2");
+  const transition = page.getByLabel("Transition");
+  await transition.selectOption("zoom");
+  await expect(transition).toHaveValue("zoom");
+
+  await page.reload();
+  await expect(page.getByLabel("Transition")).toHaveValue("zoom");
+  await page.getByRole("button", { name: "Present", exact: true }).click();
+  await expect(page.locator(".presenting-count")).toHaveText("1 / 2");
+  await page.keyboard.press("ArrowRight");
+  await expect(page.locator(".presenting-count")).toHaveText("2 / 2");
 });
 
 test("select all, escape deselect and keyboard multi-selection stay in sync", async ({ page }) => {

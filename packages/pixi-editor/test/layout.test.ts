@@ -13,8 +13,30 @@ import {
 } from "../src/index.js";
 
 describe("rich text layout", () => {
-  const style = canvasVariantStyle("body", 16, "sans", "left", 100);
+  const style = { ...canvasVariantStyle("body", 16, "sans", "left", 100), letterSpacing: 0 };
   const measure = fixedMeasure(10);
+
+  it("applies tracking between glyphs", () => {
+    const tracked = { ...style, letterSpacing: -2 };
+    const layout = layoutRichText([{ insert: "abc" }], tracked, 100, measure);
+    expect(layout.glyphs.map((glyph) => glyph.x)).toEqual([0, 8, 16]);
+    expect(layout.lines[0].width).toBeCloseTo(24);
+    const bold = layoutRichText(
+      [{ insert: "a", attributes: { bold: true, code: true } }, { insert: "bc" }],
+      tracked,
+      100,
+      measure,
+    );
+    expect(bold.glyphs[1].x).toBeCloseTo(8.75, 6);
+  });
+
+  it("does not orphan closing CJK punctuation at the start of a line", () => {
+    const layout = layoutRichText([{ insert: "中中中。" }], style, 30, measure);
+    expect(layout.lines.map((line) => line.glyphs.map((glyph) => glyph.text).join(""))).toEqual([
+      "中中",
+      "中。",
+    ]);
+  });
 
   it("keeps surrogate pairs and grapheme clusters intact", () => {
     const layout = layoutRichText([{ insert: "A中🙂e\u0301" }], style, 1000, measure);
@@ -23,6 +45,17 @@ describe("rich text layout", () => {
     expect(boundaries.has(3)).toBe(false);
     expect(layout.glyphs.map((glyph) => glyph.text)).toContain("🙂");
     expect(layout.glyphs.map((glyph) => glyph.text)).toContain("e\u0301");
+  });
+
+  it("keeps italic when bold is applied", () => {
+    const layout = layoutRichText(
+      [{ insert: "a", attributes: { bold: true, italic: true } }],
+      style,
+      100,
+      measure,
+    );
+    expect(layout.runs[0].style.italic).toBe(true);
+    expect(layout.runs[0].style.fontWeight).toBe(700);
   });
 
   it("ends a run at its own last glyph, not the first glyph of the next run", () => {

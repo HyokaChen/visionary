@@ -17,6 +17,8 @@ export interface BlockTextStyle {
   fontWeight: 300 | 400 | 500 | 600 | 700;
   italic: boolean;
   lineHeight: number;
+  /** Extra tracking in canvas pixels, applied after every grapheme. */
+  letterSpacing: number;
   textColor: string;
   codeFill: string;
   linkColor: string;
@@ -39,6 +41,7 @@ export interface FlowStyleSpec {
   fontSize: number;
   fontWeight: 300 | 400 | 500 | 600 | 700;
   lineHeight: number;
+  letterSpacing: number;
   marginTop: number;
   marginBottom: number;
   fontFamily: FontFamilyToken;
@@ -52,6 +55,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         fontSize: 32,
         fontWeight: 700,
         lineHeight: 1.25,
+        letterSpacing: -0.64,
         marginTop: 24,
         marginBottom: 8,
         fontFamily: "sans",
@@ -62,6 +66,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         fontSize: 24,
         fontWeight: 600,
         lineHeight: 1.3,
+        letterSpacing: -0.48,
         marginTop: 20,
         marginBottom: 6,
         fontFamily: "sans",
@@ -72,6 +77,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         fontSize: 20,
         fontWeight: 600,
         lineHeight: 1.35,
+        letterSpacing: -0.4,
         marginTop: 16,
         marginBottom: 4,
         fontFamily: "sans",
@@ -82,6 +88,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         fontSize: 16,
         fontWeight: 400,
         lineHeight: 1.6,
+        letterSpacing: 0,
         marginTop: 4,
         marginBottom: 4,
         fontFamily: "sans",
@@ -92,6 +99,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         fontSize: 14,
         fontWeight: 400,
         lineHeight: 1.55,
+        letterSpacing: 0,
         marginTop: 8,
         marginBottom: 8,
         fontFamily: "mono",
@@ -106,6 +114,7 @@ export function flowStyleSpec(kind: FlowTextKind): FlowStyleSpec {
         fontSize: 16,
         fontWeight: 400,
         lineHeight: 1.6,
+        letterSpacing: -0.24,
         marginTop: 4,
         marginBottom: 4,
         fontFamily: "sans",
@@ -126,6 +135,7 @@ export function flowTextStyle(
     fontWeight: spec.fontWeight,
     italic: false,
     lineHeight: spec.lineHeight,
+    letterSpacing: spec.letterSpacing,
     textColor: spec.textColor,
     codeFill: CODE_FILL,
     linkColor: LINK_COLOR,
@@ -152,7 +162,8 @@ export function withMarks(
     fontSize:
       marks.fontSize ?? (marks.code ? Math.max(12, style.fontSize - 2) : style.fontSize),
     fontWeight: marks.bold ? 700 : style.fontWeight,
-    italic: marks.italic === true,
+    italic: marks.italic ?? style.italic,
+    letterSpacing: marks.code ? 0 : style.letterSpacing,
     textColor: marks.color ?? style.textColor,
     linkColor: marks.link ? style.linkColor : style.linkColor,
   };
@@ -172,14 +183,19 @@ export function canvasVariantStyle(
 ): BlockTextStyle {
   const specs: Record<
     typeof variant,
-    { weight: 300 | 400 | 600 | 700; lineHeight: number; color: string; family: FontFamilyToken }
+    {
+      weight: 300 | 400 | 600 | 700;
+      lineHeight: number;
+      letterSpacing: number;
+      color: string;
+    }
   > = {
-    title: { weight: 300, lineHeight: 1.1, color: TEXT_COLOR, family: "sans" },
-    subtitle: { weight: 400, lineHeight: 1.25, color: MUTED_COLOR, family: "sans" },
-    body: { weight: 400, lineHeight: 1.4, color: TEXT_COLOR, family: "sans" },
-    bullet: { weight: 400, lineHeight: 1.4, color: TEXT_COLOR, family: "sans" },
-    quote: { weight: 400, lineHeight: 1.4, color: "#6b7860", family: "sans" },
-    code: { weight: 400, lineHeight: 1.5, color: TEXT_COLOR, family: "mono" },
+    title: { weight: 300, lineHeight: 1.1, letterSpacing: -0.02, color: TEXT_COLOR },
+    subtitle: { weight: 400, lineHeight: 1.25, letterSpacing: 0, color: MUTED_COLOR },
+    body: { weight: 400, lineHeight: 1.4, letterSpacing: -0.015, color: TEXT_COLOR },
+    bullet: { weight: 400, lineHeight: 1.4, letterSpacing: -0.015, color: TEXT_COLOR },
+    quote: { weight: 400, lineHeight: 1.4, letterSpacing: 0, color: "#6b7860" },
+    code: { weight: 400, lineHeight: 1.5, letterSpacing: 0, color: TEXT_COLOR },
   };
   const spec = specs[variant];
   return {
@@ -188,6 +204,7 @@ export function canvasVariantStyle(
     fontWeight: spec.weight,
     italic: false,
     lineHeight: spec.lineHeight,
+    letterSpacing: spec.letterSpacing * fontSize,
     textColor: spec.color,
     codeFill: CODE_FILL,
     linkColor: LINK_COLOR,

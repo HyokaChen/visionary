@@ -1,5 +1,6 @@
 import type {
   CanvasBlock,
+  CanvasCrop,
   CanvasGroupBlock,
   CanvasImageBlock,
   CanvasMediaBlock,
@@ -782,6 +783,8 @@ export function writeCanvasBlockMap(map: LoroMap, block: CanvasBlock): void {
   } else if (block.type === "image") {
     props.set("src", block.props.src);
     props.set("fit", block.props.fit);
+    if (block.props.crop) props.set("crop", block.props.crop);
+    else props.delete("crop");
   } else if (block.type === "media") {
     props.set("src", block.props.src);
     props.set("mediaKind", block.props.mediaKind);
@@ -800,6 +803,19 @@ export function writeCanvasBlockMap(map: LoroMap, block: CanvasBlock): void {
       insertCanvasBlock(children, child);
     }
   }
+}
+
+function readCrop(value: unknown): CanvasCrop | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const crop = value as Partial<Record<keyof CanvasCrop, unknown>>;
+  const x = Number(crop.x);
+  const y = Number(crop.y);
+  const width = Number(crop.width);
+  const height = Number(crop.height);
+  if (![x, y, width, height].every(Number.isFinite)) return undefined;
+  if (x < 0 || y < 0 || width <= 0 || height <= 0) return undefined;
+  if (x + width > 1 + 1e-6 || y + height > 1 + 1e-6) return undefined;
+  return { x, y, width, height };
 }
 
 export function readCanvasMap(map: LoroMap): CanvasBlock {
@@ -870,6 +886,7 @@ export function readCanvasMap(map: LoroMap): CanvasBlock {
   }
 
   if (type === "image") {
+    const crop = readCrop(props?.get("crop"));
     return {
       id,
       type: "image",
@@ -879,6 +896,7 @@ export function readCanvasMap(map: LoroMap): CanvasBlock {
       props: {
         src: String(props?.get("src") ?? ""),
         fit: props?.get("fit") === "cover" ? "cover" : "contain",
+        ...(crop ? { crop } : {}),
       },
       children: [],
     } satisfies CanvasImageBlock;
@@ -931,7 +949,14 @@ export function readSlideMap(map: LoroMap): Page {
     props: {
       background: String(map.get("background")),
       ...(typeof notes === "string" ? { notes } : {}),
-      ...(transition === "none" || transition === "fade" || transition === "slide" ? { transition } : {}),
+      ...(transition === "none" ||
+        transition === "fade" ||
+        transition === "slide" ||
+        transition === "zoom" ||
+        transition === "rise" ||
+        transition === "wipe"
+        ? { transition }
+        : {}),
     },
     children: (blocks?.toArray() as LoroMap[]).map(readCanvasMap),
   };

@@ -1,8 +1,9 @@
-import { Assets, Container, Graphics, Sprite, Text, Texture } from "pixi.js";
+import { Assets, Container, Graphics, Rectangle, Sprite, Text, Texture } from "pixi.js";
 import { createText } from "./pixiText.js";
 import { LoroDoc, UndoManager, type LoroEventBatch, type LoroMap, type LoroMovableList, type LoroText } from "loro-crdt";
 import type {
   CanvasBlock,
+  CanvasImageBlock,
   CanvasMediaBlock,
   CanvasShapeBlock,
   CanvasTextBlock,
@@ -32,18 +33,26 @@ import {
   TextInputController,
   applyMatrix,
   canvasVariantStyle,
+  containRect,
+  coverCrop,
   createCanvasMeasure,
   invert,
   layoutRichTextIncremental,
   localMatrix,
+  localPoint,
+  moveCrop,
   multiply,
   nextBoundary,
   pointInRect,
   previousBoundary,
   resizeBounds,
+  resizeCrop,
   resizeTransform,
+  slideTransitionFrame,
+  snapRotation,
   transformedAabb,
   wordRangeAt,
+  type CropRect,
   type Matrix2D,
   type ResizeHandle as Handle,
   type ResizeOptions,
@@ -101,6 +110,10 @@ export interface PresentationUiState {
   selectedStrokeWidth: number;
   selectedShapeKind: string | null;
   selectedImageFit: "contain" | "cover" | null;
+  selectedTextOverflow: boolean;
+  selectedImageCrop: CropRect | null;
+  imageCropping: boolean;
+  imageCropAvailable: boolean;
   selectedTransform: Transform | null;
   selectedOpacity: number;
   selectedTopLevel: boolean;
@@ -228,6 +241,18 @@ export class PresentationEditor implements TextInputHost {
   private slideContainer: Container | null = null;
   private slideBackground: Graphics | null = null;
   private slideEmptyHint: Container | null = null;
+  private slideTransitionMask: Graphics | null = null;
+  private croppingImage = false;
+  private cropBlockId: string | null = null;
+  private cropDraft: CropRect | null = null;
+  private cropOriginal: CropRect | null = null;
+  private cropDirty = false;
+  private cropGesture: {
+    kind: "move" | "resize";
+    corner: "nw" | "ne" | "se" | "sw" | null;
+    startCrop: CropRect;
+    startPoint: Point;
+  } | null = null;
   // Block containers are keyed by block id and kept across frames; each entry
   // records the content signature it was last drawn with so an unchanged block
   // only needs its transform updated.
@@ -273,6 +298,7 @@ export class PresentationEditor implements TextInputHost {
   private caretVisible = true;
   private presenting = false;
   private pendingSlideTransition = false;
+  private pendingTransition: SlideTransition | null = null;
   private slideDirection: -1 | 0 | 1 = 0;
   private slideAnimationFrame: number | null = null;
   private entranceFrame: number | null = null;
@@ -384,7 +410,7 @@ export class PresentationEditor implements TextInputHost {
     this.clearLongPress();
     this.touchPoints.clear();
     this.pinch = null;
-    if (this.slideAnimationFrame !== null) cancelAnimationFrame(this.slideAnimationFrame);
+    this.stopSlideTransition();
     if (this.railFrame !== null) cancelAnimationFrame(this.railFrame);
     this.stopEntrance();
     this.pauseAllMedia();
@@ -414,8 +440,10 @@ export class PresentationEditor implements TextInputHost {
 
   setActiveSlide(id: string): void {
     if (!this.slides.some((slide) => slide.id === id)) return;
+    if (this.croppingImage) this.commitImageCrop();
     this.railDirty = true;
     this.pauseAllMedia();
+    this.pendingTransition = this.activeSlide()?.props.transition ?? "fade";
     this.activeSlideId = id;
     const slideIndex = this.slides.findIndex((slide) => slide.id === id);
     if (slideIndex >= 0) this.ensureRailVisible(slideIndex);
@@ -434,6 +462,7 @@ export class PresentationEditor implements TextInputHost {
 
   setTool(tool: PresentationTool): void {
     if (this.presenting) return;
+    if (this.croppingImage) this.commitImageCrop();
     if (this.activeText) this.blurText();
     this.pendingInsert = null;
     this.gesture = null;
@@ -951,6 +980,81 @@ export class PresentationEditor implements TextInputHost {
     this.refresh();
   }
 
+  startImageCrop(): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "image") return;
+    const texture = this.textures.get(block.props.src);
+    if (!texture) return;
+    this.croppingImage = true;
+    this.cropBlockId = block.id;
+    this.cropOriginal = block.props.crop ? { ...block.props.crop } : null;
+    this.cropDraft = block.props.crop
+      ? { ...block.props.crop }
+      : coverCrop(texture.width, texture.height, block.transform.width, block.transform.height);
+    this.cropDirty = false;
+    this.cropGesture = null;
+    this.gesture = null;
+    this.previews.clear();
+    this.refresh();
+  }
+
+  commitImageCrop(): void {
+    if (!this.croppingImage) return;
+    if (this.cropBlockId && this.cropDraft) {
+      this.writeCrop(this.cropBlockId, this.cropDraft);
+    }
+    this.croppingImage = false;
+    this.cropBlockId = null;
+    this.cropDraft = null;
+    this.cropOriginal = null;
+    this.cropDirty = false;
+    this.cropGesture = null;
+    this.updateCursor();
+    this.refresh();
+  }
+
+  cancelImageCrop(): void {
+    if (!this.croppingImage) return;
+    const blockId = this.cropBlockId;
+    const original = this.cropOriginal;
+    this.croppingImage = false;
+    this.cropBlockId = null;
+    this.cropDraft = null;
+    this.cropOriginal = null;
+    this.cropGesture = null;
+    if (blockId && this.cropDirty) this.writeCrop(blockId, original);
+    this.cropDirty = false;
+    this.updateCursor();
+    this.refresh();
+  }
+
+  resetImageCrop(): void {
+    const block = this.selectedBlock();
+    if (!block || block.type !== "image" || !block.props.crop) return;
+    this.writeCrop(block.id, null);
+    this.refresh();
+  }
+
+  private writeCrop(blockId: string, crop: CropRect | null): void {
+    const full =
+      crop !== null &&
+      crop.x <= 1e-6 &&
+      crop.y <= 1e-6 &&
+      crop.width >= 1 - 1e-6 &&
+      crop.height >= 1 - 1e-6;
+    executeCommand(this.doc, {
+      kind: "updateCanvasBlock",
+      slideId: this.requireSlideId(),
+      blockId,
+      patch: { props: { crop: crop && !full ? crop : undefined } },
+    });
+  }
+
+  private cropTarget(): CanvasImageBlock | null {
+    const block = this.cropBlockId ? this.flatById.get(this.cropBlockId)?.block : null;
+    return block?.type === "image" ? block : null;
+  }
+
   alignSelected(edge: "left" | "center" | "right" | "top" | "middle" | "bottom"): void {
     const entries = this.selectedEntries();
     if (entries.length === 0) return;
@@ -1164,6 +1268,7 @@ export class PresentationEditor implements TextInputHost {
     const index = this.slides.findIndex((slide) => slide.id === this.activeSlideId);
     const next = this.slides[Math.min(this.slides.length - 1, index + 1)];
     if (next) {
+      this.pendingTransition = this.activeSlide()?.props.transition ?? "fade";
       this.activeSlideId = next.id;
       this.slideDirection = 1;
       this.pendingSlideTransition = true;
@@ -1177,6 +1282,7 @@ export class PresentationEditor implements TextInputHost {
     const index = this.slides.findIndex((slide) => slide.id === this.activeSlideId);
     const previous = this.slides[Math.max(0, index - 1)];
     if (previous) {
+      this.pendingTransition = this.activeSlide()?.props.transition ?? "fade";
       this.activeSlideId = previous.id;
       this.slideDirection = -1;
       this.pendingSlideTransition = true;
@@ -1191,6 +1297,7 @@ export class PresentationEditor implements TextInputHost {
     if (!slide || slide.id === this.activeSlideId) return;
     this.slideDirection = index > this.slides.findIndex((item) => item.id === this.activeSlideId) ? 1 : -1;
     this.pendingSlideTransition = true;
+    this.pendingTransition = this.activeSlide()?.props.transition ?? "fade";
     this.activeSlideId = slide.id;
     this.refresh();
   }
@@ -1740,6 +1847,16 @@ export class PresentationEditor implements TextInputHost {
     if (this.selectedIds.length > 0) {
       this.selectedIds = this.selectedIds.filter((id) => this.flatBlockExistsBeforeRender(id));
     }
+    if (
+      this.croppingImage &&
+      (!this.cropBlockId || !this.findBlockBeforeRender(this.cropBlockId))
+    ) {
+      this.croppingImage = false;
+      this.cropBlockId = null;
+      this.cropDraft = null;
+      this.cropOriginal = null;
+      this.cropGesture = null;
+    }
     if (this.contextMenu?.kind === "object" && this.selectedIds.length === 0) {
       this.contextMenu = null;
     }
@@ -1749,44 +1866,94 @@ export class PresentationEditor implements TextInputHost {
     if (this.editing) this.focusTextInput();
   }
 
+  private stopSlideTransition(): void {
+    if (this.slideAnimationFrame !== null) {
+      cancelAnimationFrame(this.slideAnimationFrame);
+      this.slideAnimationFrame = null;
+    }
+    if (this.slideTransitionMask) {
+      if (this.slideContainer) this.slideContainer.mask = null;
+      this.slideTransitionMask.destroy();
+      this.slideTransitionMask = null;
+    }
+    const container = this.slideContainer;
+    if (container) {
+      container.x = this.originX;
+      container.y = this.originY;
+      container.scale.set(this.scale);
+      container.alpha = 1;
+    }
+  }
+
   private playSlideTransition(): void {
     if (!this.pendingSlideTransition) return;
     this.pendingSlideTransition = false;
     this.stopEntrance();
     const container = this.slideContainer;
     if (!container || typeof window === "undefined") return;
-    const transition = this.activeSlide()?.props.transition ?? "fade";
+    const transition = this.pendingTransition ?? this.activeSlide()?.props.transition ?? "fade";
+    this.pendingTransition = null;
     if (transition === "none" || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      container.alpha = 1;
+      this.stopSlideTransition();
       this.slideDirection = 0;
       return;
     }
-    if (this.slideAnimationFrame !== null) cancelAnimationFrame(this.slideAnimationFrame);
+    this.stopSlideTransition();
     const direction = this.slideDirection;
     this.slideDirection = 0;
     const targetX = this.originX;
     const targetY = this.originY;
-    const startX = transition === "slide" ? targetX + direction * 84 : targetX;
-    const startAlpha = transition === "fade" ? 0 : 0.2;
+    const targetScale = this.scale;
+    const isWipe = transition === "wipe";
+    const base = { x: targetX, y: targetY, scale: targetScale };
+    if (isWipe) {
+      const mask = new Graphics();
+      this.slideLayer.addChild(mask);
+      this.slideTransitionMask = mask;
+      container.mask = mask;
+      mask
+        .rect(
+          direction < 0 ? targetX + SLIDE_WIDTH * targetScale : targetX,
+          targetY,
+          0,
+          SLIDE_HEIGHT * targetScale,
+        )
+        .fill({ color: 0xffffff });
+    } else {
+      const first = slideTransitionFrame(transition, direction, 0, base);
+      container.x = first.x;
+      container.y = first.y;
+      container.scale.set(first.scale);
+      container.alpha = first.alpha;
+    }
+    const duration = transition === "wipe" ? 260 : transition === "zoom" ? 240 : 210;
     const started = performance.now();
-    const duration = transition === "fade" ? 200 : 210;
-    container.x = startX;
-    container.y = targetY;
-    container.alpha = startAlpha;
     const step = (now: number) => {
       if (this.destroyed) return;
       const progress = Math.min(1, (now - started) / duration);
-      const eased = 1 - (1 - progress) ** 3;
-      container.x = startX + (targetX - startX) * eased;
-      container.alpha = startAlpha + (1 - startAlpha) * eased;
+      const frame = slideTransitionFrame(transition, direction, progress, base);
+      if (isWipe) {
+        if (this.slideTransitionMask) {
+          const fullWidth = SLIDE_WIDTH * targetScale;
+          const width = fullWidth * frame.wipe;
+          const x = direction < 0 ? targetX + fullWidth - width : targetX;
+          this.slideTransitionMask
+            .clear()
+            .rect(x, targetY, width, SLIDE_HEIGHT * targetScale)
+            .fill({ color: 0xffffff });
+        }
+      } else {
+        container.x = frame.x;
+        container.y = frame.y;
+        container.scale.set(frame.scale);
+        container.alpha = frame.alpha;
+      }
       this.stage.render();
       if (progress < 1) {
         this.slideAnimationFrame = requestAnimationFrame(step);
       } else {
         this.slideAnimationFrame = null;
-        container.x = targetX;
-        container.y = targetY;
-        container.alpha = 1;
+        this.stopSlideTransition();
         this.stage.render();
         if (this.presenting) this.playEntrance();
       }
@@ -1894,16 +2061,8 @@ export class PresentationEditor implements TextInputHost {
     this.scale = effective.scale;
     this.originX = effective.x;
     this.originY = effective.y;
-    if (this.slideAnimationFrame !== null) {
-      cancelAnimationFrame(this.slideAnimationFrame);
-      this.slideAnimationFrame = null;
-    }
     this.stopEntrance();
-    if (this.slideContainer) {
-      this.slideContainer.x = this.originX;
-      this.slideContainer.y = this.originY;
-      this.slideContainer.alpha = 1;
-    }
+    this.stopSlideTransition();
   }
 
   private applyView(view: ViewportRect): void {
@@ -1954,7 +2113,7 @@ export class PresentationEditor implements TextInputHost {
     // handful of containers instead of destroying and rebuilding the slide.
     for (let index = this.slideLayer.children.length - 1; index >= 0; index -= 1) {
       const child = this.slideLayer.children[index];
-      if (child === this.slideContainer) continue;
+      if (child === this.slideContainer || child === this.slideTransitionMask) continue;
       this.slideLayer.removeChild(child);
       child.destroy({ children: true });
     }
@@ -1965,9 +2124,12 @@ export class PresentationEditor implements TextInputHost {
     }
     const slideContainer = this.slideContainer;
     if (slideContainer.parent !== this.slideLayer) this.slideLayer.addChild(slideContainer);
-    slideContainer.x = this.originX;
-    slideContainer.y = this.originY;
-    slideContainer.scale.set(this.scale);
+    if (this.slideAnimationFrame === null && !this.slideTransitionMask) {
+      slideContainer.x = this.originX;
+      slideContainer.y = this.originY;
+      slideContainer.scale.set(this.scale);
+      slideContainer.alpha = 1;
+    }
     slideContainer.visible = true;
     this.overlay.clear();
     // flat/flatById/sceneIndex are a derived geometry index. Rebuilding them
@@ -2070,8 +2232,13 @@ export class PresentationEditor implements TextInputHost {
         return `text\u0000${block.props.variant}\u0000${block.props.fontSize}\u0000${block.props.fontFamily}\u0000${block.props.horizontalAlign}\u0000${block.props.verticalAlign}\u0000${block.props.bulletLevel}\u0000${block.style.fill ?? ""}\u0000${geometry}\u0000${textDeltaKey(block.text)}`;
       case "shape":
         return `shape\u0000${block.props.shapeKind}\u0000${block.style.fill ?? ""}\u0000${block.style.stroke ?? ""}\u0000${block.style.strokeWidth ?? 0}\u0000${block.style.opacity}\u0000${geometry}`;
-      case "image":
-        return `image\u0000${block.props.src}\u0000${block.props.fit}\u0000${this.textures.has(block.props.src) ? 1 : 0}\u0000${geometry}`;
+      case "image": {
+        const crop = block.props.crop
+          ? `${block.props.crop.x}\u0000${block.props.crop.y}\u0000${block.props.crop.width}\u0000${block.props.crop.height}`
+          : "";
+        const cropEditing = this.croppingImage && block.id === this.cropBlockId ? 1 : 0;
+        return `image\u0000${block.props.src}\u0000${block.props.fit}\u0000${crop}\u0000${cropEditing}\u0000${this.textures.has(block.props.src) ? 1 : 0}\u0000${geometry}`;
+      }
       case "media": {
         const poster = block.props.poster ?? "";
         const posterReady = poster ? (this.textures.has(poster) ? 1 : 0) : "";
@@ -2240,8 +2407,11 @@ export class PresentationEditor implements TextInputHost {
   private createTextView(container: Container, block: CanvasTextBlock): TextViewMeta {
     const layout = this.layoutForTextBlock(block);
     const offsetY = this.textOffsetY(block, layout.height);
+    const window = this.textLineWindow(block, layout, offsetY);
     const display = createRichTextDisplay(layout, {
       resolution: this.stage.app.renderer.resolution,
+      firstLine: window.first,
+      lastLine: window.last,
     });
     display.x = TEXT_PADDING_X;
     display.y = TEXT_PADDING_Y + offsetY;
@@ -2261,8 +2431,11 @@ export class PresentationEditor implements TextInputHost {
   private updateTextView(container: Container, block: CanvasTextBlock, meta: TextViewMeta): void {
     const layout = this.layoutForTextBlock(block);
     const offsetY = this.textOffsetY(block, layout.height);
+    const window = this.textLineWindow(block, layout, offsetY);
     updateRichTextDisplay(meta.display, layout, {
       resolution: this.stage.app.renderer.resolution,
+      firstLine: window.first,
+      lastLine: window.last,
     });
     meta.display.x = TEXT_PADDING_X;
     meta.display.y = TEXT_PADDING_Y + offsetY;
@@ -2278,6 +2451,38 @@ export class PresentationEditor implements TextInputHost {
     } else if (meta.placeholder) {
       meta.placeholder.visible = false;
     }
+  }
+
+  private textOverflows(block: CanvasTextBlock, layout: RichTextLayout): boolean {
+    return layout.height + TEXT_PADDING_Y * 2 > block.transform.height + 0.5;
+  }
+
+  private textLineWindow(
+    block: CanvasTextBlock,
+    layout: RichTextLayout,
+    offsetY: number,
+  ): { first: number; last: number } {
+    // While editing, keep the full text visible so the caret and IME preview
+    // never disappear behind the frame. On blur the overflow is clipped and
+    // the inspector flags it.
+    if (this.activeText?.blockId === block.id) {
+      return { first: 0, last: layout.lines.length - 1 };
+    }
+    const top = -offsetY;
+    const bottom = block.transform.height - TEXT_PADDING_Y - offsetY;
+    let first = 0;
+    while (first < layout.lines.length) {
+      const line = layout.lines[first];
+      if (!line || line.y >= top - 0.5) break;
+      first += 1;
+    }
+    let last = layout.lines.length - 1;
+    while (last >= first) {
+      const line = layout.lines[last];
+      if (!line || line.y + line.height <= bottom + 0.5) break;
+      last -= 1;
+    }
+    return { first, last };
   }
 
   private buildBlockContent(container: Container, block: CanvasBlock): void {
@@ -2303,6 +2508,19 @@ export class PresentationEditor implements TextInputHost {
         shape.poly([width / 2, 0, width, height, 0, height]);
       } else if (block.props.shapeKind === "line" || block.props.shapeKind === "arrow") {
         shape.moveTo(0, height / 2).lineTo(width, height / 2);
+        if (block.props.shapeKind === "arrow") {
+          const head = Math.max(8, Math.min(22, height * 0.6, width * 0.25));
+          shape
+            .poly([
+              width,
+              height / 2,
+              width - head,
+              height / 2 - head * 0.55,
+              width - head,
+              height / 2 + head * 0.55,
+            ])
+            .fill({ color: stroke, alpha: block.style.opacity });
+        }
       } else {
         shape.rect(0, 0, width, height);
       }
@@ -2314,17 +2532,41 @@ export class PresentationEditor implements TextInputHost {
     } else if (block.type === "image") {
       const texture = this.textures.get(block.props.src);
       if (texture) {
-        const sprite = new Sprite(texture);
         const width = block.transform.width;
         const height = block.transform.height;
-        const scale = block.props.fit === "cover"
-          ? Math.max(width / texture.width, height / texture.height)
-          : Math.min(width / texture.width, height / texture.height);
-        sprite.width = texture.width * scale;
-        sprite.height = texture.height * scale;
-        sprite.x = (width - sprite.width) / 2;
-        sprite.y = (height - sprite.height) / 2;
-        container.addChild(sprite);
+        const editingCrop = this.croppingImage && block.id === this.cropBlockId;
+        if (editingCrop) {
+          const content = containRect(texture.width, texture.height, width, height);
+          const sprite = new Sprite(texture);
+          sprite.width = content.width;
+          sprite.height = content.height;
+          sprite.x = content.x;
+          sprite.y = content.y;
+          container.addChild(sprite);
+        } else if (block.props.crop) {
+          const crop = block.props.crop;
+          const base = texture.frame;
+          const frame = new Rectangle(
+            base.x + crop.x * base.width,
+            base.y + crop.y * base.height,
+            Math.max(1, crop.width * base.width),
+            Math.max(1, crop.height * base.height),
+          );
+          const sprite = new Sprite(new Texture({ source: texture.source, frame }));
+          sprite.width = width;
+          sprite.height = height;
+          container.addChild(sprite);
+        } else {
+          const sprite = new Sprite(texture);
+          const scale = block.props.fit === "cover"
+            ? Math.max(width / texture.width, height / texture.height)
+            : Math.min(width / texture.width, height / texture.height);
+          sprite.width = texture.width * scale;
+          sprite.height = texture.height * scale;
+          sprite.x = (width - sprite.width) / 2;
+          sprite.y = (height - sprite.height) / 2;
+          container.addChild(sprite);
+        }
       } else {
         container.addChild(
           new Graphics()
@@ -2809,6 +3051,11 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private renderSelection(): void {
+    if (this.croppingImage) {
+      this.renderCropOverlay();
+      this.renderPeerOverlay();
+      return;
+    }
     if (this.hoveredId && !this.selectedIds.includes(this.hoveredId)) {
       const hovered = this.flatById.get(this.hoveredId);
       if (hovered) {
@@ -2830,6 +3077,7 @@ export class PresentationEditor implements TextInputHost {
       }
       this.drawSelectionBox(selected);
       this.drawHandles(selected);
+      this.drawTextOverflowBadge(selected);
     } else {
       for (const id of this.selectedIds) {
         const entry = this.flatById.get(id);
@@ -2846,11 +3094,105 @@ export class PresentationEditor implements TextInputHost {
     this.renderPeerOverlay();
   }
 
+  private drawTextOverflowBadge(entry: FlatCanvas): void {
+    if (entry.block.type !== "text") return;
+    const layout = this.blockLayouts.get(entry.block.id);
+    if (!layout || !this.textOverflows(entry.block, layout)) return;
+    const point = this.screenPoint(entry, entry.width - 18, entry.height - 2);
+    this.overlay
+      .poly([point.x - 11, point.y, point.x, point.y, point.x, point.y - 11])
+      .fill({ color: 0xb23b2e })
+      .stroke({ color: 0xfdfefb, width: 1 });
+  }
+
   private drawSelectionBox(entry: FlatCanvas): void {
     const corners = this.screenCorners(entry);
     this.overlay
       .poly(corners.flatMap((point) => [point.x, point.y]))
       .stroke({ color: 0x2b6b5e, width: 1.5 });
+  }
+
+  private renderCropOverlay(): void {
+    const block = this.cropTarget();
+    if (!block || !this.cropDraft) return;
+    const entry = this.flatById.get(block.id);
+    const texture = this.textures.get(block.props.src);
+    if (!entry || !texture) return;
+    const width = block.transform.width;
+    const height = block.transform.height;
+    const content = containRect(texture.width, texture.height, width, height);
+    const crop = this.cropDraft;
+    const left = content.x + crop.x * content.width;
+    const top = content.y + crop.y * content.height;
+    const right = left + crop.width * content.width;
+    const bottom = top + crop.height * content.height;
+    const quad = (x1: number, y1: number, x2: number, y2: number) => {
+      const points = [
+        this.screenPoint(entry, x1, y1),
+        this.screenPoint(entry, x2, y1),
+        this.screenPoint(entry, x2, y2),
+        this.screenPoint(entry, x1, y2),
+      ];
+      this.overlay.poly(points.flatMap((point) => [point.x, point.y])).fill({ color: 0x0a1d08, alpha: 0.42 });
+    };
+    quad(0, 0, width, top);
+    quad(0, bottom, width, height);
+    quad(0, top, left, bottom);
+    quad(right, top, width, bottom);
+
+    const corners = [
+      this.screenPoint(entry, left, top),
+      this.screenPoint(entry, right, top),
+      this.screenPoint(entry, right, bottom),
+      this.screenPoint(entry, left, bottom),
+    ];
+    this.overlay
+      .poly(corners.flatMap((point) => [point.x, point.y]))
+      .stroke({ color: 0xfdfefb, width: 3 })
+      .poly(corners.flatMap((point) => [point.x, point.y]))
+      .stroke({ color: 0x2b6b5e, width: 1.5 });
+    for (let index = 1; index <= 2; index += 1) {
+      const x = left + (crop.width * content.width * index) / 3;
+      const y = top + (crop.height * content.height * index) / 3;
+      const verticalStart = this.screenPoint(entry, x, top);
+      const verticalEnd = this.screenPoint(entry, x, bottom);
+      const horizontalStart = this.screenPoint(entry, left, y);
+      const horizontalEnd = this.screenPoint(entry, right, y);
+      this.overlay
+        .moveTo(verticalStart.x, verticalStart.y)
+        .lineTo(verticalEnd.x, verticalEnd.y)
+        .moveTo(horizontalStart.x, horizontalStart.y)
+        .lineTo(horizontalEnd.x, horizontalEnd.y)
+        .stroke({ color: 0xfdfefb, width: 1, alpha: 0.55 });
+    }
+    const size = this.compact ? 7 : 5;
+    for (const point of corners) {
+      this.overlay
+        .rect(point.x - size, point.y - size, size * 2, size * 2)
+        .fill({ color: 0xfdfefb })
+        .stroke({ color: 0x2b6b5e, width: 1.5 });
+    }
+  }
+
+  private cropScreenPoints(block: CanvasImageBlock, texture: Texture, crop: CropRect): {
+    nw: Point;
+    ne: Point;
+    se: Point;
+    sw: Point;
+  } | null {
+    const entry = this.flatById.get(block.id);
+    if (!entry) return null;
+    const content = containRect(texture.width, texture.height, block.transform.width, block.transform.height);
+    const left = content.x + crop.x * content.width;
+    const top = content.y + crop.y * content.height;
+    const right = left + crop.width * content.width;
+    const bottom = top + crop.height * content.height;
+    return {
+      nw: this.screenPoint(entry, left, top),
+      ne: this.screenPoint(entry, right, top),
+      se: this.screenPoint(entry, right, bottom),
+      sw: this.screenPoint(entry, left, bottom),
+    };
   }
 
   private drawHandles(entry: FlatCanvas): void {
@@ -2916,7 +3258,10 @@ export class PresentationEditor implements TextInputHost {
     return this.slideToScreen(applyMatrix(entry.world, { x, y }));
   }
 
-  /** Rotate grip sits 24 screen pixels outside the object's local top edge. */
+  /**
+   * Rotate grip sits outside the object's local top edge, above the floating
+   * selection toolbar (bar height 40 + 10 gap) so the toolbar never swallows it.
+   */
   private screenRotatePoint(entry: FlatCanvas): { x: number; y: number } {
     const topLeft = this.screenPoint(entry, 0, 0);
     const topRight = this.screenPoint(entry, entry.width, 0);
@@ -2933,8 +3278,8 @@ export class PresentationEditor implements TextInputHost {
     const dx = topMid.x - center.x;
     const dy = topMid.y - center.y;
     const length = Math.hypot(dx, dy);
-    if (length < 0.001) return { x: topMid.x, y: topMid.y - 24 };
-    return { x: topMid.x + (dx / length) * 24, y: topMid.y + (dy / length) * 24 };
+    if (length < 0.001) return { x: topMid.x, y: topMid.y - 62 };
+    return { x: topMid.x + (dx / length) * 62, y: topMid.y + (dy / length) * 62 };
   }
 
   private multiScreenBounds(entries: FlatCanvas[]): { minX: number; minY: number; maxX: number; maxY: number } | null {
@@ -3084,6 +3429,14 @@ export class PresentationEditor implements TextInputHost {
       selectedStrokeWidth: selected?.style.strokeWidth ?? 2,
       selectedShapeKind: selected?.type === "shape" ? selected.props.shapeKind : null,
       selectedImageFit: selected?.type === "image" ? selected.props.fit : null,
+      selectedTextOverflow:
+        selected?.type === "text"
+          ? this.textOverflows(selected, this.blockLayouts.get(selected.id) ?? this.layoutForTextBlock(selected))
+          : false,
+      selectedImageCrop: selected?.type === "image" ? (selected.props.crop ?? null) : null,
+      imageCropping: this.croppingImage,
+      imageCropAvailable:
+        selected?.type === "image" ? this.textures.has(selected.props.src) : false,
       selectedTransform: selected ? this.inspectorTransform(this.transformOf(selected)) : null,
       selectedOpacity: selected?.style.opacity ?? 1,
       selectedTopLevel: selected ? slide?.children.some((child) => child.id === selected.id) ?? false : false,
@@ -3129,7 +3482,7 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private computeSelectionBar(): PresentationSelectionBar | null {
-    if (this.presenting || this.selectedIds.length === 0) return null;
+    if (this.presenting || this.croppingImage || this.selectedIds.length === 0) return null;
     const entries = this.selectedEntries();
     if (entries.length === 0) return null;
     let minX = Number.POSITIVE_INFINITY;
@@ -3246,6 +3599,16 @@ export class PresentationEditor implements TextInputHost {
         return;
       }
       if (editableTarget) return;
+      if (this.croppingImage) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          this.cancelImageCrop();
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          this.commitImageCrop();
+        }
+        return;
+      }
       if (isMod && event.key.toLowerCase() === "z" && !this.editing) {
         event.preventDefault();
         if (event.shiftKey) this.redo();
@@ -3482,6 +3845,16 @@ export class PresentationEditor implements TextInputHost {
       return;
     }
     event.preventDefault();
+    if (this.croppingImage) {
+      const cropHit = this.hitCrop(screen);
+      if (cropHit) {
+        this.clearLongPress();
+        this.stage.app.canvas.focus({ preventScroll: true });
+        this.startCropGesture(cropHit, screen);
+        return;
+      }
+      this.commitImageCrop();
+    }
     if (this.activeTool.kind === "text" || this.activeTool.kind === "shape") {
       if (this.activeText) this.blurText();
       this.stage.app.canvas.focus({ preventScroll: true });
@@ -3613,6 +3986,22 @@ export class PresentationEditor implements TextInputHost {
       SLIDE_WIDTH,
       SLIDE_HEIGHT,
     );
+    if (
+      block.type === "shape" &&
+      (block.props.shapeKind === "line" || block.props.shapeKind === "arrow")
+    ) {
+      const minimumHitSize = 24;
+      if (block.transform.height < minimumHitSize) {
+        const delta = (minimumHitSize - block.transform.height) / 2;
+        block.transform.y -= delta;
+        block.transform.height = minimumHitSize;
+      }
+      if (block.transform.width < minimumHitSize) {
+        const delta = (minimumHitSize - block.transform.width) / 2;
+        block.transform.x -= delta;
+        block.transform.width = minimumHitSize;
+      }
+    }
     executeCommand(this.doc, {
       kind: "insertCanvasBlock",
       slideId: this.requireSlideId(),
@@ -3651,6 +4040,19 @@ export class PresentationEditor implements TextInputHost {
     }
     if (this.pinch) {
       this.updatePinch();
+      return;
+    }
+    if (this.cropGesture) {
+      this.updateCropGesture(screen);
+      return;
+    }
+    if (this.croppingImage) {
+      const cropHit = this.hitCrop(screen);
+      this.stage.app.canvas.style.cursor = cropHit
+        ? cropHit.kind === "move"
+          ? "move"
+          : this.handleCursor(cropHit.corner)
+        : "default";
       return;
     }
     if (
@@ -3810,9 +4212,10 @@ export class PresentationEditor implements TextInputHost {
       const angle = (Math.atan2(point.y - this.gesture.centerY, point.x - this.gesture.centerX) * 180) / Math.PI;
       const selected = this.gesture.startTransforms.get(this.selectedIds[0]);
       if (selected) {
+        const rotation = ((selected.rotation + angle - this.gesture.startAngle) % 360 + 360) % 360;
         this.previews.set(this.selectedIds[0], {
           ...selected,
-          rotation: ((selected.rotation + angle - this.gesture.startAngle) % 360 + 360) % 360,
+          rotation: snapRotation(rotation, 15, 4, event.shiftKey),
         });
       }
     }
@@ -3822,11 +4225,19 @@ export class PresentationEditor implements TextInputHost {
   private pointerCancel(): void {
     this.touchPoints.clear();
     this.pinch = null;
+    this.cropGesture = null;
     this.clearLongPress();
     this.cancelInteraction();
   }
 
   private pointerUp(event?: PointerEvent): void {
+    if (this.cropGesture) {
+      this.cropGesture = null;
+      if (this.cropBlockId && this.cropDraft) this.writeCrop(this.cropBlockId, this.cropDraft);
+      this.updateCursor();
+      this.refresh();
+      return;
+    }
     if (event?.pointerType === "touch") {
       this.touchPoints.delete(event.pointerId);
       this.clearLongPress();
@@ -4014,7 +4425,12 @@ export class PresentationEditor implements TextInputHost {
     const previous = this.cursor;
     let next = "default";
     if (this.presenting) next = "default";
-    else if (this.gesture?.kind === "resize" || this.gesture?.kind === "rotate") {
+    else if (this.cropGesture) {
+      next =
+        this.cropGesture.kind === "move"
+          ? "move"
+          : this.handleCursor(this.cropGesture.corner);
+    } else if (this.gesture?.kind === "resize" || this.gesture?.kind === "rotate") {
       next = this.handleCursor(this.gesture.handle);
     } else if (this.gesture?.kind === "pan") next = "grabbing";
     else if (this.spaceDown || this.activeTool.kind === "hand") next = "grab";
@@ -4141,6 +4557,94 @@ export class PresentationEditor implements TextInputHost {
       width,
       height,
     };
+  }
+
+  private hitCrop(
+    screen: Point,
+  ): { kind: "move" } | { kind: "resize"; corner: "nw" | "ne" | "se" | "sw" } | null {
+    if (!this.croppingImage || !this.cropDraft) return null;
+    const block = this.cropTarget();
+    if (!block) return null;
+    const texture = this.textures.get(block.props.src);
+    if (!texture) return null;
+    const points = this.cropScreenPoints(block, texture, this.cropDraft);
+    if (!points) return null;
+    const radius = this.compact ? 12 : 9;
+    for (const corner of ["nw", "ne", "se", "sw"] as const) {
+      const point = points[corner];
+      if (Math.hypot(screen.x - point.x, screen.y - point.y) <= radius) {
+        return { kind: "resize", corner };
+      }
+    }
+    const entry = this.flatById.get(block.id);
+    if (!entry) return null;
+    const local = localPoint(entry.world, this.screenToSlide(screen));
+    const content = containRect(texture.width, texture.height, block.transform.width, block.transform.height);
+    const left = content.x + this.cropDraft.x * content.width;
+    const top = content.y + this.cropDraft.y * content.height;
+    const right = left + this.cropDraft.width * content.width;
+    const bottom = top + this.cropDraft.height * content.height;
+    if (local.x >= left && local.x <= right && local.y >= top && local.y <= bottom) {
+      return { kind: "move" };
+    }
+    return null;
+  }
+
+  private startCropGesture(
+    hit: { kind: "move" } | { kind: "resize"; corner: "nw" | "ne" | "se" | "sw" },
+    screen: Point,
+  ): void {
+    const block = this.cropTarget();
+    if (!block || !this.cropDraft) return;
+    const texture = this.textures.get(block.props.src);
+    const entry = this.flatById.get(block.id);
+    if (!texture || !entry) return;
+    const local = localPoint(entry.world, this.screenToSlide(screen));
+    const content = containRect(texture.width, texture.height, block.transform.width, block.transform.height);
+    this.cropGesture = {
+      ...hit,
+      corner: hit.kind === "resize" ? hit.corner : null,
+      startCrop: { ...this.cropDraft },
+      startPoint: {
+        x: (local.x - content.x) / Math.max(1, content.width),
+        y: (local.y - content.y) / Math.max(1, content.height),
+      },
+    };
+    this.hoverHandle = null;
+    this.updateCursor();
+  }
+
+  private updateCropGesture(screen: Point): void {
+    const gesture = this.cropGesture;
+    if (!gesture) return;
+    const block = this.cropTarget();
+    if (!block) return;
+    const texture = this.textures.get(block.props.src);
+    const entry = this.flatById.get(block.id);
+    if (!texture || !entry) return;
+    const local = localPoint(entry.world, this.screenToSlide(screen));
+    const content = containRect(texture.width, texture.height, block.transform.width, block.transform.height);
+    const point = {
+      x: Math.min(1, Math.max(0, (local.x - content.x) / Math.max(1, content.width))),
+      y: Math.min(1, Math.max(0, (local.y - content.y) / Math.max(1, content.height))),
+    };
+    this.cropDirty = true;
+    this.cropDraft =
+      gesture.kind === "move"
+        ? moveCrop(
+            gesture.startCrop,
+            point.x - gesture.startPoint.x,
+            point.y - gesture.startPoint.y,
+          )
+        : resizeCrop(
+            gesture.startCrop,
+            gesture.corner ?? "se",
+            point,
+            block.transform.width / Math.max(1, block.transform.height),
+          );
+    this.overlay.clear();
+    this.renderSelection();
+    this.stage.render();
   }
 
   private hitHandle(screen: { x: number; y: number }, radius = 7): Handle | null {
@@ -4343,7 +4847,10 @@ export class PresentationEditor implements TextInputHost {
     try {
       const texture = await Assets.load<Texture>(url);
       this.textures.set(url, texture);
-      if (!this.destroyed) this.render();
+      if (!this.destroyed) {
+        this.render();
+        this.emitState();
+      }
     } catch {
       // Keep the placeholder for failed/CORS-blocked images.
     } finally {
