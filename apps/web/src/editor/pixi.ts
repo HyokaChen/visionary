@@ -56,6 +56,9 @@ export async function createPixiStage(host: HTMLElement): Promise<PixiStage> {
   app.canvas.style.width = "100%";
   app.canvas.style.height = "100%";
   app.canvas.style.touchAction = "none";
+  app.canvas.style.userSelect = "none";
+  app.canvas.style.setProperty("-webkit-user-select", "none");
+  app.canvas.style.setProperty("-webkit-touch-callout", "none");
   // All editor hit testing is done in local canvas coordinates through DOM
   // pointer events, so Pixi's federated event system does not need to walk
   // the scene graph on every pointer move.

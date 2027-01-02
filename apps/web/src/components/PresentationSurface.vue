@@ -173,7 +173,7 @@ const contextMenuStyle = computed(() => {
   const menu = state.contextMenu;
   if (!menu) return {};
   const width = 216;
-  const height = menu.kind === "object" ? 330 : 130;
+  const height = menu.kind === "object" ? 530 : 130;
   const maxWidth = surface.value?.clientWidth ?? window.innerWidth;
   const maxHeight = surface.value?.clientHeight ?? window.innerHeight;
   return {
@@ -469,6 +469,14 @@ function runContextAction(action: string): void {
   else if (action === "delete") editor?.deleteSelected();
   else if (action === "group") editor?.groupSelected();
   else if (action === "ungroup") editor?.ungroupSelected();
+  else if (action === "align-left") editor?.alignSelected("left");
+  else if (action === "align-center") editor?.alignSelected("center");
+  else if (action === "align-right") editor?.alignSelected("right");
+  else if (action === "align-top") editor?.alignSelected("top");
+  else if (action === "align-middle") editor?.alignSelected("middle");
+  else if (action === "align-bottom") editor?.alignSelected("bottom");
+  else if (action === "distribute-horizontal") editor?.distributeSelected("horizontal");
+  else if (action === "distribute-vertical") editor?.distributeSelected("vertical");
   else if (action === "front") editor?.arrangeSelection("front");
   else if (action === "back") editor?.arrangeSelection("back");
   else if (action === "forward") editor?.arrangeSelection("forward");
@@ -1651,6 +1659,38 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
           <kbd>⇧⌘G</kbd>
         </button>
         <hr />
+        <p class="menu-caption">
+          {{ state.selectedIds.length > 1 ? "ALIGN TO SELECTION" : "ALIGN TO SLIDE" }}
+        </p>
+        <div class="context-align-grid" role="group" :aria-label="state.selectedIds.length > 1 ? 'Align to selection' : 'Align to slide'">
+          <button type="button" role="menuitem" aria-label="Align left" title="Align left" @click="runContextAction('align-left')">
+            <AlignLeft :size="14" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+          <button type="button" role="menuitem" aria-label="Align center" title="Align center" @click="runContextAction('align-center')">
+            <AlignCenter :size="14" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+          <button type="button" role="menuitem" aria-label="Align right" title="Align right" @click="runContextAction('align-right')">
+            <AlignRight :size="14" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+          <button type="button" role="menuitem" aria-label="Align top" title="Align top" @click="runContextAction('align-top')">
+            <AlignStartVertical :size="14" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+          <button type="button" role="menuitem" aria-label="Align middle" title="Align middle" @click="runContextAction('align-middle')">
+            <AlignCenterVertical :size="14" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+          <button type="button" role="menuitem" aria-label="Align bottom" title="Align bottom" @click="runContextAction('align-bottom')">
+            <AlignEndVertical :size="14" :stroke-width="1.8" aria-hidden="true" />
+          </button>
+        </div>
+        <template v-if="state.selectedIds.length > 2">
+          <button type="button" role="menuitem" @click="runContextAction('distribute-horizontal')">
+            Distribute horizontally
+          </button>
+          <button type="button" role="menuitem" @click="runContextAction('distribute-vertical')">
+            Distribute vertically
+          </button>
+        </template>
+        <hr />
         <button type="button" role="menuitem" @click="runContextAction('front')">
           <BringToFront :size="14" :stroke-width="1.8" aria-hidden="true" />
           Bring to front
@@ -2053,6 +2093,9 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
   position: absolute;
   z-index: 10;
   width: 216px;
+  max-height: calc(100% - 72px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
   border: 1px solid var(--color-mist);
   border-radius: var(--radius-lg);
@@ -2073,6 +2116,16 @@ const shapes = ["rect", "ellipse", "triangle", "line", "arrow"];
 }
 .presentation-context-menu button:hover {
   background: var(--color-eucalyptus);
+}
+.context-align-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 2px;
+  padding: 0 2px 4px;
+}
+.presentation-context-menu .context-align-grid button {
+  justify-content: center;
+  padding: 0;
 }
 .background-swatch {
   width: 19px;

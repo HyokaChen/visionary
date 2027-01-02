@@ -74,6 +74,86 @@ test.describe("touch layout", () => {
     await page.getByRole("button", { name: "Open record details" }).click();
     await expect(page.locator('.record-fields input[aria-label="Name"]')).toHaveValue("Touch row");
   });
+
+  test("two-finger pinch zooms the presentation canvas", async ({ page, request }) => {
+    const id = await createDocument(request, "presentation", "Touch zoom");
+    await page.goto(`/d/${id}`);
+    const canvas = page.locator("canvas");
+    await expect(canvas).toBeVisible();
+    const box = await canvas.boundingBox();
+    if (!box) throw new Error("presentation canvas has no box");
+    const before = Number((await page.locator(".zoom-value").textContent())?.replace("%", ""));
+    await page.evaluate((rect) => {
+      const canvas = document.querySelector("canvas");
+      if (!canvas) return;
+      const send = (type: string, pointerId: number, x: number, y: number) => {
+        canvas.dispatchEvent(
+          new PointerEvent(type, {
+            bubbles: true,
+            cancelable: true,
+            pointerId,
+            pointerType: "touch",
+            isPrimary: pointerId === 1,
+            button: 0,
+            buttons: type === "pointerup" ? 0 : 1,
+            clientX: rect.x + x,
+            clientY: rect.y + y,
+          }),
+        );
+      };
+      send("pointerdown", 1, 260, 360);
+      send("pointerdown", 2, 330, 360);
+      send("pointermove", 2, 430, 360);
+      send("pointermove", 1, 260, 360);
+      send("pointerup", 2, 430, 360);
+      send("pointerup", 1, 260, 360);
+    }, box);
+    await expect
+      .poll(async () => Number((await page.locator(".zoom-value").textContent())?.replace("%", "")))
+      .toBeGreaterThan(before);
+  });
+
+  test("long press opens the object context menu", async ({ page, request }) => {
+    const id = await createDocument(request, "presentation", "Touch menu");
+    await page.goto(`/d/${id}`);
+    const box = await page.locator("canvas").boundingBox();
+    if (!box) throw new Error("presentation canvas has no box");
+    await page.getByRole("button", { name: "Shape tool: Rectangle" }).click();
+    await page.mouse.move(box.x + 100, box.y + 200);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 200, box.y + 280, { steps: 6 });
+    await page.mouse.up();
+    await page.evaluate((rect) => {
+      document.querySelector("canvas")?.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          pointerId: 7,
+          pointerType: "touch",
+          isPrimary: true,
+          button: 0,
+          buttons: 1,
+          clientX: rect.x + 150,
+          clientY: rect.y + 240,
+        }),
+      );
+    }, box);
+    const menu = page.locator(".presentation-context-menu");
+    await expect(menu).toBeVisible({ timeout: 2_000 });
+    await expect(menu).toHaveAttribute("aria-label", "Object actions");
+    await page.evaluate(() => {
+      document.querySelector("canvas")?.dispatchEvent(
+        new PointerEvent("pointerup", {
+          bubbles: true,
+          pointerId: 7,
+          pointerType: "touch",
+          isPrimary: true,
+          clientX: 150,
+          clientY: 240,
+        }),
+      );
+    });
+  });
 });
 
 test("mobile viewport opts into safe-area insets", async ({ page }) => {

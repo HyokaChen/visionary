@@ -40,9 +40,13 @@ import {
   nextBoundary,
   pointInRect,
   previousBoundary,
+  resizeBounds,
+  resizeTransform,
   transformedAabb,
   wordRangeAt,
   type Matrix2D,
+  type ResizeHandle as Handle,
+  type ResizeOptions,
   type RichTextLayout,
   type TextInputHost,
 } from "@visionary/pixi-editor";
@@ -135,15 +139,14 @@ interface FlatCanvas {
   height: number;
 }
 
-type Handle =
-  | "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w" | "rotate";
-
 interface Gesture {
   kind: "move" | "resize" | "rotate" | "pan";
   startX: number;
   startY: number;
   handle: Handle | null;
   startTransforms: Map<string, Transform>;
+  startBounds?: { minX: number; minY: number; maxX: number; maxY: number };
+  collapseToId?: string;
   centerX: number;
   centerY: number;
   startAngle: number;
@@ -292,6 +295,15 @@ export class PresentationEditor implements TextInputHost {
   private selectionBar: PresentationSelectionBar | null = null;
   private previews = new Map<string, Transform>();
   private hoveredId: string | null = null;
+  private hoverHandle: Handle | null = null;
+  private readonly touchPoints = new Map<number, Point>();
+  private pinch: {
+    startView: ViewportRect;
+    startDistance: number;
+    startMid: Point;
+  } | null = null;
+  private longPressTimer: number | null = null;
+  private longPressStart: Point | null = null;
   private peers: PeerPresence[] = [];
   private readonly flatById = new Map<string, FlatCanvas>();
   private readonly sceneIndex = new CanvasSceneIndex();
@@ -369,6 +381,9 @@ export class PresentationEditor implements TextInputHost {
   destroy(): void {
     this.destroyed = true;
     if (this.blinkTimer) window.clearInterval(this.blinkTimer);
+    this.clearLongPress();
+    this.touchPoints.clear();
+    this.pinch = null;
     if (this.slideAnimationFrame !== null) cancelAnimationFrame(this.slideAnimationFrame);
     if (this.railFrame !== null) cancelAnimationFrame(this.railFrame);
     this.stopEntrance();
@@ -679,6 +694,18 @@ export class PresentationEditor implements TextInputHost {
       blocks.push(structuredClone(top.block));
     }
     return blocks;
+  }
+
+  selectAll(): void {
+    if (this.presenting || this.activeText) return;
+    const slide = this.activeSlide();
+    if (!slide) return;
+    this.selectedIds = slide.children.map((block) => block.id);
+    this.contextMenu = null;
+    this.hoveredId = null;
+    this.hoverHandle = null;
+    this.updateCursor();
+    this.refresh();
   }
 
   deleteSelected(): void {
@@ -2808,6 +2835,13 @@ export class PresentationEditor implements TextInputHost {
         const entry = this.flatById.get(id);
         if (entry) this.drawSelectionBox(entry);
       }
+      const bounds = this.multiScreenBounds(this.selectedEntries());
+      if (bounds) {
+        this.overlay
+          .rect(bounds.minX, bounds.minY, bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
+          .stroke({ color: 0x2b6b5e, width: 1, alpha: 0.55 });
+        this.drawHandlesForBounds(bounds, false);
+      }
     }
     this.renderPeerOverlay();
   }
@@ -2820,32 +2854,103 @@ export class PresentationEditor implements TextInputHost {
   }
 
   private drawHandles(entry: FlatCanvas): void {
-    const bounds = this.screenBounds(entry);
-    const handles: [Handle, number, number][] = [
-      ["nw", bounds.minX, bounds.minY],
-      ["n", (bounds.minX + bounds.maxX) / 2, bounds.minY],
-      ["ne", bounds.maxX, bounds.minY],
-      ["e", bounds.maxX, (bounds.minY + bounds.maxY) / 2],
-      ["se", bounds.maxX, bounds.maxY],
-      ["s", (bounds.minX + bounds.maxX) / 2, bounds.maxY],
-      ["sw", bounds.minX, bounds.maxY],
-      ["w", bounds.minX, (bounds.minY + bounds.maxY) / 2],
-    ];
-    const isGroup = entry.block.type === "group";
-    for (const [handle, x, y] of handles) {
-      if (isGroup && ["n", "e", "s", "w"].includes(handle)) continue;
+    const points = this.screenHandlePoints(entry);
+    this.drawHandleRects(points, entry.block.type === "group");
+    const top = this.screenPoint(entry, entry.width / 2, 0);
+    const rotate = this.screenRotatePoint(entry);
+    this.overlay
+      .moveTo(top.x, top.y)
+      .lineTo(rotate.x, rotate.y)
+      .stroke({ color: 0x2b6b5e, width: 1 });
+    this.overlay.circle(rotate.x, rotate.y, 4).fill({ color: 0xfdfefb }).stroke({ color: 0x2b6b5e, width: 1.5 });
+  }
+
+  private drawHandlesForBounds(bounds: { minX: number; minY: number; maxX: number; maxY: number }, isGroup: boolean): void {
+    this.drawHandleRects(this.handlePointsForBounds(bounds), isGroup);
+  }
+
+  private drawHandleRects(
+    points: { handle: Handle; x: number; y: number }[],
+    isGroup: boolean,
+  ): void {
+    const size = this.compact ? 6 : 4;
+    for (const { handle, x, y } of points) {
+      if (isGroup && handle !== "nw" && handle !== "ne" && handle !== "se" && handle !== "sw") continue;
       this.overlay
-        .rect(x - 4, y - 4, 8, 8)
+        .rect(x - size, y - size, size * 2, size * 2)
         .fill({ color: 0xfdfefb })
         .stroke({ color: 0x2b6b5e, width: 1.5 });
     }
-    const rotateY = bounds.minY - 24;
-    const rotateX = (bounds.minX + bounds.maxX) / 2;
-    this.overlay
-      .moveTo(rotateX, bounds.minY)
-      .lineTo(rotateX, rotateY + 7)
-      .stroke({ color: 0x2b6b5e, width: 1 });
-    this.overlay.circle(rotateX, rotateY, 4).fill({ color: 0xfdfefb }).stroke({ color: 0x2b6b5e, width: 1.5 });
+  }
+
+  private screenHandlePoints(entry: FlatCanvas): { handle: Handle; x: number; y: number }[] {
+    const width = entry.width;
+    const height = entry.height;
+    const points: [Handle, number, number][] = [
+      ["nw", 0, 0],
+      ["n", width / 2, 0],
+      ["ne", width, 0],
+      ["e", width, height / 2],
+      ["se", width, height],
+      ["s", width / 2, height],
+      ["sw", 0, height],
+      ["w", 0, height / 2],
+    ];
+    return points.map(([handle, x, y]) => ({ handle, ...this.screenPoint(entry, x, y) }));
+  }
+
+  private handlePointsForBounds(bounds: { minX: number; minY: number; maxX: number; maxY: number }): { handle: Handle; x: number; y: number }[] {
+    return [
+      { handle: "nw", x: bounds.minX, y: bounds.minY },
+      { handle: "n", x: (bounds.minX + bounds.maxX) / 2, y: bounds.minY },
+      { handle: "ne", x: bounds.maxX, y: bounds.minY },
+      { handle: "e", x: bounds.maxX, y: (bounds.minY + bounds.maxY) / 2 },
+      { handle: "se", x: bounds.maxX, y: bounds.maxY },
+      { handle: "s", x: (bounds.minX + bounds.maxX) / 2, y: bounds.maxY },
+      { handle: "sw", x: bounds.minX, y: bounds.maxY },
+      { handle: "w", x: bounds.minX, y: (bounds.minY + bounds.maxY) / 2 },
+    ];
+  }
+
+  private screenPoint(entry: FlatCanvas, x: number, y: number): { x: number; y: number } {
+    return this.slideToScreen(applyMatrix(entry.world, { x, y }));
+  }
+
+  /** Rotate grip sits 24 screen pixels outside the object's local top edge. */
+  private screenRotatePoint(entry: FlatCanvas): { x: number; y: number } {
+    const topLeft = this.screenPoint(entry, 0, 0);
+    const topRight = this.screenPoint(entry, entry.width, 0);
+    const bottomRight = this.screenPoint(entry, entry.width, entry.height);
+    const bottomLeft = this.screenPoint(entry, 0, entry.height);
+    const topMid = {
+      x: (topLeft.x + topRight.x) / 2,
+      y: (topLeft.y + topRight.y) / 2,
+    };
+    const center = {
+      x: (topLeft.x + topRight.x + bottomRight.x + bottomLeft.x) / 4,
+      y: (topLeft.y + topRight.y + bottomRight.y + bottomLeft.y) / 4,
+    };
+    const dx = topMid.x - center.x;
+    const dy = topMid.y - center.y;
+    const length = Math.hypot(dx, dy);
+    if (length < 0.001) return { x: topMid.x, y: topMid.y - 24 };
+    return { x: topMid.x + (dx / length) * 24, y: topMid.y + (dy / length) * 24 };
+  }
+
+  private multiScreenBounds(entries: FlatCanvas[]): { minX: number; minY: number; maxX: number; maxY: number } | null {
+    if (entries.length === 0) return null;
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const entry of entries) {
+      const bounds = this.screenBounds(entry);
+      minX = Math.min(minX, bounds.minX);
+      minY = Math.min(minY, bounds.minY);
+      maxX = Math.max(maxX, bounds.maxX);
+      maxY = Math.max(maxY, bounds.maxY);
+    }
+    return { minX, minY, maxX, maxY };
   }
 
   private screenBounds(entry: FlatCanvas): { minX: number; minY: number; maxX: number; maxY: number } {
@@ -3054,8 +3159,8 @@ export class PresentationEditor implements TextInputHost {
     const canvas = this.stage.app.canvas;
     const down = (event: PointerEvent) => this.pointerDown(event);
     const move = (event: PointerEvent) => this.pointerMove(event);
-    const up = () => this.pointerUp();
-    const cancel = () => this.cancelInteraction();
+    const up = (event: PointerEvent) => this.pointerUp(event);
+    const cancel = () => this.pointerCancel();
     const context = (event: MouseEvent) => this.openContextMenu(event);
     const wheel = (event: WheelEvent) => this.onWheel(event);
     canvas.addEventListener("pointerdown", down);
@@ -3149,10 +3254,27 @@ export class PresentationEditor implements TextInputHost {
       }
       if (event.key === "Escape") {
         if (compositeTarget) return;
-        if (this.cancelInteraction()) event.preventDefault();
+        if (this.cancelInteraction()) {
+          event.preventDefault();
+          return;
+        }
+        if (this.selectedIds.length > 0 || this.contextMenu) {
+          event.preventDefault();
+          this.selectedIds = [];
+          this.contextMenu = null;
+          this.hoveredId = null;
+          this.hoverHandle = null;
+          this.updateCursor();
+          this.refresh();
+        }
         return;
       }
       if (compositeTarget) return;
+      if (isMod && event.key.toLowerCase() === "a") {
+        event.preventDefault();
+        this.selectAll();
+        return;
+      }
       if (document.activeElement === this.stage.app.canvas && !isMod && !event.shiftKey) {
         const key = event.key.toLowerCase();
         if (key === "v") {
@@ -3321,6 +3443,17 @@ export class PresentationEditor implements TextInputHost {
     if (event.button !== 0 && event.button !== 1) return;
     const screen = screenToLocal(this.stage.app.canvas, event);
     if (this.contextMenu) this.closeContextMenu();
+    if (event.pointerType === "touch") {
+      this.touchPoints.set(event.pointerId, { ...screen });
+      if (this.touchPoints.size >= 2) {
+        event.preventDefault();
+        this.beginPinch();
+        return;
+      }
+      this.startLongPress(screen);
+    } else {
+      this.clearLongPress();
+    }
     if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
       if (event.button !== 0) return;
       event.preventDefault();
@@ -3355,8 +3488,10 @@ export class PresentationEditor implements TextInputHost {
       this.beginInsertion(screen);
       return;
     }
-    const handle = this.hitHandle(screen);
+    const handle = this.hitHandle(screen, event.pointerType === "touch" ? 14 : this.compact ? 10 : 7);
     if (handle) {
+      this.clearLongPress();
+      this.hoverHandle = handle;
       if (this.activeText) this.blurText();
       this.stage.app.canvas.focus({ preventScroll: true });
       this.startGesture(handle, screen);
@@ -3400,6 +3535,8 @@ export class PresentationEditor implements TextInputHost {
       this.refresh();
       return;
     }
+    const clickedInMultiSelection =
+      this.selectedIds.length > 1 && this.selectedIds.includes(topEntry.block.id);
     if (!this.selectedIds.includes(topEntry.block.id)) {
       this.selectedIds = [topEntry.block.id];
     }
@@ -3412,6 +3549,7 @@ export class PresentationEditor implements TextInputHost {
       Math.hypot(screen.x - this.lastHit.x, screen.y - this.lastHit.y) < 8;
     this.lastHit = { time: now, x: screen.x, y: screen.y, id: topEntry.block.id };
     if (isDoubleClick && topEntry.block.type === "text") {
+      this.clearLongPress();
       this.lastHit = null;
       const text = topEntry.block.text.map((op) => op.insert).join("");
       const range = wordRangeAt(text, this.textOffsetAt(topEntry, screen));
@@ -3419,6 +3557,7 @@ export class PresentationEditor implements TextInputHost {
       return;
     }
     if (isDoubleClick && topEntry.block.type === "media") {
+      this.clearLongPress();
       this.lastHit = null;
       this.selectedIds = [topEntry.block.id];
       if (this.mediaPlaying.has(topEntry.block.id)) this.pauseSelectedMedia();
@@ -3426,6 +3565,9 @@ export class PresentationEditor implements TextInputHost {
       return;
     }
     this.startGesture(null, screen);
+    if (this.gesture && clickedInMultiSelection) {
+      this.gesture.collapseToId = topEntry.block.id;
+    }
     this.refresh();
     this.updateCursor();
   }
@@ -3504,6 +3646,19 @@ export class PresentationEditor implements TextInputHost {
   private pointerMove(event: PointerEvent): void {
     const screen = screenToLocal(this.stage.app.canvas, event);
     if (this.presenting) return;
+    if (event.pointerType === "touch" && this.touchPoints.has(event.pointerId)) {
+      this.touchPoints.set(event.pointerId, { ...screen });
+    }
+    if (this.pinch) {
+      this.updatePinch();
+      return;
+    }
+    if (
+      this.longPressStart &&
+      Math.hypot(screen.x - this.longPressStart.x, screen.y - this.longPressStart.y) > 8
+    ) {
+      this.clearLongPress();
+    }
     if (this.railDrag) {
       if (!this.railDrag.active) {
         if (Math.abs(screen.y - this.railDrag.startY) < DRAG_THRESHOLD) return;
@@ -3572,8 +3727,10 @@ export class PresentationEditor implements TextInputHost {
       }
       const entry = this.hitTest(screen);
       const next = entry ? this.topLevelEntry(entry)?.block.id ?? null : null;
-      if (next !== this.hoveredId) {
+      const handle = this.hitHandle(screen, event.pointerType === "touch" ? 14 : this.compact ? 10 : 7);
+      if (next !== this.hoveredId || handle !== this.hoverHandle) {
         this.hoveredId = next;
+        this.hoverHandle = handle;
         this.updateCursor();
         this.overlay.clear();
         this.renderSelection();
@@ -3615,12 +3772,39 @@ export class PresentationEditor implements TextInputHost {
         this.previews.set(id, { ...transform, x: transform.x + dx, y: transform.y + dy });
       }
     } else if (this.gesture.kind === "resize" && this.gesture.handle) {
-      for (const [id, transform] of this.gesture.startTransforms) {
-        const entry = this.flatById.get(id);
-        const next = entry?.block.type === "group"
-          ? this.resizeGroupTransform(transform, entry.block.props.naturalWidth, entry.block.props.naturalHeight, this.gesture.handle, dx, dy)
-          : this.resizeTransform(transform, this.gesture.handle, dx, dy);
-        this.previews.set(id, next);
+      const options = { fromCenter: event.altKey, preserveAspect: event.shiftKey };
+      if (this.gesture.startBounds && this.gesture.startTransforms.size > 1) {
+        const start = this.gesture.startBounds;
+        const bounds = resizeBounds(start, this.gesture.handle, dx, dy, options);
+        const startWidth = Math.max(1, start.maxX - start.minX);
+        const startHeight = Math.max(1, start.maxY - start.minY);
+        const scaleX = (bounds.maxX - bounds.minX) / startWidth;
+        const scaleY = (bounds.maxY - bounds.minY) / startHeight;
+        for (const [id, transform] of this.gesture.startTransforms) {
+          this.previews.set(id, {
+            ...transform,
+            x: bounds.minX + (transform.x - start.minX) * scaleX,
+            y: bounds.minY + (transform.y - start.minY) * scaleY,
+            width: transform.width * scaleX,
+            height: transform.height * scaleY,
+          });
+        }
+      } else {
+        for (const [id, transform] of this.gesture.startTransforms) {
+          const entry = this.flatById.get(id);
+          const next = entry?.block.type === "group"
+            ? this.resizeGroupTransform(
+                transform,
+                entry.block.props.naturalWidth,
+                entry.block.props.naturalHeight,
+                this.gesture.handle,
+                dx,
+                dy,
+                options,
+              )
+            : resizeTransform(transform, this.gesture.handle, dx, dy, options);
+          this.previews.set(id, next);
+        }
       }
     } else if (this.gesture.kind === "rotate") {
       const angle = (Math.atan2(point.y - this.gesture.centerY, point.x - this.gesture.centerX) * 180) / Math.PI;
@@ -3635,7 +3819,25 @@ export class PresentationEditor implements TextInputHost {
     this.applyPreviewRender();
   }
 
-  private pointerUp(): void {
+  private pointerCancel(): void {
+    this.touchPoints.clear();
+    this.pinch = null;
+    this.clearLongPress();
+    this.cancelInteraction();
+  }
+
+  private pointerUp(event?: PointerEvent): void {
+    if (event?.pointerType === "touch") {
+      this.touchPoints.delete(event.pointerId);
+      this.clearLongPress();
+      if (this.pinch) {
+        if (this.touchPoints.size < 2) {
+          this.pinch = null;
+          this.updateCursor();
+        }
+        return;
+      }
+    }
     if (this.railDrag) {
       const drag = this.railDrag;
       this.railDrag = null;
@@ -3690,8 +3892,13 @@ export class PresentationEditor implements TextInputHost {
     }
     this.gestureMoved = false;
     if (this.previews.size === 0) {
+      if (gesture.collapseToId && this.selectedIds.includes(gesture.collapseToId)) {
+        this.selectedIds = [gesture.collapseToId];
+        this.refresh();
+      } else {
+        this.applyViewportRender();
+      }
       this.updateCursor();
-      this.applyViewportRender();
       return;
     }
     const commands: DocumentCommand[] = [];
@@ -3707,6 +3914,64 @@ export class PresentationEditor implements TextInputHost {
     executeCommand(this.doc, commands.length === 1 ? commands[0] : { kind: "batch", commands });
     this.refresh();
     this.updateCursor();
+  }
+
+  private startLongPress(screen: Point): void {
+    this.clearLongPress();
+    if (this.presenting || this.activeText || this.activeTool.kind !== "select") return;
+    this.longPressStart = { ...screen };
+    this.longPressTimer = window.setTimeout(() => {
+      this.longPressTimer = null;
+      const start = this.longPressStart;
+      this.longPressStart = null;
+      if (!start || this.destroyed || this.presenting) return;
+      if (this.gesture) this.gesture.collapseToId = undefined;
+      this.openContextMenuAt(start);
+    }, 480);
+  }
+
+  private clearLongPress(): void {
+    if (this.longPressTimer !== null) {
+      window.clearTimeout(this.longPressTimer);
+      this.longPressTimer = null;
+    }
+    this.longPressStart = null;
+  }
+
+  private beginPinch(): void {
+    this.clearLongPress();
+    const points = [...this.touchPoints.values()].slice(0, 2);
+    const first = points[0];
+    const second = points[1];
+    if (!first || !second) return;
+    this.gesture = null;
+    this.marquee = null;
+    this.pendingInsert = null;
+    this.railDrag = null;
+    this.previews.clear();
+    this.gestureMoved = false;
+    this.hoveredId = null;
+    this.hoverHandle = null;
+    this.pinch = {
+      startView: { scale: this.scale, x: this.originX, y: this.originY },
+      startDistance: Math.max(1, Math.hypot(second.x - first.x, second.y - first.y)),
+      startMid: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 },
+    };
+    this.updateCursor();
+    this.refresh();
+  }
+
+  private updatePinch(): void {
+    if (!this.pinch) return;
+    const points = [...this.touchPoints.values()].slice(0, 2);
+    const first = points[0];
+    const second = points[1];
+    if (!first || !second) return;
+    const distance = Math.max(1, Math.hypot(second.x - first.x, second.y - first.y));
+    const mid = { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 };
+    let view = zoomViewportAt(this.pinch.startView, this.pinch.startMid, distance / this.pinch.startDistance);
+    view = panViewport(view, mid.x - this.pinch.startMid.x, mid.y - this.pinch.startMid.y);
+    this.applyView(view);
   }
 
   private startGesture(handle: Handle | null, screen: Point): void {
@@ -3731,6 +3996,10 @@ export class PresentationEditor implements TextInputHost {
       startY: screen.y,
       handle,
       startTransforms: transforms,
+      startBounds:
+        handle && transforms.size > 1
+          ? this.selectionBounds(this.selectedEntries())
+          : undefined,
       centerX: center.x,
       centerY: center.y,
       startAngle: (Math.atan2(slidePoint.y - center.y, slidePoint.x - center.x) * 180) / Math.PI,
@@ -3739,19 +4008,32 @@ export class PresentationEditor implements TextInputHost {
     this.updateCursor();
   }
 
-  private updateCursor(hoverId?: string | null): void {
+  private updateCursor(hoverId?: string | null, handle?: Handle | null): void {
     if (hoverId !== undefined) this.hoveredId = hoverId;
+    if (handle !== undefined) this.hoverHandle = handle;
     const previous = this.cursor;
     let next = "default";
     if (this.presenting) next = "default";
-    else if (this.gesture?.kind === "pan") next = "grabbing";
+    else if (this.gesture?.kind === "resize" || this.gesture?.kind === "rotate") {
+      next = this.handleCursor(this.gesture.handle);
+    } else if (this.gesture?.kind === "pan") next = "grabbing";
     else if (this.spaceDown || this.activeTool.kind === "hand") next = "grab";
     else if (this.pendingInsert || this.activeTool.kind === "text" || this.activeTool.kind === "shape") next = "crosshair";
+    else if (this.hoverHandle) next = this.handleCursor(this.hoverHandle);
     else if (this.gesture) next = "move";
     else if (this.hoveredId) next = "move";
     this.cursor = next;
     this.stage.app.canvas.style.cursor = next;
     if (previous !== next) this.emitState();
+  }
+
+  private handleCursor(handle: Handle | null): string {
+    if (handle === "rotate") return "grab";
+    if (handle === "n" || handle === "s") return "ns-resize";
+    if (handle === "e" || handle === "w") return "ew-resize";
+    if (handle === "nw" || handle === "se") return "nwse-resize";
+    if (handle === "ne" || handle === "sw") return "nesw-resize";
+    return "move";
   }
 
   private onWheel(event: WheelEvent): void {
@@ -3782,7 +4064,12 @@ export class PresentationEditor implements TextInputHost {
   private openContextMenu(event: MouseEvent): void {
     if (this.presenting) return;
     event.preventDefault();
-    const screen = screenToLocal(this.stage.app.canvas, event);
+    this.clearLongPress();
+    this.openContextMenuAt(screenToLocal(this.stage.app.canvas, event));
+  }
+
+  private openContextMenuAt(screen: Point): void {
+    if (this.presenting) return;
     if (!this.railCollapsed && screen.x < RAIL_WIDTH) {
       const index = clamp(
         Math.floor((screen.y - RAIL_CARD_TOP + this.railScrollY) / RAIL_CARD_PITCH),
@@ -3809,29 +4096,9 @@ export class PresentationEditor implements TextInputHost {
       this.contextMenu = { x: screen.x, y: screen.y, kind: "slide" };
     }
     this.hoveredId = null;
+    this.hoverHandle = null;
     this.refresh();
     this.stage.app.canvas.focus({ preventScroll: true });
-  }
-
-  private resizeTransform(transform: Transform, handle: Handle, dx: number, dy: number): Transform {
-    let { x, y, width, height } = transform;
-    if (handle.includes("e")) width += dx;
-    if (handle.includes("s")) height += dy;
-    if (handle.includes("w")) {
-      x += dx;
-      width -= dx;
-    }
-    if (handle.includes("n")) {
-      y += dy;
-      height -= dy;
-    }
-    if (width < 1) {
-      width = 1;
-    }
-    if (height < 1) {
-      height = 1;
-    }
-    return { ...transform, x, y, width, height };
   }
 
   private resizeGroupTransform(
@@ -3841,47 +4108,68 @@ export class PresentationEditor implements TextInputHost {
     handle: Handle,
     dx: number,
     dy: number,
+    options: ResizeOptions = {},
   ): Transform {
-    const unit = Math.max(transform.width / naturalWidth, 0.01);
-    const widthDelta = handle.includes("e") ? dx : handle.includes("w") ? -dx : 0;
-    const heightDelta = handle.includes("s") ? dy : handle.includes("n") ? -dy : 0;
-    let scale = unit;
+    const radians = (transform.rotation * Math.PI) / 180;
+    const cos = Math.cos(radians);
+    const sin = Math.sin(radians);
+    const localDx = dx * cos + dy * sin;
+    const localDy = -dx * sin + dy * cos;
+    const axis = (delta: number) => (options.fromCenter ? delta * 2 : delta);
+    const widthDelta = handle.includes("e") ? axis(localDx) : handle.includes("w") ? -axis(localDx) : 0;
+    const heightDelta = handle.includes("s") ? axis(localDy) : handle.includes("n") ? -axis(localDy) : 0;
+    let scale = Math.max(transform.width / naturalWidth, 0.01);
     if (widthDelta !== 0) scale = (transform.width + widthDelta) / naturalWidth;
     else if (heightDelta !== 0) scale = (transform.height + heightDelta) / naturalHeight;
     scale = Math.max(0.01, Math.min(100, scale));
     const width = naturalWidth * scale;
     const height = naturalHeight * scale;
+    const shiftLocalX = options.fromCenter
+      ? (transform.width - width) / 2
+      : handle.includes("w")
+        ? transform.width - width
+        : 0;
+    const shiftLocalY = options.fromCenter
+      ? (transform.height - height) / 2
+      : handle.includes("n")
+        ? transform.height - height
+        : 0;
     return {
       ...transform,
-      x: handle.includes("w") ? transform.x + transform.width - width : transform.x,
-      y: handle.includes("n") ? transform.y + transform.height - height : transform.y,
+      x: transform.x + shiftLocalX * cos - shiftLocalY * sin,
+      y: transform.y + shiftLocalX * sin + shiftLocalY * cos,
       width,
       height,
     };
   }
 
-  private hitHandle(screen: { x: number; y: number }): Handle | null {
-    if (this.selectedIds.length !== 1) return null;
-    const entry = this.flatById.get(this.selectedIds[0]);
-    if (!entry) return null;
-    const bounds = this.screenBounds(entry);
-    const handles: [Handle, number, number][] = [
-      ["nw", bounds.minX, bounds.minY],
-      ["ne", bounds.maxX, bounds.minY],
-      ["se", bounds.maxX, bounds.maxY],
-      ["sw", bounds.minX, bounds.maxY],
-      ["n", (bounds.minX + bounds.maxX) / 2, bounds.minY],
-      ["e", bounds.maxX, (bounds.minY + bounds.maxY) / 2],
-      ["s", (bounds.minX + bounds.maxX) / 2, bounds.maxY],
-      ["w", bounds.minX, (bounds.minY + bounds.maxY) / 2],
-    ];
-    for (const [handle, x, y] of handles) {
-      if (entry.block.type === "group" && ["n", "e", "s", "w"].includes(handle)) continue;
-      if (Math.abs(screen.x - x) <= 6 && Math.abs(screen.y - y) <= 6) return handle;
+  private hitHandle(screen: { x: number; y: number }, radius = 7): Handle | null {
+    if (this.selectedIds.length === 0) return null;
+    const entries = this.selectedEntries();
+    if (entries.length === 0) return null;
+    if (entries.length === 1) {
+      const entry = entries[0];
+      for (const point of this.screenHandlePoints(entry)) {
+        if (
+          entry.block.type === "group" &&
+          point.handle !== "nw" &&
+          point.handle !== "ne" &&
+          point.handle !== "se" &&
+          point.handle !== "sw"
+        ) {
+          continue;
+        }
+        if (Math.hypot(screen.x - point.x, screen.y - point.y) <= radius) return point.handle;
+      }
+      const rotate = this.screenRotatePoint(entry);
+      if (Math.hypot(screen.x - rotate.x, screen.y - rotate.y) <= radius) return "rotate";
+      return null;
     }
-    const rotateX = (bounds.minX + bounds.maxX) / 2;
-    const rotateY = bounds.minY - 24;
-    if (Math.hypot(screen.x - rotateX, screen.y - rotateY) <= 7) return "rotate";
+    const bounds = this.multiScreenBounds(entries);
+    if (!bounds) return null;
+    for (const point of this.handlePointsForBounds(bounds)) {
+      if (Math.hypot(screen.x - point.x, screen.y - point.y) <= radius) return point.handle;
+    }
     return null;
   }
 

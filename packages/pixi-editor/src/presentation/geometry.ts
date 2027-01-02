@@ -130,3 +130,134 @@ export function normalizeRotation(degrees: number): number {
   const value = degrees % 360;
   return value < 0 ? value + 360 : value;
 }
+
+export type ResizeHandle =
+  | "nw"
+  | "n"
+  | "ne"
+  | "e"
+  | "se"
+  | "s"
+  | "sw"
+  | "w"
+  | "rotate";
+
+export interface ResizeOptions {
+  /** Expand or contract around the rect center instead of the opposite edge. */
+  fromCenter?: boolean;
+  /** Keep the original width/height ratio for corner handles. */
+  preserveAspect?: boolean;
+  minSize?: number;
+}
+
+/**
+ * Resizes an axis-aligned rect. Screen-space deltas are applied directly;
+ * callers that need rotated objects use {@link resizeTransform} instead.
+ */
+export function resizeBounds(
+  bounds: Bounds,
+  handle: ResizeHandle,
+  dx: number,
+  dy: number,
+  options: ResizeOptions = {},
+): Bounds {
+  if (handle === "rotate") return { ...bounds };
+  const minSize = Math.max(1, options.minSize ?? 1);
+  const startWidth = Math.max(minSize, bounds.maxX - bounds.minX);
+  const startHeight = Math.max(minSize, bounds.maxY - bounds.minY);
+  const west = handle.includes("w");
+  const east = handle.includes("e");
+  const north = handle.includes("n");
+  const south = handle.includes("s");
+  const axis = (delta: number): number => (options.fromCenter ? delta * 2 : delta);
+
+  let width = startWidth + (east ? axis(dx) : 0) - (west ? axis(dx) : 0);
+  let height = startHeight + (south ? axis(dy) : 0) - (north ? axis(dy) : 0);
+  width = Math.max(minSize, width);
+  height = Math.max(minSize, height);
+
+  if (options.preserveAspect && (west || east) && (north || south)) {
+    const ratio = startWidth / startHeight;
+    const widthFromHeight = height * ratio;
+    if (Math.abs(width - startWidth) >= Math.abs(widthFromHeight - startWidth)) {
+      height = width / ratio;
+    } else {
+      width = widthFromHeight;
+    }
+    width = Math.max(minSize, width);
+    height = Math.max(minSize, height);
+  }
+
+  let minX = bounds.minX;
+  let minY = bounds.minY;
+  if (options.fromCenter && (west || east)) minX = bounds.minX + startWidth / 2 - width / 2;
+  else if (west) minX = bounds.maxX - width;
+  if (options.fromCenter && (north || south)) minY = bounds.minY + startHeight / 2 - height / 2;
+  else if (north) minY = bounds.maxY - height;
+  return { minX, minY, maxX: minX + width, maxY: minY + height };
+}
+
+/**
+ * Resizes a canvas transform in its own rotated frame. The input deltas are
+ * slide-space, so dragging a rotated east handle changes width along the
+ * object's local x axis rather than the screen x axis.
+ */
+export function resizeTransform(
+  transform: Transform,
+  handle: ResizeHandle,
+  dx: number,
+  dy: number,
+  options: ResizeOptions = {},
+): Transform {
+  if (handle === "rotate") return { ...transform };
+  const minSize = Math.max(1, options.minSize ?? 1);
+  const radians = (transform.rotation * Math.PI) / 180;
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  const localDx = dx * cos + dy * sin;
+  const localDy = -dx * sin + dy * cos;
+  const startWidth = Math.max(minSize, transform.width);
+  const startHeight = Math.max(minSize, transform.height);
+  const west = handle.includes("w");
+  const east = handle.includes("e");
+  const north = handle.includes("n");
+  const south = handle.includes("s");
+  const axis = (delta: number): number => (options.fromCenter ? delta * 2 : delta);
+
+  let width = startWidth + (east ? axis(localDx) : 0) - (west ? axis(localDx) : 0);
+  let height = startHeight + (south ? axis(localDy) : 0) - (north ? axis(localDy) : 0);
+  width = Math.max(minSize, width);
+  height = Math.max(minSize, height);
+
+  if (options.preserveAspect && (west || east) && (north || south)) {
+    const ratio = startWidth / startHeight;
+    const widthFromHeight = height * ratio;
+    if (Math.abs(width - startWidth) >= Math.abs(widthFromHeight - startWidth)) {
+      height = width / ratio;
+    } else {
+      width = widthFromHeight;
+    }
+    width = Math.max(minSize, width);
+    height = Math.max(minSize, height);
+  }
+
+  const shiftLocalX =
+    options.fromCenter && (west || east)
+      ? (startWidth - width) / 2
+      : west
+        ? startWidth - width
+        : 0;
+  const shiftLocalY =
+    options.fromCenter && (north || south)
+      ? (startHeight - height) / 2
+      : north
+        ? startHeight - height
+        : 0;
+  return {
+    ...transform,
+    x: transform.x + shiftLocalX * cos - shiftLocalY * sin,
+    y: transform.y + shiftLocalX * sin + shiftLocalY * cos,
+    width,
+    height,
+  };
+}
